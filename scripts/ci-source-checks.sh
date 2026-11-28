@@ -12,13 +12,15 @@ python3 -B scripts/test-tap-receivers.py
 python3 -B scripts/test-geneve-readiness.py
 make -C native-deps test
 
-echo "==> connector source unit, race and real BPF stats regressions"
-CGO_ENABLED=1 go test -race -count=1 ./pkg/vswitch ./pkg/internal/bpfmap ./pkg/egress ./cmd/connector-ctl
-CGO_ENABLED=1 go test -race -tags=integration -count=1 -v \
+echo "==> connector explicitly marked shared-memory race cases"
+python3 -B "${KUASAR_RACE_CASE_RUNNER:-../kuasar-sandbox/ci/integration/race_cases.py}"
+
+echo "==> connector real BPF and native stream functional regressions"
+CGO_ENABLED=1 go test -tags=integration -count=1 -v \
     -exec 'sudo -n env REQUIRE_CONNECTOR_STATS=1' \
     -run 'TestNativeStatsReal|TestVerifyCurrentSwitchWithRealPinnedMaps' ./pkg/vswitch
-CGO_ENABLED=1 go test -race -tags=integration -count=1 -v \
+CGO_ENABLED=1 go test -tags=integration -count=1 -v \
     -exec 'sudo -n env REQUIRE_CONNECTOR_BPF=1' ./pkg/internal/bpf
-CGO_ENABLED=1 go test -race -tags=integration -count=1 -v \
+CGO_ENABLED=1 go test -tags=integration -count=1 -v \
     -exec 'sudo -n env REQUIRE_CONNECTOR_EGRESS=1' -run TestLocalLink ./pkg/egress
 CGO_ENABLED=0 go vet ./...

@@ -657,7 +657,8 @@ func TestMmappedSlotsOutOfBounds(t *testing.T) {
 	})
 }
 
-func TestMmappedSlotsConcurrent(t *testing.T) {
+// Race coverage: goroutines allocate and release the same in-memory slot table.
+func TestRaceMmappedSlotsConcurrent(t *testing.T) {
 	m := newMmappedSlotsForTest(100)
 	defer m.Close()
 
@@ -706,7 +707,8 @@ func TestMmappedSlotsConcurrent(t *testing.T) {
 	}
 }
 
-func TestMmappedSlotsConcurrentSameSlot(t *testing.T) {
+// Race coverage: goroutines contend on one shared slot and its winning owner.
+func TestRaceMmappedSlotsConcurrentSameSlot(t *testing.T) {
 	m := newMmappedSlotsForTest(1)
 	defer m.Close()
 

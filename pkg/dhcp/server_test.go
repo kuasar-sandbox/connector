@@ -948,7 +948,8 @@ func TestServerCloseAfterServe(t *testing.T) {
 	}
 }
 
-func TestServerCloseWaitsForStartup(t *testing.T) {
+// Race coverage: server startup and Close overlap on shared lifecycle state.
+func TestRaceServerCloseWaitsForStartup(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		Interface: "lo",
 		ServerIP:  net.ParseIP("127.0.0.1"),
@@ -1006,7 +1007,8 @@ func TestServerCloseWaitsForStartup(t *testing.T) {
 	}
 }
 
-func TestServerConcurrentClose(t *testing.T) {
+// Race coverage: simultaneous Close calls join the same running server.
+func TestRaceServerConcurrentClose(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		Interface: "lo",
 		ServerIP:  net.ParseIP("127.0.0.1"),

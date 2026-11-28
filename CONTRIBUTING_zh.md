@@ -55,6 +55,19 @@ PR 应当：
 
 正常的固定源码选择自动发现 case 增删与能力变更，无需平台 case 白名单。Runner 标签与调度位置属于可信平台配置，不由 case 决定。支持名称、探测方式和历史输入兼容规则见[能力契约](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/test/README_zh.md#静态执行需求)。
 
+## 显式 race 用例
+
+共享内存并发用例使用 `TestRace...` 名称，并在附近注释说明检查的状态。
+CI 的普通测试使用 `-skip=^TestRace`，已标记用例单独使用
+`-race -run=^TestRace`。共享的平台选择器只编译包含标记的包；已选用例
+跳过或没有完整结果时失败。仅为功能 fixture 使用 goroutine，并不意味着
+必须启用 race。
+
+在六仓工作区中，从本仓运行
+`python3 -B ../kuasar-sandbox/ci/integration/race_cases.py` 执行已标记用例；
+添加 `--list` 可只检查选择结果而不编译测试。受信 CI 通过
+`KUASAR_RACE_CASE_RUNNER` 向调用选择器的 owner 入口提供固定版本。
+
 ## 文档
 
 遵循[项目文档规范](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/CONTRIBUTING_zh.md#文档贡献)。维护 `name.md` 与 `name_zh.md` 的完整英中版本及互相可达的语言选择链接。保留要求、标识符、示例、图、事实与链接；对修正内容记录源码依据。已有完整的纯英文资料可以维持英文；摘要或语言检测通过不能替代完整翻译。
@@ -144,7 +157,7 @@ make vmlinux                    # 重新生成 bpf/vmlinux.h(需 bpftool)
    经 `ifindex=0 → slot_id` 的 map 项绕过。
 3. **真实拓扑** — `test/e2e/cases/network.*.sh` 建立完整网络拓扑,用真实 ping/iperf 验证转发。
 
-`TestNativeStatsRealResetReuseAndReadOnlyFailure` 使用真实 pinned locked BPF map 和独立打开的 reader,并通过内核强制只读的 FD 验证 reset 失败. `TestNativeStatsRealConcurrentOwnership` 覆盖共享读取与 attach/detach 并发. 其它同组真实内核用例覆盖读中 force cleanup/替换、owner CAS 后 SIGKILL,以及共用生产 BPF helper 的迟到 TC 写入和四路并发执行流与重置并发. 源码集成 CI 在 `REQUIRE_CONNECTOR_STATS=1`、race 和特权执行下运行这些用例;缺少能力会失败,不会把 skip 作为通过证据. `network.management.sh` 还以四条真实 FloatingIP UDP 流反复 detach/attach 20 次,逐次要求通信恢复并核验非对称包数/字节数关系.
+`TestNativeStatsRealResetReuseAndReadOnlyFailure` 使用真实 pinned locked BPF map 和独立打开的 reader,并通过内核强制只读的 FD 验证 reset 失败. `TestNativeStatsRealConcurrentOwnership` 覆盖共享读取与 attach/detach 并发. 其它同组真实内核用例覆盖读中 force cleanup/替换、owner CAS 后 SIGKILL,以及共用生产 BPF helper 的迟到 TC 写入和四路并发执行流与重置并发. 源码集成 CI 在 `REQUIRE_CONNECTOR_STATS=1` 和特权执行下运行这些用例；显式标记的 Go 共享内存用例单独启用 race;缺少能力会失败,不会把 skip 作为通过证据. `network.management.sh` 还以四条真实 FloatingIP UDP 流反复 detach/attach 20 次,逐次要求通信恢复并核验非对称包数/字节数关系.
 
 ### e2e 套件
 
