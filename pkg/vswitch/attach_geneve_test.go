@@ -452,7 +452,8 @@ func TestAttachPublishesDataplaneUpLast(t *testing.T) {
 	}
 }
 
-func TestConcurrentAttachDifferentSlotsOverlapWithoutControlLock(t *testing.T) {
+// Race coverage: concurrent attachments share switch control and slot publication state.
+func TestRaceConcurrentAttachDifferentSlotsOverlapWithoutControlLock(t *testing.T) {
 	defer resetDeps()
 	s, _ := newGeneveAttachTestContext(&SwitchConfig{N_ports: 2}, true)
 	acquireControlLockFn = func(string) (*ControlLock, error) {
@@ -491,7 +492,8 @@ func TestConcurrentAttachDifferentSlotsOverlapWithoutControlLock(t *testing.T) {
 	}
 }
 
-func TestConcurrentAttachSameSlotSingleCASWinner(t *testing.T) {
+// Race coverage: competing attachments mutate one shared slot and its allocation state.
+func TestRaceConcurrentAttachSameSlotSingleCASWinner(t *testing.T) {
 	defer resetDeps()
 	s, _ := newGeneveAttachTestContext(&SwitchConfig{N_ports: 1}, true)
 	writeGeneveOptsFn = func(BPFMap, uint32, *GeneveOptsValue) error { return nil }

@@ -72,7 +72,8 @@ func TestPrepareTapFDListenPathRejectsNonSocket(t *testing.T) {
 	}
 }
 
-func TestTapFDServerCloseWaitsForHandlers(t *testing.T) {
+// Race coverage: Close overlaps an admitted handler and shared server shutdown state.
+func TestRaceTapFDServerCloseWaitsForHandlers(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "tapfd.sock")
 	addr, err := net.ResolveUnixAddr("unix", sock)
 	if err != nil {
