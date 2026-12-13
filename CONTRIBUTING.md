@@ -9,9 +9,8 @@ Thank you for contributing to `kuasar-sandbox/connector`.
 ## Contribution workflow
 
 Use a public Fork and a topic branch. Contributors can open issues, review changes
-and propose PRs without upstream write access. Maintainers review changes, arrange
-trusted validation and squash merge; direct pushes to upstream `main` are not the
-contribution path.
+and propose PRs without upstream write access. Maintainers review changes, verify
+the CI results and squash merge the PR. Do not push directly to upstream `main`.
 
 ## Prepare a Fork
 
@@ -107,29 +106,19 @@ third-party or differently licensed material.
 
 ## CI and merge policy
 
-The membership lookup checks the PR author, not the maintainer who reruns a job.
-A rerun does not admit a non-member author. Use the central
-[maintainer reception procedure](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/CONTRIBUTING.md#ci-eligibility-and-external-contributions)
-to preserve attribution and validate an adopted candidate. Updated source commits
-require fresh inspection and CI; prior reception does not cover new changes.
-
-The repository's trusted default-branch wrapper handles pull-request events;
-candidate workflow files never decide admission or obtain control-plane secrets.
+The trusted default-branch workflow handles admission. Candidate code receives
+no control-plane or release credentials.
 The [central CI contract](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci.md)
 owns the current workflow entry points, exact status names, companion declaration
 syntax, source selection and executable evidence checks. Do not copy those
 identifiers into another independently maintained workflow guide.
 
-All contributors may submit public Fork PRs. Access to a privileged integration
-runner is a separate trust decision, not a condition for opening an issue or PR.
-Automatic candidate execution accepts non-draft same-repository PRs and Fork PRs
-whose author is an active organization member; it does not run arbitrary external
-Fork code with organization credentials. For other contributors, a maintainer
-reviews the change and may prepare a trusted upstream candidate PR, preserving
-commit authorship, linking the original discussion and recording the source and
-reviewed diff. The trusted candidate receives the normal tests and review. Do not
-change membership, weaken admission or execute unreviewed Fork code merely to get
-a check result. Drafts defer integration execution and are not merge candidates.
+CI starts automatically on ready PRs from any public fork or the upstream
+repository. You need neither organization membership nor maintainer approval to
+start CI. Push updates to the same branch to run CI again on the original PR.
+Drafts wait until you mark them ready for review. Companion PRs may also come
+from public forks. CI verifies each companion's current base, head and
+integration commit.
 
 Before normal squash merge, verify all of the following against live GitHub state:
 

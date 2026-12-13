@@ -8,7 +8,7 @@
 
 ## 贡献流程
 
-使用公开 Fork 和主题分支。贡献者无需上游写权限即可提交 Issue、参与评审和提出 PR。维护者负责审查、安排可信验证并执行 squash merge；直接推送上游 `main` 不是贡献流程。
+使用公开 Fork 和主题分支。贡献者无需上游写权限即可提交 Issue、参与评审和提出 PR。维护者评审修改、核对 CI 结果并执行 squash merge。请勿直接推送至上游 `main`。
 
 ## 准备 Fork
 
@@ -83,11 +83,9 @@ CI 的普通测试使用 `-skip=^TestRace`，已标记用例单独使用
 
 ## CI 与合并规则
 
-成员资格检查针对 PR 作者，而非重新运行任务的维护者。重跑不会使非成员作者获得准入。采用[统一维护者接收流程](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/CONTRIBUTING_zh.md#ci-准入与外部贡献)，保留署名并验证接收的候选。源码提交更新后必须重新检查和运行 CI；此前的接收不覆盖新增修改。
+仓库默认分支中的可信工作流负责准入。候选代码无法取得控制面或发行凭据。[统一 CI 契约](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci_zh.md)定义当前工作流入口、精确状态名、companion 声明语法、源码选择与可执行证据检查。不要把这些标识复制到另一份独立维护的工作流指南。
 
-仓库可信默认分支中的 wrapper 处理 Pull Request 事件；候选工作流文件不能决定自身准入，也不能获取控制面秘密。[统一 CI 契约](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci_zh.md)定义当前工作流入口、精确状态名、companion 声明语法、源码选择与可执行证据检查。不要把这些标识复制到另一份独立维护的工作流指南。
-
-所有贡献者均可提交公开 Fork PR。能否访问特权集成 Runner 是独立的信任判断，不是创建 Issue 或 PR 的前提。自动候选执行接受同仓非 Draft PR，以及作者为活跃组织成员的 Fork PR；不会使用组织凭据运行任意外部 Fork 代码。对其他贡献者，维护者先审查修改，再按需建立可信上游候选 PR，保留提交作者、链接原讨论，并记录源码与已审查差异。可信候选仍接受正常测试和评审。不得仅为取得检查结果而改变成员身份、放宽准入或执行未经审查的 Fork 代码。Draft 延后集成执行，不能作为合并候选。
+来自任意公开 Fork 或上游仓库的 PR 进入 Ready 状态后，CI 都会自动运行，无需加入组织或等待维护者批准。向同一分支推送更新即可在原 PR 上重新验证。Draft PR 在转为 Ready 后开始验证。跨仓配套 PR（companion）也可以来自公开 Fork。CI 会逐一核对各 PR 当前的 base、head 和合并提交。
 
 正常 squash merge 前，必须依据 GitHub 实时状态确认：
 
