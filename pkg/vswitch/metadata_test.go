@@ -76,15 +76,18 @@ func TestSharedActivationRecord(t *testing.T) {
 	m := &mockMetadataMap{}
 	b := &uplink.Binding{
 		Activating: true, Main: uplink.Device{Name: "pub0", Index: 2},
-		Host: uplink.Device{Name: "ch123", Index: 3}, Private: uplink.Device{Name: "cp123", Index: 4},
+		Host: uplink.Device{Name: "ch123", MAC: "02:00:00:00:01:01"}, Private: uplink.Device{Name: "cp123", MAC: "02:00:00:00:01:02"},
+		PeerNamespace: 42,
 	}
 	for stage := range 4 {
 		switch stage {
 		case 1:
+			b.Host.Index, b.Private.Index = 3, 4
 			b.Filter, b.FilterPriority, b.TransitIngress = 7, 2, 13
 		case 2:
 			b.Persistent = true
 		case 3:
+			b.GuardianConfirmed = true
 			b.Activating = false
 		}
 		if err := SaveMetadata(m, &SwitchMetadata{Shared: b}); err != nil {
@@ -92,6 +95,7 @@ func TestSharedActivationRecord(t *testing.T) {
 		}
 		meta, err := LoadMetadata(m)
 		if err != nil || meta.Shared == nil || meta.Shared.Activating != b.Activating ||
+			meta.Shared.GuardianConfirmed != b.GuardianConfirmed || meta.Shared.PeerNamespace != b.PeerNamespace ||
 			meta.Shared.Persistent != b.Persistent || meta.Shared.Filter != b.Filter ||
 			meta.Shared.FilterPriority != b.FilterPriority || meta.Shared.TransitIngress != b.TransitIngress ||
 			meta.Shared.Host != b.Host || meta.Shared.Private != b.Private || meta.TransitDev != "" {

@@ -56,13 +56,42 @@ PY
         # Both Slots share a route. Only the larger one must fail readiness.
         host=$(ip -o link | awk -F': ' '$2 ~ /^ch/ {split($2,n,"@");print n[1]}')
         peer="cp${host#ch}"
+        check_carrier() {
+            local slots before state
+            "${ctl[@]}" status sw --ready >/dev/null
+            slots=$("${ctl[@]}" show slots sw)
+            before=$(tc filter show dev pub0 ingress)
+            for state in down up; do
+                ip link set ext0 "$state"
+                if [[ $state == down ]]; then
+                    if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
+                    "${ctl[@]}" status sw | grep 'pub0.*carrier'
+                else
+                    "${ctl[@]}" status sw --ready >/dev/null
+                fi
+                [[ $("${ctl[@]}" show slots sw) == "$slots" ]]
+                [[ $(tc filter show dev pub0 ingress) == "$before" ]]
+                python3 - <<'PORTS'
+import errno, socket
+for port in (50000, 50001):
+    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind(('198.18.0.1', port))
+        except OSError as exc:
+            assert exc.errno == errno.EADDRINUSE, exc
+        else:
+            raise AssertionError(('lost UDP lease', port))
+PORTS
+            done
+        }
+        check_carrier
         ip -n plane link set sw-t1 mtu 1230
         ip -n plane link set sw-t2 mtu 1350
         for n in 1 2; do
             "${ctl[@]}" attach sw --port=$n --generation=1 --inner-ip=10.0.0.$n \
                --transit-gateway-ip=198.18.0.2 --transit-geneve-vni=100 >/dev/null
         done
-        "${ctl[@]}" status sw --ready >/dev/null
+        check_carrier
         ip route add table 241 198.18.0.2/32 dev pub0 mtu 1300
         ip rule add iif "$host" from 198.18.0.1/32 lookup 241
         check_low() {

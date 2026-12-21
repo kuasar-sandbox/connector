@@ -48,16 +48,12 @@ func prepareShared(cfg *Config, ns *netns.NetNS) (*uplink.Binding, *bpf.Objects,
 		return nil, nil, fmt.Errorf("shared transit MTU %d cannot carry port MTU %d plus %d", mtu, b.PortMTU, overhead)
 	}
 	b.NextHop = transitNextHop(cfg)
-	if err = b.CreatePair(ns); err != nil {
+	// Only plan the addresses for the BPF constants. Wait for pinned
+	// metadata and initialized Slots before creating either endpoint.
+	b.Activating = true
+	l2, err := b.PlanWorkerPair(ns)
+	if err != nil {
 		return nil, nil, err
-	}
-	l2 := [13]byte{1}
-	for i, s := range []string{b.Host.MAC, b.Private.MAC} {
-		mac, err := net.ParseMAC(s)
-		if err != nil {
-			return b, nil, err
-		}
-		copy(l2[1+i*6:], mac)
 	}
 	objects, err := bpf.LoadTransitObjects(l2, b.Peer)
 	return b, objects, err
@@ -75,11 +71,10 @@ func transitPorts(c *Config) []uint16 {
 }
 
 func activateShared(cfg *Config, ns *netns.NetNS, objects *bpf.Objects, b *uplink.Binding) (string, error) {
-	b.Activating = true
 	record := func() error {
 		return updateSwitchMetadataFields(objects.Maps.Metadata, func(m *SwitchMetadata) { m.Shared = b })
 	}
-	if err := record(); err != nil {
+	if err := b.CreateWorkerPair(ns, record); err != nil {
 		return "", err
 	}
 	info, err := objects.Programs.IngressTransit.Info()

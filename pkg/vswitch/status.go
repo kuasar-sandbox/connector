@@ -137,6 +137,11 @@ func checkSharedTransit(meta *SwitchMetadata, cfg *SwitchConfig, slots *MmappedS
 	if err := b.Check(); err != nil {
 		return err
 	}
+	// Carrier loss affects readiness even without Slots. The guardian keeps
+	// the leases across a transient loss and only checks ownership.
+	if up, carrier := b.LinkState(); !up || !carrier {
+		return fmt.Errorf("shared Transit %s has no carrier", b.Main.Name)
+	}
 	if slots == nil {
 		return nil
 	}

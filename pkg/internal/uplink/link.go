@@ -38,6 +38,7 @@ func device(link netlink.Link) Device {
 type Binding struct {
 	Pool                  bool
 	Namespace             uint64
+	PeerNamespace         uint64 `json:",omitempty"`
 	Main, Host, Private   Device
 	Addresses             []netip.Prefix
 	Peer                  bool
@@ -45,6 +46,7 @@ type Binding struct {
 	Limit                 int
 	PortMTU               int
 	Persistent            bool
+	GuardianConfirmed     bool `json:",omitempty"`
 	Activating            bool `json:",omitempty"`
 	TransitIngress        int  `json:",omitempty"`
 	NextHop               string
@@ -197,7 +199,7 @@ func (d Device) lookup() (netlink.Link, error) {
 	return l, nil
 }
 
-func (b *Binding) Check() error {
+func (b *Binding) checkMain() error {
 	current, err := Inspect(b.Main.Name, nil)
 	if err != nil {
 		return err
@@ -212,6 +214,13 @@ func (b *Binding) Check() error {
 		if !slices.Contains(current.Addresses, p) {
 			return fmt.Errorf("%s no longer owns %s", b.Main.Name, p)
 		}
+	}
+	return nil
+}
+
+func (b *Binding) Check() error {
+	if err := b.checkMain(); err != nil {
+		return err
 	}
 	if b.Host.Name != "" {
 		host, err := b.Host.lookup()
@@ -282,9 +291,54 @@ func PeerSupported() (bool, error) {
 
 func nameSuffix() string { var n [6]byte; rand.Read(n[:]); return hex.EncodeToString(n[:]) }
 
+// PlanWorkerPair chooses the two locally administered MACs before loading
+// BPF. Neither endpoint exists until the switch has pinned recovery metadata.
+func (b *Binding) PlanWorkerPair(ns *netns.NetNS) ([13]byte, error) {
+	l2 := [13]byte{1}
+	if ns == nil {
+		return l2, errors.New("shared Transit requires a switch namespace")
+	}
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(int(ns.Handle()), &stat); err != nil {
+		return l2, err
+	}
+	if stat.Ino == b.Namespace {
+		return l2, errors.New("shared Transit requires a separate switch namespace")
+	}
+	peer, err := PeerSupported()
+	if err != nil {
+		return l2, err
+	}
+	b.Peer = peer
+	b.PeerNamespace = stat.Ino
+	suffix := nameSuffix()
+	b.Host.Name, b.Private.Name = "ch"+suffix, "cp"+suffix
+	rand.Read(l2[1:])
+	for _, i := range []int{1, 7} {
+		l2[i] = l2[i]&0xfc | 2
+	}
+	b.Host.MAC = net.HardwareAddr(l2[1:7]).String()
+	b.Private.MAC = net.HardwareAddr(l2[7:]).String()
+	return l2, nil
+}
+
+// CreateWorkerPair requires the plan in the initial switch metadata. Record
+// the kernel-assigned indexes before bringing either endpoint up.
+func (b *Binding) CreateWorkerPair(ns *netns.NetNS, record func() error) error {
+	if ns == nil || record == nil || !b.Activating {
+		return errors.New("missing shared Transit activation state")
+	}
+	return b.createPair(ns, record)
+}
+
 // CreatePair owns both ends, never the borrowed interface. A nil namespace
 // keeps the private receiver in the caller's namespace (VPP AF_PACKET).
 func (b *Binding) CreatePair(ns *netns.NetNS) error {
+	if ns != nil {
+		if _, err := b.PlanWorkerPair(ns); err != nil {
+			return err
+		}
+	}
 	return b.createPair(ns, nil)
 }
 
@@ -296,58 +350,67 @@ func (b *Binding) CreateGatewayPair(record func() error) error {
 }
 
 func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
-	if err = b.Check(); err != nil {
+	if err = b.checkMain(); err != nil {
 		return err
 	}
 	if err = features.HaveProgramHelper(ebpf.SchedCLS, asm.FnRedirectNeigh); err != nil {
 		return fmt.Errorf("shared uplink needs redirect_neigh: %w", err)
 	}
 	b.LocalReceiver = ns == nil
-	suffix := nameSuffix()
 	attr := netlink.NewLinkAttrs()
-	attr.Name = "ch" + suffix
 	attr.MTU = ReceiveMTU
 	v := netlink.NewVeth(attr)
-	v.PeerName = "cp" + suffix
 	v.PeerMTU = ReceiveMTU
-	if ns != nil {
-		var stat syscall.Stat_t
-		if err = syscall.Fstat(int(ns.Handle()), &stat); err != nil {
+	if ns == nil {
+		suffix := nameSuffix()
+		v.Name, v.PeerName = "ch"+suffix, "cp"+suffix
+		if record != nil {
+			b.Host.Name, b.Private.Name = v.Name, v.PeerName
+			if err = record(); err != nil {
+				return err
+			}
+		}
+	} else {
+		if !b.workerNamespace(ns) {
+			return errors.New("shared Transit namespace changed")
+		}
+		v.Name, v.PeerName = b.Host.Name, b.Private.Name
+		if v.HardwareAddr, err = net.ParseMAC(b.Host.MAC); err != nil {
 			return err
 		}
-		if stat.Ino == b.Namespace {
-			return errors.New("shared Transit requires a separate switch namespace")
-		}
-		b.Peer, err = PeerSupported()
-		if err != nil {
+		if v.PeerHardwareAddr, err = net.ParseMAC(b.Private.MAC); err != nil {
 			return err
 		}
 		v.PeerNamespace = netlink.NsFd(ns.Handle())
 	}
-	if record != nil {
-		b.Host.Name, b.Private.Name = attr.Name, v.PeerName
-		if err = record(); err != nil {
-			return err
-		}
-	}
 	if err = netlink.LinkAdd(v); err != nil {
 		return fmt.Errorf("create private pair: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = netlink.LinkDel(v)
-		}
-	}()
-	host, err := netlink.LinkByName(attr.Name)
+	// Recorded worker activation always rolls back through RemoveWorker,
+	// including errors before either ifindex has been persisted.
+	if ns == nil || record == nil {
+		defer func() {
+			if err != nil {
+				_ = netlink.LinkDel(v)
+			}
+		}()
+	}
+	host, err := netlink.LinkByName(v.Name)
 	if err != nil {
 		return err
 	}
 	if record != nil {
-		peer, e := netlink.LinkByName(v.PeerName)
-		if e != nil {
-			return e
+		if ns != nil {
+			if err = b.identifyWorkerPair(ns, host); err != nil {
+				return err
+			}
+		} else {
+			peer, e := netlink.LinkByName(v.PeerName)
+			if e != nil {
+				return e
+			}
+			b.Host, b.Private = device(host), device(peer)
 		}
-		b.Host, b.Private = device(host), device(peer)
 		if err = record(); err != nil {
 			return err
 		}
@@ -373,7 +436,7 @@ func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
 			return err
 		}
 		if record != nil && device(private) != b.Private {
-			return errors.New("private gateway peer changed during setup")
+			return errors.New("private peer changed during setup")
 		}
 		b.Private = device(private)
 		return netlink.LinkSetUp(private)
@@ -446,15 +509,20 @@ func findFilter(d Device, name string, id int) (*netlink.BpfFilter, error) {
 // CheckTransitIngress runs in the switch namespace. The relay's other
 // filters belong to the owner namespace and are checked by Check.
 func (b *Binding) CheckTransitIngress() error {
-	if b.TransitIngress == 0 { // Switches created before program IDs were recorded.
-		return nil
-	}
 	peer, err := b.Private.lookup()
 	if err != nil {
 		return err
 	}
 	if peer.Type() != "veth" || peer.Attrs().ParentIndex != b.Host.Index {
 		return errors.New("shared Transit peer changed")
+	}
+	// bpf_redirect transmits through the host veth. Its peer enforces
+	// the receiving MTU before the decapsulation program can run.
+	if !b.Peer && peer.Attrs().MTU < ReceiveMTU {
+		return fmt.Errorf("shared Transit peer %s below receive MTU %d", b.Private.Name, ReceiveMTU)
+	}
+	if b.TransitIngress == 0 { // Switches created before program IDs were recorded.
+		return nil
 	}
 	filters, err := netlink.FilterList(peer, netlink.HANDLE_MIN_INGRESS)
 	if err != nil {
@@ -469,6 +537,77 @@ func (b *Binding) CheckTransitIngress() error {
 		}
 	}
 	return fmt.Errorf("shared Transit ingress program %d missing on %s", b.TransitIngress, b.Private.Name)
+}
+
+// An interrupted LinkAdd can leave the planned pair without recorded
+// indexes. A name match alone cannot establish ownership in either namespace.
+func (b *Binding) identifyWorkerPair(ns *netns.NetNS, host netlink.Link) error {
+	var peer netlink.Link
+	err := ns.Do(func() error {
+		var e error
+		peer, e = netlink.LinkByName(b.Private.Name)
+		return e
+	})
+	var missing netlink.LinkNotFoundError
+	if host == nil && errors.As(err, &missing) {
+		// Both names can disappear on a rename. Preserve the intent if
+		// either planned address still exists in its original namespace.
+		if err := b.Host.confirmAbsent(); err != nil {
+			return err
+		}
+		return ns.Do(b.Private.confirmAbsent)
+	}
+	if err != nil {
+		return err
+	}
+	if host == nil || host.Type() != "veth" || peer.Type() != "veth" ||
+		device(host).MAC != b.Host.MAC || device(peer).MAC != b.Private.MAC ||
+		host.Attrs().ParentIndex != peer.Attrs().Index || peer.Attrs().ParentIndex != host.Attrs().Index {
+		return errors.New("cannot confirm planned shared Transit pair")
+	}
+	b.Host, b.Private = device(host), device(peer)
+	return nil
+}
+
+func (d Device) confirmAbsent() error {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		if l.Attrs().Name == d.Name || l.Attrs().HardwareAddr.String() == d.MAC {
+			return fmt.Errorf("cannot confirm absence of planned device %s", d.Name)
+		}
+	}
+	return nil
+}
+
+func (b *Binding) workerNamespace(ns *netns.NetNS) bool {
+	var stat syscall.Stat_t
+	return ns != nil && syscall.Fstat(int(ns.Handle()), &stat) == nil && stat.Ino == b.PeerNamespace
+}
+
+// RemoveWorker recovers the narrow gap between LinkAdd and the metadata
+// update. Keep the pins for a retry if the original pair cannot be verified.
+func (b *Binding) RemoveWorker(ns *netns.NetNS) error {
+	if b.Activating && b.Host.Name != "" && b.Host.Index == 0 {
+		owner, err := namespace()
+		if err != nil {
+			return err
+		}
+		if owner != b.Namespace || !b.workerNamespace(ns) {
+			return errors.New("cannot confirm shared Transit namespaces")
+		}
+		host, err := netlink.LinkByName(b.Host.Name)
+		var missing netlink.LinkNotFoundError
+		if err != nil && !errors.As(err, &missing) {
+			return err
+		}
+		if err := b.identifyWorkerPair(ns, host); err != nil {
+			return err
+		}
+	}
+	return b.Remove()
 }
 
 // Resolve by the original index. A different device can already have the
@@ -545,9 +684,10 @@ func (b *Binding) Remove() error {
 			if lookupErr != nil && !errors.As(lookupErr, &missing) {
 				return fmt.Errorf("verify shared TAP release: %w", lookupErr)
 			}
-			// Even an old guardian without a completion signal owns its
-			// renamed TAP. A non-TAP replacement cannot be that device.
-			if lookupErr != nil || (link.Type() != "tuntap" && link.Type() != "tun") {
+			// Older or unconfirmed guardians may still hold a renamed TAP.
+			// A confirmed guardian holds its signal even across a rename.
+			if lookupErr != nil || (link.Type() != "tuntap" && link.Type() != "tun") ||
+				(b.GuardianConfirmed && device(link) != b.Tap) {
 				fd, err := b.guardianSignal()
 				if err == nil {
 					unix.Close(fd)
