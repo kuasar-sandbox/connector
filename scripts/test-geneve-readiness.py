@@ -63,8 +63,9 @@ class GeneveReadinessTests(unittest.TestCase):
         for payload in (b"hello-geneve", b"hello-geneve\nextra", b"wrong-marker\n"):
             with self.subTest(payload=payload), receiver() as (process, port):
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
+                    # Context exit sends EOF. The extra-byte case can reject and
+                    # close before a separate shutdown call reaches the kernel.
                     connection.sendall(payload)
-                    connection.shutdown(socket.SHUT_WR)
                 _, error = process.communicate(timeout=2)
                 self.assertNotEqual(process.returncode, 0)
                 self.assertIn(b"TCP payload", error)
