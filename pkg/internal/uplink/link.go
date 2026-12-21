@@ -16,6 +16,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/features"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 
 	"github.com/kuasar-sandbox/connector/pkg/netns"
@@ -326,7 +327,7 @@ func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
 	}
 	// fib_lookup checks IN_DEV_FORWARD on the lookup input, even for a
 	// simple egress check on Linux 5.10. Enable it only on our private veth.
-	if err = os.WriteFile("/proc/sys/net/ipv4/conf/"+b.Host.Name+"/forwarding", []byte("1"), 0600); err != nil {
+	if err = b.enablePrivateForwarding(); err != nil {
 		return fmt.Errorf("private route lookup: %w", err)
 	}
 	if err = netlink.LinkSetUp(host); err != nil {
@@ -347,6 +348,41 @@ func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
 		return ns.Do(up)
 	}
 	return up()
+}
+
+// Enable FIB lookups on the newly created private veth only. The node image
+// keeps /proc/sys read-only. Use the per-link IPv4 configuration API and
+// verify the setting before bringing the device up.
+func (b *Binding) enablePrivateForwarding() error {
+	host, err := b.Host.lookup()
+	if err != nil {
+		return err
+	}
+	if host.Type() != "veth" || b.Host.Index <= 0 || b.Host.Index == b.Main.Index {
+		return errors.New("invalid private veth")
+	}
+	const ipv4DevconfForwarding = 1 // IPV4_DEVCONF_FORWARDING in linux/ip.h
+	req := nl.NewNetlinkRequest(unix.RTM_NEWLINK, unix.NLM_F_ACK)
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = int32(b.Host.Index)
+	req.AddData(msg)
+	spec := nl.NewRtAttr(unix.IFLA_AF_SPEC, nil)
+	inet := spec.AddRtAttr(unix.AF_INET, nil)
+	conf := inet.AddRtAttr(unix.IFLA_INET_CONF, nil)
+	conf.AddRtAttr(ipv4DevconfForwarding, nl.Uint32Attr(1))
+	req.AddData(spec)
+	if _, err = req.Execute(unix.NETLINK_ROUTE, 0); err != nil {
+		return err
+	}
+	value, err := os.ReadFile("/proc/sys/net/ipv4/conf/" + b.Host.Name + "/forwarding")
+	if err != nil {
+		return err
+	}
+	if string(value) != "1\n" {
+		return fmt.Errorf("IPv4 forwarding unavailable on private veth %s", b.Host.Name)
+	}
+	_, err = b.Host.lookup()
+	return err
 }
 
 func (b *Binding) filter() (*netlink.BpfFilter, error) {
