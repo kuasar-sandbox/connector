@@ -20,7 +20,7 @@ Egress 是通过文件配置的 IPv4 Geneve 转发网关，提供有序 ACL、TC
 
 安装同一组件版本的两个可执行文件。默认先解析 `connector-ctl` 的符号链接，再在实际可执行文件所在目录定位 `connector-vpp`，工作目录和 `PATH` 均不决定数据面路径。保留完整 `bin/` 目录；可选 `vpp` 字段提供绝对路径覆盖。全静态数据面无需另装 VPP 包、共享库目录或外部插件集合。
 
-配置中的网关/SNAT 地址归 VPP 所有，Linux 不得在同一接口重复持有这些地址；无关 Linux IPv4 地址可以保留。外部网络所有者负责 uplink、MTU、UP 状态、可达下一跳和所选 SNAT 地址的回程。主机默认路由不隐式构成 Pool 出口。数据面处理 AF_PACKET 校验和和 TCP 分段元数据，无需改变借用设备或外部对端。
+专用接口配置中的网关和 SNAT 地址归 VPP 所有。Linux 不得在同一接口重复持有这些地址，可以保留无关 IPv4 地址。外部网络所有者负责 uplink、MTU、UP 状态、可达下一跳和所选 SNAT 地址的回程。主机默认路由不隐式构成 Pool 出口。数据面处理 AF_PACKET 校验和和 TCP 分段元数据，无需改变借用设备或外部对端。
 
 ### 独立本地网关
 
@@ -89,6 +89,30 @@ attachments:
 
 `port` 在共享入口必须声明 `geneve_ports`，专用入口省略时接受全部非零端口。`vni` 与 `tlv` 固定使用 UDP 6081，须省略该字段。仅按实际来源合并匹配 attachment 的端口。收窄集合会撤销失去准入的连接，最后一个使用者退出后才归还端口。入站归属与端口独占、TC 及分片要求见[借用 Linux 主口](vswitch_zh.md#借用-linux-主口)。`egress validate` 离线检查声明，`serve` 启动时核对设备并独占端口。替换主口前先停止服务。
 
+#### 共享 Pool 出口
+
+在上例中，可将接口声明扩展如下。Area 只需引用该接口。接口可只承载 Pool，也可以同时承载 Geneve。每个上联只允许一个可用的 Linux IPv4 地址。
+
+```yaml
+# gateway.yaml
+interfaces:
+  - name: eth0
+    snat_ports: ["40000-40999", "42000-42999"]
+# area.yaml
+pools:
+  - name: public
+    interface: eth0
+    max_connections: 256
+```
+
+共享 Pool 省略 `addresses` 和 `next_hop`。VPP 在所选 Pool 做一次 SNAT。Geneve 与业务回包使用不同的私有接口和路由表。Linux 继续管理主口的 IP、ARP、邻居和路由。主地址不会加入全局 NAT 地址池。
+
+- 部署方负责把同址其他 NAT 的 TCP、UDP 范围与这些端口分开。socket 独占无法阻止其他 NAT。显式范围冲突时拒绝整份候选。没有其他同址 NAT 时可省略 `snat_ports`，自动分别取得最多 1024 个 TCP、UDP 端口。为每个资源预留一个 FD，另为重载、Egress 运行和诊断留出余量。
+- Echo 单独用 ping socket 获取最多 256 个 ID。权限不足时 `echo_error` 给出原因。共享接口默认不接管无端口协议。仅部署方能保证该主地址的 GRE 完全归 Egress 使用时，才在接口显式配置 `exclusive_protocols: [47]`。同址同远端只有一条 GRE 映射。其他无端口协议使用专用出口。
+- `status.json` 的 `shared_uplinks["eth0/pool"]` 显示各协议容量、排空数、私有接收容量和实际发送 MTU。一次分配最多尝试 128 个候选，触及探测上限与集合耗尽分别计数。端口范围收窄或最后一个 Pool 迁往其他已配置接口时，存量连接沿用原出口。即使只剩 TCP、Echo 或 GRE 映射，原出口也会保留一个 UDP 套接字，用于确认分片和协议归属。`draining` 归零后才可将这些 UDP 端口交给 Geneve。改变接口角色需重启。
+- `uplink_mtu` 取主口与所有 IPv4 路由表中经过该主口的单播路径 MTU 下限。该值同时约束新旧连接和 DNAT 后的发送。无法确定时暂停对应出口，确认恢复后重新启用。私有接收容量不放宽发送限制。
+- 入站 IPv4 分片先有界重组。Linux 与 VPP 各自选择出站 IPv4 ID，无法保证同源、同目的、同协议的并行分片不会冲突，下游分片也有此限制。要求可靠并行分片时使用独立地址或专用出口，或控制包长并设置 DF。
+
 ## 文件与 reload
 
 主配置和 Area 文件采用 YAML，同时接受其 JSON 子集。`areas` 可包含内联 Area 对象，`area_files` 列出每个包含一个 Area 对象的文件，其相对路径以主配置所在目录解析。两者组成一个完整校验集合。未知字段、重复成员、重复 Area、无效引用、尾随值均被拒绝。
@@ -113,10 +137,10 @@ reload 支持 Area 增删、ACL/DNAT/路由/Pool、接入来源及 peer 回程�
 
 | 对象 | 含义 |
 |---|---|
-| Interface | Linux 设备名、VPP 拥有的 IPv4 `address` 前缀和物理 L3 `mtu`。 |
+| Interface | Linux 设备名。专用接口填写 IPv4 `address` 前缀和物理 L3 `mtu`，共享接口同时省略两者。 |
 | Attachment | `name`、`interface`、可选 `peer` 来源列表、可选回程 `next_hop`、`locator` 及 TLV 解码字段。`locator` 默认 `port`；`inner_mtu` 默认 1500，`mtu` 默认采用接口 MTU。Ether/IP 封装从报文确定；Ether 源 MAC 作为不透明回程信息保留。 |
 | Area | 逻辑 `vni`、有序 `acl`、有序 TCP/UDP `dnat`、最长前缀 `routes` 和 Pool。 |
-| Pool | Area 内唯一的 `name`，直接定义 `interface`、同链路 `next_hop` 和 SNAT `addresses`；路由与 DNAT 按名称引用。`max_connections` 限制每个外层接入在该 Pool 的存活 NAT 映射，零或省略取消业务额度。 |
+| Pool | Area 内唯一的 `name`，通过 `interface` 选择出口。专用出口还要指定 `next_hop` 和 `addresses`。路由与 DNAT 按名称引用。`max_connections` 限制每个外层接入在该 Pool 的存活 NAT 映射，零或省略取消业务额度。 |
 | Match | 目的 IP/CIDR/范围、协议和端口集合，写法见下文；端口仅适用于 TCP/UDP。`any` 也覆盖其他普通 IPv4 协议。 |
 
 ACL 对 DNAT 前的原始目的地址执行 first-match/default-allow。DNAT 命中直接选择其 Pool，否则使用最长前缀路由。单 Pool 省略 `routes` 时作为默认出口；显式 `routes: []` 关闭普通路由，但 DNAT 仍可使用 Pool。多 Pool 必须显式配置 routes；没有 Pool 的 Area 没有出口。`routes: null` 无效。无匹配路由、所选 Pool 耗尽或出口不可用时失败，不选择其他 Pool。没有端口的 IPv4 协议在远端地址/协议元组重叠时需要不同公网地址，因为无法用转换端口区分回包。

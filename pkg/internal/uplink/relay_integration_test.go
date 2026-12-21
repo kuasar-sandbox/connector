@@ -4,6 +4,7 @@ package uplink
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
@@ -92,6 +93,7 @@ func TestLease(t *testing.T) {
 	if _, err := b.Resolve(net.ParseIP("198.18.0.4"), 100); err == nil {
 		t.Fatal("accepted local gateway")
 	}
+	t.Run("pool", testPool)
 	ns, err := netns.GetByName("sw")
 	if err != nil {
 		t.Fatal(err)
@@ -170,6 +172,7 @@ func TestLease(t *testing.T) {
 			recv(sock, 4096)
 		}
 	}
+	testSegmentedSend(t, b, ns)
 	if err := r.holder.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -204,4 +207,196 @@ func TestLease(t *testing.T) {
 	if b.Check() == nil {
 		t.Fatal("missing lease owner not detected")
 	}
+}
+
+// One large skb crosses the private device. The outer NIC has a 1500 B
+// MTU and must send all four 1024 B UDP segments to the remote endpoint.
+func testSegmentedSend(t *testing.T, b *Binding, ns *netns.NetNS) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"addr", "add", "198.18.0.1/24", "dev", b.Private.Name},
+		{"neigh", "replace", "198.18.0.2", "dev", b.Private.Name, "lladdr", b.Host.MAC, "nud", "permanent"},
+	} {
+		if out, err := exec.Command("ip", append([]string{"-n", "sw"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("sw setup: %v: %s", err, out)
+		}
+	}
+	remoteNS, err := netns.GetByName("remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteNS.Close()
+	var rx *net.UDPConn
+	dst := &net.UDPAddr{IP: net.ParseIP("198.18.0.2"), Port: 60100}
+	if err := remoteNS.Do(func() error {
+		var err error
+		rx, err = net.ListenUDP("udp4", dst)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	if err := ns.Do(func() error {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		if err := unix.SetsockoptInt(fd, unix.SOL_UDP, unix.UDP_SEGMENT, 1024); err != nil {
+			return err
+		}
+		return unix.Sendto(fd, make([]byte, 4096), 0, &unix.SockaddrInet4{Addr: [4]byte(dst.IP.To4()), Port: dst.Port})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rx.SetReadDeadline(time.Now().Add(time.Second))
+	var buf [4096]byte
+	for i := range 4 {
+		if n, err := rx.Read(buf[:]); err != nil || n != 1024 {
+			t.Fatalf("GSO segment %d: %d bytes: %v", i, n, err)
+		}
+	}
+}
+
+func testPool(t *testing.T) {
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "pool0"}}
+	if err := netlink.LinkAdd(link); err != nil {
+		t.Fatal(err)
+	}
+	defer netlink.LinkDel(link)
+	a, err := netlink.ParseAddr("192.0.2.1/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = netlink.AddrAdd(link, a); err != nil {
+		t.Fatal(err)
+	}
+	if err = netlink.LinkSetUp(link); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Inspect("pool0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Pool = true
+	if err = b.CreatePair(nil); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Remove()
+	r, err := b.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	busy, err := net.ListenPacket("udp4", "192.0.2.1:49152")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	if _, err = r.ReservePool([]uint16{40000, 49152}, nil, nil); !errors.Is(err, unix.EADDRINUSE) || len(r.fds) != 0 {
+		t.Fatalf("provisional reservations after conflict: %v %d", err, len(r.fds))
+	}
+	var prior unix.Rlimit
+	if err = unix.Getrlimit(unix.RLIMIT_NOFILE, &prior); err != nil {
+		t.Fatal(err)
+	}
+	low := prior
+	low.Cur = 64
+	if err = unix.Setrlimit(unix.RLIMIT_NOFILE, &low); err != nil {
+		t.Fatal(err)
+	}
+	_, limited := r.ReservePool(nil, nil, nil)
+	if err = unix.Setrlimit(unix.RLIMIT_NOFILE, &prior); err != nil {
+		t.Fatal(err)
+	}
+	if limited == nil || len(r.fds) != 0 {
+		t.Fatalf("fd exhaustion did not roll back: %v", limited)
+	}
+	next, err := r.ReservePool(nil, []uint16{49153}, []uint16{47})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next[Resource{UDP, 49152}] || next[Resource{UDP, 49153}] || !next[Resource{TCP, 49152}] {
+		t.Fatal("cross-protocol exclusion")
+	}
+	if err = r.ActivatePool(next); err != nil {
+		t.Fatal(err)
+	}
+	if r.PoolCapacity()["tcp"] != 1024 || r.PoolCapacity()["udp"] != 1024 {
+		t.Fatal(r.PoolCapacity())
+	}
+	if listener, err := net.Listen("tcp4", ":49152"); err == nil {
+		listener.Close()
+		t.Fatal("wildcard TCP bind succeeded")
+	}
+	other := &Relay{Binding: b}
+	other.fds = make(map[Resource]int)
+	if err = other.acquire(Resource{47, 0}); !errors.Is(err, unix.EADDRINUSE) {
+		t.Fatalf("duplicate GRE delegation: %v", err)
+	}
+	next, err = r.ReservePool([]uint16{41000}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.ActivatePool(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.TrimPool([]Resource{{TCP, 49152}}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Draining() {
+		t.Fatal("dropped a referenced port")
+	}
+	if err := r.TrimPool(nil); err != nil {
+		t.Fatal(err)
+	}
+	if r.Draining() {
+		t.Fatal("did not release unused ports")
+	}
+	l, err := net.Listen("tcp4", ":49152")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+
+	// Move the last Pool off this device. Rotate the anchor to a live
+	// UDP mapping, then exercise TCP-only drainage and a repeated reload.
+	next, err = r.ReservePool([]uint16{41000, 41001}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.ActivatePool(next); err != nil {
+		t.Fatal(err)
+	}
+	key := b.Addresses[0].Addr().As4()
+	ips := r.objects.Maps["local_ips"]
+	var anchor [2]byte
+	for _, live := range [][]Resource{{{UDP, 41001}, {TCP, 41000}}, {{TCP, 41000}}} {
+		if err = r.ActivatePool(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err = r.TrimPool(live); err != nil {
+			t.Fatal(err)
+		}
+		if err = ips.Lookup(key, &anchor); err != nil || binary.BigEndian.Uint16(anchor[:]) != 41001 || len(r.fds) != 2 {
+			t.Fatalf("draining relay: %v, anchor %x, leases %v", err, anchor, r.fds)
+		}
+		if sock, err := net.ListenPacket("udp4", "192.0.2.1:41001"); !errors.Is(err, unix.EADDRINUSE) {
+			if sock != nil {
+				sock.Close()
+			}
+			t.Fatalf("draining anchor bind: %v", err)
+		}
+	}
+	if err = r.TrimPool(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = ips.Lookup(key, &anchor); !errors.Is(err, ebpf.ErrKeyNotExist) || len(r.fds) != 0 {
+		t.Fatalf("relay still published after drain: %v, leases %v", err, r.fds)
+	}
+	sock, err := net.ListenPacket("udp4", "192.0.2.1:41001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock.Close()
 }

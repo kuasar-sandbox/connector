@@ -13,11 +13,28 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type relayFragmentId struct {
+	_        structs.HostLayout
+	Src      uint32
+	Dst      uint32
+	Id       uint16
+	Protocol uint8
+	Pad      uint8
+}
+
+type relayOwner struct {
+	_     structs.HostLayout
+	Until uint64
+	Port  uint16
+	_     [6]byte
+}
+
 type relayRelayConfig struct {
 	_    structs.HostLayout
 	Main uint32
 	Host uint32
 	Tap  uint32
+	Pool uint32
 	L2   [12]uint8
 }
 
@@ -74,8 +91,10 @@ type relayProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type relayMapSpecs struct {
-	Leases   *ebpf.MapSpec `ebpf:"leases"`
-	LocalIps *ebpf.MapSpec `ebpf:"local_ips"`
+	Delegated *ebpf.MapSpec `ebpf:"delegated"`
+	Leases    *ebpf.MapSpec `ebpf:"leases"`
+	LocalIps  *ebpf.MapSpec `ebpf:"local_ips"`
+	Outgoing  *ebpf.MapSpec `ebpf:"outgoing"`
 }
 
 // relayVariableSpecs contains global variables before they are loaded into the kernel.
@@ -105,14 +124,18 @@ func (o *relayObjects) Close() error {
 //
 // It can be passed to loadRelayObjects or ebpf.CollectionSpec.LoadAndAssign.
 type relayMaps struct {
-	Leases   *ebpf.Map `ebpf:"leases"`
-	LocalIps *ebpf.Map `ebpf:"local_ips"`
+	Delegated *ebpf.Map `ebpf:"delegated"`
+	Leases    *ebpf.Map `ebpf:"leases"`
+	LocalIps  *ebpf.Map `ebpf:"local_ips"`
+	Outgoing  *ebpf.Map `ebpf:"outgoing"`
 }
 
 func (m *relayMaps) Close() error {
 	return _RelayClose(
+		m.Delegated,
 		m.Leases,
 		m.LocalIps,
+		m.Outgoing,
 	)
 }
 

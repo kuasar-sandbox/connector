@@ -18,11 +18,13 @@ import (
 // Relay is owned by a single control-plane writer. No socket uses REUSEADDR,
 // REUSEPORT or BINDTODEVICE: those can permit a second matching bind.
 type Relay struct {
+	poolLeases
 	*Binding
-	objects *ebpf.Collection
-	tap     *os.File
-	sockets map[netip.AddrPort]int
-	holder  *os.Process
+	objects  *ebpf.Collection
+	tap      *os.File
+	sockets  map[netip.AddrPort]int
+	holder   *os.Process
+	isolated bool
 }
 
 func attach(d Device, name string, p *ebpf.Program) (int, error) {
@@ -96,6 +98,9 @@ func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
 	}
 	delete(spec.Programs, unused)
 	cfg := relayRelayConfig{Main: uint32(b.Main.Index), Host: uint32(b.Host.Index), Tap: uint32(tapLink.Attrs().Index)}
+	if b.Pool {
+		cfg.Pool = 1
+	}
 	for i, s := range []string{b.Private.MAC, b.Host.MAC} {
 		mac, err := net.ParseMAC(s)
 		if err != nil {
@@ -120,13 +125,33 @@ func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
 			return nil, err
 		}
 	}
-	if err = r.Reserve(ports); err != nil {
-		return nil, err
+	if !b.Pool {
+		if err = r.Reserve(ports); err != nil {
+			return nil, err
+		}
 	}
 	if b.Filter, err = attach(b.Main, b.Host.Name, r.objects.Programs[prog]); err != nil {
 		return nil, err
 	}
 	return r, nil
+}
+
+// Isolate closes both TC directions without releasing sockets or modifying
+// the main interface. A replaced device needs a new explicit admission.
+func (r *Relay) Isolate() error {
+	for _, ip := range r.Addresses {
+		if err := r.objects.Maps["local_ips"].Delete(ip.Addr().As4()); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+	}
+	r.isolated = true
+	return nil
+}
+func (r *Relay) Check() error {
+	if r.isolated {
+		return fmt.Errorf("shared uplink %s isolated pending restart", r.Main.Name)
+	}
+	return r.Binding.Check()
 }
 
 // Reserve acquires all additions before changing any live socket. On reload,
@@ -177,6 +202,9 @@ func (r *Relay) drop(ap netip.AddrPort) {
 }
 
 func (r *Relay) Publish(ports []uint16) error {
+	if r.isolated {
+		return nil
+	}
 	if len(ports) == 0 {
 		return errors.New("empty shared Geneve port set")
 	}
@@ -209,6 +237,9 @@ func (r *Relay) Publish(ports []uint16) error {
 }
 
 func (r *Relay) release() {
+	for k := range r.fds {
+		r.dropResource(k)
+	}
 	for ap := range r.sockets {
 		r.drop(ap)
 	}

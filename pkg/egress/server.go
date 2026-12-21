@@ -253,16 +253,24 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		engine.interfaceMACs[name] = mac.String()
 	}
 	engine.neighbors = map[string]string{}
-	for _, r := range shared.links {
+	for _, r := range shared.all {
 		engine.neighbors[r.Private.Name] = r.Host.MAC
 	}
 	if err = engine.Setup(ctx); err != nil {
 		return fmt.Errorf("configure Egress: %w", err)
 	}
+	events, unwatch, err := shared.watch()
+	if err != nil {
+		return err
+	}
+	defer unwatch()
+	if err = shared.refresh(ctx, engine, nil); err != nil {
+		return err
+	}
 	fragCtx, stopFragments := context.WithCancel(ctx)
 	fragErr := shared.run(fragCtx)
 	defer func() { stopFragments(); shared.wg.Wait() }()
-	if err = shared.publish(source); err != nil {
+	if err = shared.publish(source, c); err != nil {
 		return err
 	}
 	_ = writeOutput(filepath.Join(c.RuntimeDir, "pid"), []byte(strconv.Itoa(os.Getpid())+"\n"))
@@ -280,10 +288,19 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		snapshot["configuration_generation"] = generation
 		snapshot["reload_error"] = lastError
 		snapshot["interfaces"] = InterfaceStatus(*c)
-		if len(shared.links) > 0 {
+		if len(shared.all) > 0 {
 			state := map[string]any{}
 			for name, r := range shared.links {
 				state[name] = map[string]any{"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
+			}
+			for name, r := range shared.pools {
+				details := r.PoolCapacity()
+				details["address"] = r.Addresses[0].Addr()
+				details["pool_interface"] = r.Private.Name
+				details["uplink_mtu"] = shared.paths[name].mtu
+				details["mtu_error"] = shared.paths[name].failure
+				details["receive_mtu"] = nativeInterface(r).MTU
+				state[name+"/pool"] = details
 			}
 			snapshot["shared_uplinks"] = state
 		}
@@ -325,13 +342,13 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				e = engine.Reload(ctx, *next)
 			}
 			if e != nil {
-				if rollback := shared.publish(source); rollback != nil {
+				if rollback := shared.publish(source, c); rollback != nil {
 					return fmt.Errorf("restore shared leases: %w", rollback)
 				}
 				lastError = e.Error()
 				fmt.Fprintf(log, "Egress reload rejected; current configuration retained: %v\n", e)
 			} else {
-				if err = shared.publish(candidate); err != nil {
+				if err = shared.publish(candidate, next); err != nil {
 					return fmt.Errorf("publish shared leases: %w", err)
 				}
 				source = candidate
@@ -340,18 +357,26 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				lastError = ""
 				fmt.Fprintf(log, "Egress configuration reloaded: %d\n", generation)
 			}
+			if e = shared.drain(ctx, engine); e != nil {
+				return e
+			}
 			if e = engine.Failure(); e != nil {
 				return e
 			}
 			publish()
-		case <-tick.C:
-			if err = engine.Failure(); err != nil {
+		case <-events:
+			if err = shared.refresh(ctx, engine, failedInterfaces); err != nil {
 				return err
 			}
-			for _, r := range shared.links {
-				if err = r.Check(); err != nil {
-					return fmt.Errorf("shared uplink lost: %w", err)
-				}
+		case <-tick.C:
+			if err = shared.refresh(ctx, engine, failedInterfaces); err != nil {
+				return err
+			}
+			if err = shared.drain(ctx, engine); err != nil {
+				return err
+			}
+			if err = engine.Failure(); err != nil {
+				return err
 			}
 			for _, iface := range c.Interfaces {
 				single := *c
@@ -363,7 +388,24 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				if e == nil {
 					e = checkInterfaces(single, false)
 				}
-				if e != nil && !failedInterfaces[iface.Name] {
+				if failedInterfaces[iface.Name] {
+					continue
+				}
+				for _, r := range shared.all {
+					if r.Private.Name != iface.Name {
+						continue
+					}
+					if e == nil {
+						e = r.Check()
+					}
+					if e != nil {
+						if err := r.Isolate(); err != nil {
+							return fmt.Errorf("isolate %s: %w", r.Main.Name, err)
+						}
+					}
+					break
+				}
+				if e != nil {
 					failedInterfaces[iface.Name] = true
 					if down := engine.empty(ctx, "set interface state host-"+iface.Name+" down"); down != nil {
 						return down

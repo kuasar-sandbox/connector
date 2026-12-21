@@ -2,9 +2,9 @@
 /* Area policy and per-attachment/Pool accounting. All configuration changes
  * hold the worker barrier; packet workers only reserve/release atomic counters.
  * NAT owns mappings, timeouts, TCP state, checksums and address/port allocation. */
-#include <nat/nat44-ed/nat44_ed_policy.h>
 #include <egress_geneve/geneve.h>
 #include <egress_policy/policy.h>
+#include <nat/nat44-ed/nat44_ed_policy.h>
 #include <vlib/vlib.h>
 #include <vnet/adj/adj.h>
 #include <vnet/dpo/load_balance.h>
@@ -27,6 +27,9 @@ typedef struct
   u32 id, fib, return_fib;
   u64 limit;
   ip4_address_t *addresses;
+  u16 *tcp, *udp, *echo;
+  uword *exclusive;
+  u8 shared;
 } exit_pool_t;
 typedef struct
 {
@@ -269,6 +272,17 @@ resources_prepare (void)
         hash_set (outside_interfaces, r->key.sw, 1);
         vec_add1 (added_interfaces, r->key.sw);
       }
+    /* The borrowed IP is private to this policy path. Registering it
+       globally makes NAT publish it on unrelated outside interfaces. */
+    if (p->shared)
+      {
+        if (vec_len (p->addresses) != 1 || hash_get (public_addresses, p->addresses[0].as_u32))
+          {
+            rv = -1;
+            goto fail;
+          }
+        continue;
+      }
     vec_foreach (addr, p->addresses) if (!hash_get (public_addresses, addr->as_u32))
     {
       if ((rv = nat44_ed_policy_address (*addr, 1)))
@@ -303,7 +317,14 @@ free_area (area_t *a)
   vec_free (a->dnat);
   vec_free (a->routes);
   exit_pool_t *p;
-  vec_foreach (p, a->pools) vec_free (p->addresses);
+  vec_foreach (p, a->pools)
+  {
+    vec_free (p->addresses);
+    vec_free (p->tcp);
+    vec_free (p->udp);
+    vec_free (p->echo);
+    clib_bitmap_free (p->exclusive);
+  }
   vec_free (a->pools);
   hash_free (a->pool_by_id);
   clib_memset (a, 0, sizeof (*a));
@@ -441,6 +462,28 @@ select_policy (u32 fib, u8 proto, ip4_address_t dst, u16 port, nat44_ed_policy_d
   if (!p)
     return -1;
   d->cookie = ((u64)fib << 32) | pool;
+  if (p->shared)
+    {
+      switch (proto)
+        {
+        case IP_PROTOCOL_TCP:
+          d->ports = p->tcp;
+          break;
+        case IP_PROTOCOL_UDP:
+          d->ports = p->udp;
+          break;
+        case IP_PROTOCOL_ICMP:
+          d->ports = p->echo;
+          break;
+        default:
+          if (!clib_bitmap_get (p->exclusive, proto))
+            return -1;
+        }
+      d->port_count = vec_len (d->ports);
+      if (!d->port_count
+          && (proto == IP_PROTOCOL_TCP || proto == IP_PROTOCOL_UDP || proto == IP_PROTOCOL_ICMP))
+        return -1;
+    }
   d->addresses = p->addresses;
   d->address_count = vec_len (p->addresses);
   d->tx_fib_index = p->fib;
@@ -811,6 +854,34 @@ config_cmd (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd)
       vec_add1 (staged.pools, p);
       return 0;
     }
+  if (!strcmp (op, "ports"))
+    {
+      u32 id, proto, first, last;
+      if (!unformat (in, "pool %u protocol %u first %u last %u", &id, &proto, &first, &last)
+          || unformat_check_input (in) != UNFORMAT_END_OF_INPUT || proto > 255 || !proto
+          || last < first || last > 65535)
+        return clib_error_return (0, "invalid shared port set");
+      exit_pool_t *p = pool_for (&staged, id);
+      if (!p)
+        return clib_error_return (0, "unknown Pool");
+      p->shared = 1;
+      u16 **ports = proto == IP_PROTOCOL_TCP    ? &p->tcp
+                    : proto == IP_PROTOCOL_UDP  ? &p->udp
+                    : proto == IP_PROTOCOL_ICMP ? &p->echo
+                                                : 0;
+      if (!ports)
+        {
+          if (first || last)
+            return clib_error_return (0, "unexpected ports for exclusive protocol");
+          p->exclusive = clib_bitmap_set (p->exclusive, proto, 1);
+          return 0;
+        }
+      if (!first || (vec_len (*ports) && vec_end (*ports)[-1] >= first))
+        return clib_error_return (0, "shared ports must be sorted and unique");
+      for (u32 k = first; k <= last; k++)
+        vec_add1 (*ports, (u16)k);
+      return 0;
+    }
   if (!strcmp (op, "address"))
     {
       u32 id = ~0;
@@ -891,9 +962,64 @@ EG_CMD (eg_abort, "abort");
 EG_CMD (eg_commit, "commit");
 EG_CMD (eg_pool, "pool");
 EG_CMD (eg_addr, "address");
+EG_CMD (eg_ports, "ports");
 EG_CMD (eg_acl, "acl");
 EG_CMD (eg_dnat, "dnat");
 EG_CMD (eg_route, "route");
+/* Query only while a lease is draining. Publication has already removed
+   these candidates, so the set of old references can only shrink. */
+typedef struct
+{
+  u32 local;
+  uword *ports[256];
+} port_refs_t;
+
+static int
+port_refs (const nat44_ed_policy_flow_t *flow, void *opaque)
+{
+  port_refs_t *r = opaque;
+  if (flow->snat.as_u32 != r->local)
+    return 0;
+  u8 proto = flow->proto;
+  u16 port = proto == IP_PROTOCOL_TCP || proto == IP_PROTOCOL_UDP || proto == IP_PROTOCOL_ICMP
+                 ? clib_net_to_host_u16 (flow->snat_port)
+                 : 0;
+  r->ports[proto] = clib_bitmap_set (r->ports[proto], port, 1);
+  return 0;
+}
+
+static clib_error_t *
+refs_cmd (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd)
+{
+  port_refs_t r = { 0 };
+  if (!unformat (in, "%U", unformat_ip4_address, &r.local))
+    return clib_error_return (0, "expected outside IPv4");
+  vlib_worker_thread_barrier_sync (vm);
+  nat44_ed_policy_walk (port_refs, &r);
+  vlib_worker_thread_barrier_release (vm);
+  u8 *out = format (0, "{\"used\":[");
+  int first = 1;
+  for (u32 i = 0; i < ARRAY_LEN (r.ports); i++)
+    {
+      uword port;
+      clib_bitmap_foreach (port, r.ports[i])
+      {
+        out = format (out, "%s[%u,%u]", first ? "" : ",", i, (u32)port);
+        first = 0;
+      }
+      clib_bitmap_free (r.ports[i]);
+    }
+  vlib_cli_output (vm, "%v]}", out);
+  vec_free (out);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (eg_refs, static) = {
+  .path = "egress-policy references",
+  .function = refs_cmd,
+  .is_mp_safe = 1,
+};
+
 static clib_error_t *
 stats_cmd (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd)
 {

@@ -1,0 +1,457 @@
+From 24bf7062ffdc7d0dcd9a735225f11373f32a76b9 Mon Sep 17 00:00:00 2001
+From: Chen Xiaohui <graych@gmail.com>
+Date: Mon, 21 Dec 2026 11:14:02 +0800
+Subject: [PATCH] nat44-ed: support shared policy ports and track hash
+ ownership
+
+---
+ src/plugins/nat/nat44-ed/nat44_ed.c         |   7 ++
+ src/plugins/nat/nat44-ed/nat44_ed.h         |   8 ++
+ src/plugins/nat/nat44-ed/nat44_ed_in2out.c  |  59 ++++++---
+ src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 129 +++++++++++++++++++-
+ src/plugins/nat/nat44-ed/nat44_ed_out2in.c  |  34 +++---
+ src/plugins/nat/nat44-ed/nat44_ed_policy.h  |   3 +
+ 6 files changed, 206 insertions(+), 34 deletions(-)
+
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed.c b/src/plugins/nat/nat44-ed/nat44_ed.c
+index 7b449a0..b4f1796 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed.c
++++ b/src/plugins/nat/nat44-ed/nat44_ed.c
+@@ -3332,6 +3332,13 @@ nat44_ed_get_out2in_worker_index (vlib_buffer_t *b, ip4_header_t *ip,
+ 	}
+     }
+ 
++  /* Unmapped service ports can lie below the native dynamic range.
++     A miss must not produce a negative worker-array index. */
++  if (clib_net_to_host_u16 (port) < ED_USER_PORT_OFFSET)
++    {
++      next_worker_index = vlib_get_thread_index ();
++      goto done;
++    }
+   /* worker by outside port */
+   next_worker_index = get_thread_idx_by_port (clib_net_to_host_u16 (port));
+ 
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed.h b/src/plugins/nat/nat44-ed/nat44_ed.h
+index f08b24f..133b00a 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed.h
++++ b/src/plugins/nat/nat44-ed/nat44_ed.h
+@@ -82,6 +82,7 @@ typedef struct
+ } nat_pre_trace_t;
+ 
+ #define foreach_nat_in2out_ed_error                                           \
++  _ (PROBE_LIMIT, "shared port probe budget reached")                         \
+   _ (UNSUPPORTED_PROTOCOL, "unsupported protocol")                            \
+   _ (OUT_OF_PORTS, "out of ports")                                            \
+   _ (BAD_ICMP_TYPE, "unsupported ICMP type")                                  \
+@@ -98,6 +99,7 @@ typedef enum
+ } nat_in2out_ed_error_t;
+ 
+ #define foreach_nat_out2in_ed_error                                           \
++  _ (STALE_OWNER, "stale return session owner")                               \
+   _ (UNSUPPORTED_PROTOCOL, "unsupported protocol")                            \
+   _ (OUT_OF_PORTS, "out of ports")                                            \
+   _ (BAD_ICMP_TYPE, "unsupported ICMP type")                                  \
+@@ -330,6 +332,11 @@ typedef CLIB_PACKED(struct
+   u64 policy_cookie;
+   u64 policy_path_signature;
+   u8 policy_committed;
++  /* Hash ownership is independent of reservation/commit. Only the owning
++     worker, or a barrier-protected control operation, may change it. */
++  u8 policy_managed;
++  u8 i2o_published;
++  u8 o2i_published;
+ }) snat_session_t;
+ 
+ typedef struct
+@@ -458,6 +465,7 @@ typedef struct
+ 
+   /* NAT thread index */
+   u32 snat_thread_index;
++  u32 policy_seed;
+ 
+   /* real thread index */
+   u32 thread_index;
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed_in2out.c b/src/plugins/nat/nat44-ed/nat44_ed_in2out.c
+index 461ce3a..b67c5e3 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed_in2out.c
++++ b/src/plugins/nat/nat44-ed/nat44_ed_in2out.c
+@@ -136,7 +136,6 @@ nat_ed_alloc_addr_and_port_with_snat_address (
+   return 1;
+ }
+ 
+-
+ static int
+ nat_ed_alloc_policy_address (snat_main_t *sm,
+                             const nat44_ed_policy_decision_t *decision,
+@@ -145,6 +144,9 @@ nat_ed_alloc_policy_address (snat_main_t *sm,
+ {
+   u32 k;
+   snat_address_t *a;
++  if (decision->ports)
++    return nat_ed_alloc_shared (sm, decision, proto, thread_index,
++                                snat_thread_index, s, address, port);
+   for (k = 0; k < decision->address_count; k++)
+     vec_foreach (a, sm->addresses)
+       if (a->addr.as_u32 == decision->addresses[k].as_u32 &&
+@@ -527,6 +529,7 @@ slow_path_ed (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+ 
+   if (managed)
+     {
++      s->policy_managed = 1;
+       if (nat44_ed_policy_hooks.reserve &&
+           !nat44_ed_policy_hooks.reserve (decision.cookie, thread_index))
+         {
+@@ -582,15 +585,17 @@ slow_path_ed (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+ 
+       if (managed && proto != IP_PROTOCOL_ICMP)
+         nat_6t_flow_sport_rewrite_set (&s->o2i, r_port);
+-      if (managed ? nat_ed_alloc_policy_address (
++      int allocation = managed ? nat_ed_alloc_policy_address (
+                          sm, &decision, proto, thread_index,
+                          tsm->snat_thread_index, s, &outside_addr, &outside_port)
+                   : nat_ed_alloc_addr_and_port (
+ 	    sm, rx_fib_index, tx_sw_if_index, proto, thread_index, l_addr,
+-	    r_addr, tsm->snat_thread_index, s, &outside_addr, &outside_port))
++	    r_addr, tsm->snat_thread_index, s, &outside_addr, &outside_port);
++      if (allocation)
+ 	{
+ 	  nat_elog_notice (sm, "addresses exhausted");
+-	  b->error = node->errors[NAT_IN2OUT_ED_ERROR_OUT_OF_PORTS];
++	  b->error = node->errors[allocation == 2 && managed ? NAT_IN2OUT_ED_ERROR_PROBE_LIMIT :
++                                  NAT_IN2OUT_ED_ERROR_OUT_OF_PORTS];
+ 	  nat_ed_session_delete (sm, s, thread_index, 1);
+ 	  return NAT_NEXT_DROP;
+ 	}
+@@ -1003,15 +1008,10 @@ nat44_ed_in2out_slowpath_unknown_proto (snat_main_t *sm, vlib_buffer_t *b,
+ 			      ip->protocol);
+   if (policy_decision)
+     {
+-      /* Portless protocols require a distinct outside address for each
+-       * remote/protocol tuple. Never select outside the configured Pool. */
+-      for (u32 k=0; k<policy_decision->address_count; k++)
+-        {
+-          init_ed_k (&s_kv, policy_decision->addresses[k].as_u32, 0,
+-                     ip->dst_address.as_u32, 0, policy_decision->return_key_fib, ip->protocol);
+-          if (clib_bihash_search_16_8 (&sm->flow_hash, &s_kv, &s_value))
+-            { new_src_addr=policy_decision->addresses[k]; break; }
+-        }
++      if (!policy_decision->address_count)
++        return NULL;
++      new_src_addr = policy_decision->addresses[0];
++      m = NULL;
+     }
+   else if (m)
+     {
+@@ -1065,6 +1065,7 @@ nat44_ed_in2out_slowpath_unknown_proto (snat_main_t *sm, vlib_buffer_t *b,
+ 
+   if (policy_decision)
+     {
++      s->policy_managed = 1;
+       if (nat44_ed_policy_hooks.reserve && !nat44_ed_policy_hooks.reserve (policy_decision->cookie, thread_index))
+         {
+           b->error=node->errors[NAT_IN2OUT_ED_ERROR_MAX_SESSIONS_EXCEEDED];
+@@ -1078,10 +1079,12 @@ nat44_ed_in2out_slowpath_unknown_proto (snat_main_t *sm, vlib_buffer_t *b,
+   nat_6t_flow_saddr_rewrite_set (&s->i2o, new_src_addr.as_u32);
+   nat_6t_flow_txfib_rewrite_set (&s->i2o, tx_fib_index);
+ 
+-  // hairpinning?
+-  int is_hairpinning = nat44_ed_external_sm_lookup (
+-    sm, ip->dst_address, 0, ip->protocol, &new_dst_addr, NULL);
+-  s->flags |= is_hairpinning * SNAT_SESSION_FLAG_HAIRPINNING;
++  if (!policy_decision)
++    {
++      int hairpin = nat44_ed_external_sm_lookup (
++        sm, ip->dst_address, 0, ip->protocol, &new_dst_addr, NULL);
++      s->flags |= hairpin * SNAT_SESSION_FLAG_HAIRPINNING;
++    }
+ 
+   nat_6t_flow_daddr_rewrite_set (&s->i2o, new_dst_addr.as_u32);
+   nat_6t_flow_txfib_rewrite_set (&s->i2o, tx_fib_index);
+@@ -1092,6 +1095,26 @@ nat44_ed_in2out_slowpath_unknown_proto (snat_main_t *sm, vlib_buffer_t *b,
+   nat_6t_flow_daddr_rewrite_set (&s->o2i, ip->src_address.as_u32);
+   nat_6t_flow_txfib_rewrite_set (&s->o2i, rx_fib_index);
+ 
++  if (policy_decision)
++    {
++      /* Claim the actual remote -> outside reverse tuple atomically. */
++      u32 k;
++      for (k = 0; k < policy_decision->address_count; k++)
++        {
++          new_src_addr = policy_decision->addresses[k];
++          s->o2i.match.daddr = new_src_addr;
++          if (!nat_ed_ses_o2i_flow_hash_add_del (sm, thread_index, s, 2))
++            break;
++        }
++      if (k == policy_decision->address_count)
++        {
++          b->error = node->errors[NAT_IN2OUT_ED_ERROR_OUT_OF_PORTS];
++          nat_ed_session_delete (sm, s, thread_index, 1);
++          return NULL;
++        }
++      nat_6t_flow_saddr_rewrite_set (&s->i2o, new_src_addr.as_u32);
++    }
++  s->proto = ip->protocol;
+   s->ext_host_addr.as_u32 = ip->dst_address.as_u32;
+   s->out2in.addr.as_u32 = new_src_addr.as_u32;
+   s->out2in.fib_index = policy_decision ? policy_decision->return_key_fib : tx_fib_index;
+@@ -1108,7 +1131,7 @@ nat44_ed_in2out_slowpath_unknown_proto (snat_main_t *sm, vlib_buffer_t *b,
+       return NULL;
+     }
+ 
+-  if (nat_ed_ses_o2i_flow_hash_add_del (sm, thread_index, s, 1))
++  if (!policy_decision && nat_ed_ses_o2i_flow_hash_add_del (sm, thread_index, s, 1))
+     {
+       nat_elog_notice (sm, "out2in flow hash add failed");
+       nat_ed_session_delete (sm, s, thread_index, 1);
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h b/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
+index db35192..765f8f6 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
++++ b/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
+@@ -298,6 +298,8 @@ nat_ed_ses_i2o_flow_hash_add_del (snat_main_t *sm, u32 thread_idx,
+   snat_main_per_thread_data_t *tsm =
+     vec_elt_at_index (sm->per_thread_data, thread_idx);
+   clib_bihash_kv_16_8_t kv;
++  if (s->policy_managed && !is_add && !s->i2o_published)
++    return 0;
+   if (0 == is_add)
+     {
+       nat_6t_flow_to_ed_k (&kv, &s->i2o);
+@@ -309,7 +311,13 @@ nat_ed_ses_i2o_flow_hash_add_del (snat_main_t *sm, u32 thread_idx,
+     }
+ 
+   ASSERT (thread_idx == s->thread_index);
+-  return clib_bihash_add_del_16_8 (&sm->flow_hash, &kv, is_add);
++  /* Bihash deletes by key alone. Never delete a winner's entry on a
++     failed insertion or delete again after another worker reuses it. */
++  int rv = clib_bihash_add_del_16_8 (&sm->flow_hash, &kv,
++                                     s->policy_managed && is_add ? 2 : is_add);
++  if (s->policy_managed && (!rv || !is_add))
++    s->i2o_published = !!is_add;
++  return rv;
+ }
+ 
+ static_always_inline int
+@@ -319,6 +327,8 @@ nat_ed_ses_o2i_flow_hash_add_del (snat_main_t *sm, u32 thread_idx,
+   snat_main_per_thread_data_t *tsm =
+     vec_elt_at_index (sm->per_thread_data, thread_idx);
+   clib_bihash_kv_16_8_t kv;
++  if (s->policy_managed && !is_add && !s->o2i_published)
++    return 0;
+   if (0 == is_add)
+     {
+       nat_6t_flow_to_ed_k (&kv, &s->o2i);
+@@ -338,7 +348,13 @@ nat_ed_ses_o2i_flow_hash_add_del (snat_main_t *sm, u32 thread_idx,
+       nat_6t_l3_l4_csum_calc (&s->o2i);
+     }
+   ASSERT (thread_idx == s->thread_index);
+-  return clib_bihash_add_del_16_8 (&sm->flow_hash, &kv, is_add);
++  /* Bihash deletes by key alone. Never delete a winner's entry on a
++     failed insertion or delete again after another worker reuses it. */
++  int rv = clib_bihash_add_del_16_8 (&sm->flow_hash, &kv,
++                                     s->policy_managed && is_add ? 2 : is_add);
++  if (s->policy_managed && (!rv || !is_add))
++    s->o2i_published = !!is_add;
++  return rv;
+ }
+ 
+ always_inline void
+@@ -886,4 +902,113 @@ nat44_ed_is_unk_proto (u8 proto)
+   return 1 - lookup_table[proto];
+ }
+ 
++/* Probe at most 128 distinct candidates. For a small set, exhaust the
++   owner's ordinal shard before borrowing and visit every member. For a
++   large set, cap local work to leave room for other shards. */
++static inline int
++nat_ed_alloc_shared (snat_main_t *sm, const nat44_ed_policy_decision_t *d,
++                     u8 proto, u32 thread, u32 shard, snat_session_t *s,
++                     ip4_address_t *address, u16 *port)
++{
++  const u32 n = d->port_count;
++  const u32 workers = sm->num_workers > 1 ? vec_len (sm->workers) : 1;
++  const u32 budget = 128;
++  u32 tried = 0, lo = 0, hi = n;
++  if (!n || d->address_count != 1 || !workers)
++    return 1;
++  const u16 hint = clib_net_to_host_u16 (*port);
++  while (lo < hi)
++    {
++      u32 mid = lo + (hi - lo) / 2;
++      if (d->ports[mid] < hint)
++        lo = mid + 1;
++      else
++        hi = mid;
++    }
++  const nat_6t_t original = s->o2i.match;
++  s->o2i.match.daddr = d->addresses[0];
++  for (u32 pass = 0; pass < workers && tried < budget; pass++)
++    {
++      u32 owner = (shard + pass) % workers;
++      if (owner >= n)
++        continue;
++      u32 count = 1 + (n - 1 - owner) / workers;
++      u32 start = lo < n && lo % workers == owner && d->ports[lo] == hint
++                    ? lo / workers : (count == 1 ? 0 : random_u32 (&sm->per_thread_data[thread].policy_seed) % count);
++      /* An independent, coprime stride avoids linear clusters near
++         saturation. Limit setup cost and fall back to a unit stride. */
++      u32 stride = 1;
++      if (count > budget)
++        for (u32 k = 0; k < 4; k++)
++          {
++            u32 step = 1 + random_u32 (&sm->per_thread_data[thread].policy_seed) % (count - 1);
++            u32 a = count, b = step;
++            while (b)
++              {
++                u32 r = a % b;
++                a = b;
++                b = r;
++              }
++            if (a == 1)
++              {
++                stride = step;
++                break;
++              }
++          }
++      u32 attempts = count;
++      if (n > budget && workers > 1)
++        {
++          u32 shares = workers - pass;
++          u32 fair = pass ? (budget - tried + shares - 1) / shares : budget / 2;
++          attempts = clib_min (attempts, fair);
++        }
++      for (u32 i = 0; i < attempts && tried < budget; i++)
++        {
++          u32 index = owner + ((start + i * stride) % count) * workers;
++          u16 p = clib_host_to_net_u16 (d->ports[index]);
++          if (proto == IP_PROTOCOL_ICMP)
++            s->o2i.match.sport = p;
++          s->o2i.match.dport = p;
++          tried++;
++          if (!nat_ed_ses_o2i_flow_hash_add_del (sm, thread, s, 2))
++            {
++              *address = d->addresses[0];
++              *port = p;
++              return 0;
++            }
++        }
++    }
++  s->o2i.match = original;
++  return tried == n ? 1 : 2;
++}
++
++/* Handoff is a hint. A different worker may have claimed this exact
++   tuple while the packet was queued. Never dereference its local index. */
++static_always_inline snat_session_t *
++nat_ed_return_owner (snat_main_per_thread_data_t *tsm, u32 thread,
++                     clib_bihash_kv_16_8_t *key, clib_bihash_kv_16_8_t *value)
++{
++  u32 index = ed_value_get_session_index (value);
++  if (ed_value_get_thread_index (value) != thread ||
++      index >= vec_len (tsm->sessions) || pool_is_free_index (tsm->sessions, index))
++    return NULL;
++  snat_session_t *s = pool_elt_at_index (tsm->sessions, index);
++  clib_bihash_kv_16_8_t actual;
++  nat_6t_flow_to_ed_k (&actual, &s->o2i);
++  if (actual.key[0] == key->key[0] && actual.key[1] == key->key[1])
++    {
++      if (s->policy_managed &&
++          (!s->policy_committed || !s->o2i_published || !s->i2o_published))
++        return NULL;
++      return s;
++    }
++  if (!s->policy_managed)
++    {
++      nat_6t_flow_to_ed_k (&actual, &s->i2o);
++      if (actual.key[0] == key->key[0] && actual.key[1] == key->key[1])
++        return s;
++    }
++  return NULL;
++}
++
+ #endif /* __included_nat44_ed_inlines_h__ */
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed_out2in.c b/src/plugins/nat/nat44-ed/nat44_ed_out2in.c
+index 63f18be..555d864 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed_out2in.c
++++ b/src/plugins/nat/nat44-ed/nat44_ed_out2in.c
+@@ -588,10 +588,9 @@ create_bypass_for_fwd (snat_main_t *sm, vlib_buffer_t *b, snat_session_t *s,
+ 
+   if (!clib_bihash_search_16_8 (&sm->flow_hash, &kv, &value))
+     {
+-      ASSERT (thread_index == ed_value_get_thread_index (&value));
+-      s =
+-	pool_elt_at_index (tsm->sessions,
+-			   ed_value_get_session_index (&value));
++      s = nat_ed_return_owner (tsm, thread_index, &kv, &value);
++      if (!s)
++        return;
+     }
+   else if (ip->protocol == IP_PROTOCOL_ICMP &&
+ 	   icmp_type_is_error_message
+@@ -832,14 +831,15 @@ nat44_ed_out2in_fast_path_node_fn_inline (vlib_main_t * vm,
+       /* there might be a stashed index in vnet_buffer2 from handoff or
+        * classify node, see if it can be used */
+       if (is_multi_worker &&
++          vnet_buffer2 (b0)->nat.cached_session_index < vec_len (tsm->sessions) &&
+ 	  !pool_is_free_index (tsm->sessions,
+ 			       vnet_buffer2 (b0)->nat.cached_session_index))
+ 	{
+ 	  s0 = pool_elt_at_index (tsm->sessions,
+ 				  vnet_buffer2 (b0)->nat.cached_session_index);
+-	  if (PREDICT_TRUE (nat_6t_t_eq (&s0->o2i.match, &lookup)) ||
++	  if (!s0->policy_managed && (PREDICT_TRUE (nat_6t_t_eq (&s0->o2i.match, &lookup)) ||
+ 	      (s0->flags & SNAT_SESSION_FLAG_TWICE_NAT &&
+-	       nat_6t_t_eq (&s0->i2o.match, &lookup)))
++	       nat_6t_t_eq (&s0->i2o.match, &lookup))))
+ 	    {
+ 	      /* yes, this is the droid we're looking for */
+ 	      lookup_skipped = 1;
+@@ -859,10 +859,13 @@ nat44_ed_out2in_fast_path_node_fn_inline (vlib_main_t * vm,
+ 	  next[0] = NAT_NEXT_OUT2IN_ED_SLOW_PATH;
+ 	  goto trace0;
+ 	}
+-      ASSERT (thread_index == ed_value_get_thread_index (&value0));
+-      s0 =
+-	pool_elt_at_index (tsm->sessions,
+-			   ed_value_get_session_index (&value0));
++      s0 = nat_ed_return_owner (tsm, thread_index, &kv0, &value0);
++      if (PREDICT_FALSE (!s0))
++        {
++          next[0] = NAT_NEXT_DROP;
++          b0->error = node->errors[NAT_OUT2IN_ED_ERROR_STALE_OWNER];
++          goto trace0;
++        }
+     skip_lookup:
+ 
+       ASSERT (thread_index == s0->thread_index);
+@@ -1175,10 +1178,13 @@ nat44_ed_out2in_slow_path_node_fn_inline (vlib_main_t * vm,
+       s0 = NULL;
+       if (!clib_bihash_search_16_8 (&sm->flow_hash, &kv0, &value0))
+ 	{
+-	  ASSERT (thread_index == ed_value_get_thread_index (&value0));
+-	  s0 =
+-	    pool_elt_at_index (tsm->sessions,
+-			       ed_value_get_session_index (&value0));
++	  s0 = nat_ed_return_owner (tsm, thread_index, &kv0, &value0);
++      if (PREDICT_FALSE (!s0))
++        {
++          next[0] = NAT_NEXT_DROP;
++          b0->error = node->errors[NAT_OUT2IN_ED_ERROR_STALE_OWNER];
++          goto trace0;
++        }
+ 	}
+ 
+       if (!s0)
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed_policy.h b/src/plugins/nat/nat44-ed/nat44_ed_policy.h
+index c073903..b94b042 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed_policy.h
++++ b/src/plugins/nat/nat44-ed/nat44_ed_policy.h
+@@ -12,6 +12,9 @@ typedef struct
+   u32 return_key_fib; /* Actual outside RX FIB used by the native hash. */
+   const ip4_address_t *addresses;
+   u32 address_count;
++  /* Host byte order, sorted and unique. NULL preserves native allocation. */
++  const u16 *ports;
++  u32 port_count;
+   u64 cookie;
+   u64 path_signature;
+ } nat44_ed_policy_decision_t;

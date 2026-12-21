@@ -20,7 +20,7 @@ An independent Egress deployment uses the matching `bin/connector-ctl`, `bin/con
 
 Install both executables from the same component version. The default `connector-vpp` lookup is beside the actual `connector-ctl` executable, after resolving its symlink; neither the working directory nor `PATH` determines the dataplane path. Keep the complete `bin/` directory. The optional `vpp` field provides an absolute override. The static dataplane needs no separate VPP package, shared-library directory or externally loaded plugin set.
 
-VPP owns each configured gateway/SNAT address; Linux must not hold the same address on that interface. Unrelated Linux IPv4 addresses are permitted. The external-network owner provides the uplink, MTU, UP state, reachable next hop and return routing for the selected SNAT addresses. The host default route is not an implicit Pool exit. The dataplane normalizes AF_PACKET checksum and TCP segmentation metadata without changing borrowed devices or external peers.
+On dedicated interfaces VPP owns the configured gateway and SNAT addresses. Linux must not hold the same addresses on those interfaces. Unrelated Linux IPv4 addresses are permitted. The external-network owner provides the uplink, MTU, UP state, reachable next hop and return routing for the selected SNAT addresses. The host default route is not an implicit Pool exit. The dataplane normalizes AF_PACKET checksum and TCP segmentation metadata without changing borrowed devices or external peers.
 
 ### Standalone local gateway
 
@@ -89,6 +89,30 @@ attachments:
 
 Shared `port` attachments require `geneve_ports`. Dedicated attachments accept all nonzero ports when omitted. `vni` and `tlv` use UDP 6081 and reject the field. Only attachments matching the actual source contribute ports. Narrowing a set revokes affected contexts. The last use of a port must end before release. See [Borrowing a Linux uplink](vswitch.md#borrowing-a-linux-uplink) for exclusive binds, TC and fragmentation. `egress validate` checks the declarations offline. `serve` verifies device identity and acquires sockets. Stop the service before replacing the primary interface.
 
+#### Shared Pool egress
+
+Extend the interface in the example above and refer to it in the Area. A shared uplink may serve a Pool alone or both roles. It requires one usable Linux IPv4 address.
+
+```yaml
+# gateway.yaml
+interfaces:
+  - name: eth0
+    snat_ports: ["40000-40999", "42000-42999"]
+# area.yaml
+pools:
+  - name: public
+    interface: eth0
+    max_connections: 256
+```
+
+Omit `addresses` and `next_hop` on a shared Pool. VPP applies SNAT once in the selected Pool. Separate private interfaces and routing tables isolate Geneve from business replies. Linux retains the IP, ARP, neighbors and routes. The borrowed IP stays outside the global NAT address list.
+
+- Partition explicit TCP and UDP ranges with any other NAT sharing this IP. Exclusive sockets cannot exclude other NATs. A conflict rejects the candidate. Without other NATs on this IP, omit `snat_ports` to acquire up to 1024 ports per protocol automatically. Budget one FD per resource plus spare descriptors for reload, runtime and diagnostics.
+- Ping sockets reserve up to 256 Echo IDs separately. Check `echo_error` for permission failures. Portless protocols are disabled by default. Set `exclusive_protocols: [47]` on the interface only if the operator reserves all GRE traffic on that IP for Egress. Only one GRE mapping can use the same remote and external address. Use a dedicated exit for other portless protocols.
+- `shared_uplinks["eth0/pool"]` in `status.json` shows capacities, draining resources, receive capacity and effective MTU. A search probes at most 128 candidates. Probe limits and exhaustion are counted separately. Narrowing the set or moving the last Pool to another configured interface preserves established mappings on their original exit. While draining, the old exit retains one UDP socket for fragment and protocol ownership even when only TCP, Echo or GRE mappings remain. Wait for `draining` to reach zero before transferring those UDP ports to Geneve. Restart to change interface roles.
+- `uplink_mtu` is the lower bound across the link and all IPv4 unicast routes through it in all policy tables. It applies to new and existing flows, including DNAT. An uncertain route pauses that exit until confirmation. The private receive capacity never increases the send MTU.
+- Incoming IPv4 fragments use bounded reassembly. Linux and VPP choose IPv4 IDs independently. Concurrent fragmented datagrams with the same source, destination and protocol can collide, even if only a downstream hop fragments them. Use separate addresses or a dedicated exit when concurrent fragments must be reliable, or cap packet size and set DF.
+
 ## Files and reload
 
 The main and Area files use YAML, including its JSON subset. `areas` may contain inline Area objects; `area_files` lists files containing one Area object each, resolved relative to the main file. Both sources form one validated set. Unknown fields, duplicate members, duplicate Areas, invalid references, and trailing values are rejected.
@@ -113,10 +137,10 @@ A process restart reads the files again and does not restore NAT state. Subseque
 
 | Object | Meaning |
 |---|---|
-| Interface | Linux device name, VPP-owned IPv4 `address` prefix and physical L3 `mtu`. |
+| Interface | Linux device name. Specify the IPv4 `address` prefix and physical L3 `mtu` together for a dedicated device. Omit both for a shared one. |
 | Attachment | `name`, `interface`, optional `peer` source list and return `next_hop`, `locator` and TLV decoding fields. The default locator is `port`; `inner_mtu` defaults to 1500 and `mtu` to the interface MTU. Ether/IP encapsulation is determined from the packet; an Ether source MAC is retained as opaque return information. |
 | Area | Logical `vni`, ordered `acl`, ordered TCP/UDP `dnat`, longest-prefix `routes` and Pools. |
-| Pool | Area-local unique `name`, with its own `interface`, on-link `next_hop` and SNAT `addresses`; routes and DNAT refer to its name. `max_connections` limits live NAT mappings for each outer access in that Pool. Zero or omission removes that business quota. |
+| Pool | Area-local unique `name`, with its own `interface`. Dedicated exits require `next_hop` and `addresses`. Routes and DNAT refer to its name. `max_connections` limits live NAT mappings for each outer access in that Pool. Zero or omission removes that business quota. |
 | Match | Destination IP/CIDR/range sets, protocol values and port sets as described below; ports require TCP/UDP. `any` also covers other ordinary IPv4 protocols. |
 
 ACL first-match/default-allow applies to the original destination before DNAT. A DNAT match selects its Pool directly; otherwise routing uses longest-prefix selection. A single Pool with omitted `routes` is the default exit. Explicit `routes: []` disables ordinary routing but permits DNAT. Multiple Pools require explicit routes; an Area with no Pools has no exit. `routes: null` is invalid. A missing route, exhausted selected Pool or unavailable exit fails without choosing another Pool. Portless IPv4 protocols require distinct public addresses for overlapping remote/protocol tuples because they have no translated port to disambiguate returns.

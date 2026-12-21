@@ -385,6 +385,12 @@ gp_input_one (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
       error = GP_ERR_RETIRED;
       goto drop;
     }
+  /* With exactly one worker NAT44-ED omits its own worker handoff.
+   * After main publishes the context, send the still-encapsulated first
+   * packet (and any queued followers) back to that worker. Otherwise main
+   * creates a session that the return and subsequent packets cannot own. */
+  if (PREDICT_FALSE (!vm->thread_index && vlib_num_workers () == 1))
+    return GP_DISCOVER;
   vlib_buffer_advance (b, advance);
   vnet_buffer (b)->sw_if_index[VLIB_RX] = c->sw_if_index;
   vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
@@ -432,7 +438,10 @@ VLIB_REGISTER_NODE (gp_input_node) = {
 
 VLIB_NODE_FN (gp_discover_node) (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  u16 threads[VLIB_FRAME_SIZE] = { 0 };
+  u16 threads[VLIB_FRAME_SIZE];
+  u16 target = vm->thread_index ? 0 : vlib_get_worker_thread_index (0);
+  for (u32 i = 0; i < frame->n_vectors; i++)
+    threads[i] = target;
   vlib_buffer_enqueue_to_thread (vm, node, gm.discover_queue, vlib_frame_vector_args (frame),
                                  threads, frame->n_vectors);
   return frame->n_vectors;

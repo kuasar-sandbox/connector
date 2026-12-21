@@ -50,18 +50,31 @@ func NewEngine(c Config, r Runner) (*Engine, error) {
 			return nil, fmt.Errorf("shared interface %s needs runtime admission by Serve", i.Name)
 		}
 	}
-	// Own the mutable configuration; caller slices must not race policy updates.
-	raw, err := json.Marshal(c)
+	c, err := snapshotConfig(c)
 	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, err
 	}
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	return &Engine{config: c, runner: r}, nil
+}
+
+// Decode into an empty value at both startup and reload. Reusing the
+// input would retain caller-owned slice storage and omitted empty fields
+// (notably workers: []), changing the result of the resource comparison.
+func snapshotConfig(c Config) (Config, error) {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return Config{}, err
+	}
+	var owned Config
+	if err := json.Unmarshal(raw, &owned); err != nil {
+		return Config{}, err
+	}
+	// Runtime-only pool assignments are immutable after materialization.
+	owned.sharedPools = c.sharedPools
+	return owned, nil
 }
 
 // Configuration commands must return exactly the documented success response.
@@ -178,6 +191,11 @@ func (e *Engine) stageArea(ctx context.Context, c Config, a Area, ids map[poolKe
 		id := ids[poolKey{a.VNI, p.Name}]
 		if err = e.empty(ctx, fmt.Sprintf("egress-policy pool id %d interface host-%s next-hop %s return-table %d limit %d", id, p.Interface, p.NextHop, e.interfaceTable(p.Interface), p.MaxConnections)); err != nil {
 			return err
+		}
+		if entry, ok := c.sharedPools[p.Interface]; ok {
+			if err = e.stageShared(ctx, id, entry); err != nil {
+				return err
+			}
 		}
 		for _, addr := range p.Addresses {
 			if err = e.empty(ctx, fmt.Sprintf("egress-policy address pool %d %s", id, addr)); err != nil {
@@ -380,15 +398,10 @@ func (e *Engine) Failure() error {
 // to runtime resources are detected before any native command; support for
 // re-provisioning those resources is tracked separately from policy reload.
 func (e *Engine) Reload(ctx context.Context, c Config) error {
-	raw, err := json.Marshal(c)
+	c, err := snapshotConfig(c)
 	if err != nil {
 		return err
 	}
-	var owned Config
-	if err = json.Unmarshal(raw, &owned); err != nil {
-		return err
-	}
-	c = owned
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.failed != nil {
@@ -398,6 +411,7 @@ func (e *Engine) Reload(ctx context.Context, c Config) error {
 		return err
 	}
 	oldResources, newResources := e.config, c
+	oldResources.sharedPools, newResources.sharedPools = nil, nil
 	oldResources.Areas = nil
 	newResources.Areas = nil
 	oldResources.AreaFiles = nil

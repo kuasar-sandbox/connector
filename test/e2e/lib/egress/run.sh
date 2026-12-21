@@ -27,12 +27,23 @@ for location in local remote shared; do
     done
   done
 done
+for locator in port vni; do
+  python3 "$tests/e2e.py" --ctl "$ctl" --runtime "$runtime" --output "$output/pool-$locator" --shared-pool --locator "$locator"
+done
+# Main-only reload and the single-worker NAT44-ED path both omit handoff.
+for workers in 0 1; do
+  python3 "$tests/e2e.py" --ctl "$ctl" --runtime "$runtime" \
+    --output "$output/pool-workers-$workers" --shared-pool --workers "$workers"
+done
+# Local CNI delivery can leave an inner transport checksum unfinished.
+python3 "$tests/e2e.py" --ctl "$ctl" --runtime "$runtime" \
+  --output "$output/pool-offloads" --shared-pool --workers 1 --transit-offloads
 python3 "$tests/e2e.py" --ctl "$ctl" --runtime "$runtime" --output "$output/legacy" --legacy
 python3 - "$output" "$ctl" "$runtime" <<'PY'
 import hashlib,json,pathlib,platform,sys
 out,ctl,runtime=map(pathlib.Path,sys.argv[1:])
 rows={str(p.relative_to(out)):json.loads(p.read_text()) for p in out.glob('*/result.json')}
-assert len(rows)==22 and all(row['pass'] for row in rows.values())
+assert len(rows)==27 and all(row['pass'] for row in rows.values())
 result={'pass':True,'architecture':platform.machine(),'connector_ctl_sha256':hashlib.sha256(ctl.read_bytes()).hexdigest(),'runtime':json.loads((runtime/'vpp-runtime.json').read_text()),'cases':rows}
 (out/'acceptance.json').write_text(json.dumps(result,indent=2)+'\n')
 print(out/'acceptance.json')
