@@ -36,7 +36,7 @@ Egress 是通过文件配置的 IPv4 Geneve 转发网关，提供有序 ACL、TC
    ip netns add ports
    ```
 
-   配置有效时 `validate` 输出 `{"valid":true}`，不检查物理可达性。`prepare` 创建或核验 owner/gateway namespace 并记录 pair 归属；switch 与 port namespace 需要单独准备。
+   本例专用配置有效时 `validate` 输出 `{"valid":true}`。共享配置另含按名称排序的 `shared_interfaces`。该命令只校验配置，不检查物理可达性。`prepare` 创建或核验 owner/gateway namespace 并记录 pair 归属；switch 与 port namespace 需要单独准备。
 3. 由外部网络所有者将 `egress-uplink` 放入 `egress-local`，设置配置中的 MTU 并启用，提供同链路 Pool 下一跳及每个所选 SNAT 地址的回程。不要把 VPP 拥有的地址赋给 Linux。这一步是站点网络准备，不要求运行 Docker 网关或增加一层主机 NAT。
 4. 启动网关与 TAP 交换机，检查状态：
 
@@ -230,6 +230,22 @@ connector-ctl egress status --runtime-dir /var/lib/connector-egress/egress-local
 普通 `link stop` 将 switch 端点归还稳定 owner 并保留 pair。显式卸载应在 Detach 和停止两端后运行 `egress link uninstall --config link.json`。仅删除自有资源，保留借用 namespace 和 Pool 接口。仍有进程或其他设备的 namespace 保留供重试。这些操作不向 Egress 发送沙箱级通知。
 
 配置只使用上述文件模型和随包示例。主配置不定义 `exits`，Pool 不定义数值 `id`；attachment 不定义 `area`、`port_base`、`encapsulation`、`generation_bits` 或内层 `gateway`，这些字段会被严格校验拒绝。
+
+### 跨容器保留共享网关归属
+
+每个部署代际使用独立的绝对文件路径 `$state`，所在目录由服务用户独占，每实例一个目录。目录保留在容器外，同时保留网关网络命名空间的句柄。用相同版本的 Connector 在原网关网络命名空间内执行以下命令。
+
+```bash
+connector-ctl egress shared prepare --config "$config" --state "$state"
+connector-ctl egress shared check --config "$config" --state "$state"
+connector-ctl egress serve --config "$config" --shared-state "$state"
+# 服务退出后执行
+connector-ctl egress shared cleanup --state "$state"
+```
+
+准备阶段记录网络命名空间、接口名、ifindex、MAC 和 IPv4 前缀。每次启动服务均先核对身份，再回收旧绑定并挂载程序。清理核对记录中的程序 ID、TC 优先级和设备身份，无需旧配置和运行目录。清理后保留原上联身份供重启核对，整个代际完成回收后才能移除记录。若设备身份变化或创建中断导致设备对身份未记录完整，保留现场，人工核实原设备，不按名称删除。
+
+省略 `--shared-state` 时使用运行目录内的记录。若借用的网络命名空间在服务退出后仍然存在，请保留该运行目录。
 
 ## 组件交付与 node-infra
 

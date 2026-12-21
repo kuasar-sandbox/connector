@@ -22,17 +22,24 @@ func privateHop(i Interface) string {
 }
 
 type sharedGateways struct {
-	wg     sync.WaitGroup
-	links  map[string]*uplink.Relay
-	paths  map[string]poolPath
-	pools  map[string]*uplink.Relay
-	all    []*uplink.Relay
-	state  string
-	owners uplink.FragmentOwners
+	wg      sync.WaitGroup
+	links   map[string]*uplink.Relay
+	paths   map[string]poolPath
+	pools   map[string]*uplink.Relay
+	all     []*uplink.Relay
+	state   string
+	journal *sharedJournal
+	owners  uplink.FragmentOwners
 }
 
 func (s *sharedGateways) close() error {
 	defer s.owners.Close()
+	if s.journal != nil {
+		for _, r := range s.all {
+			r.Release()
+		}
+		return s.journal.cleanup()
+	}
 	var errs []error
 	for _, r := range s.all {
 		if err := r.Close(); err != nil {
@@ -70,10 +77,14 @@ func genevePorts(c *Config, name string) []uint16 {
 
 // Called with the gateway's exclusive runtime lock held. A killed process
 // leaves inert classic TC filters: delete only recorded program/device IDs.
-func sharedSetup(c *Config) (*sharedGateways, error) {
+func sharedSetup(c *Config, journal *sharedJournal) (*sharedGateways, error) {
 	s := &sharedGateways{paths: map[string]poolPath{}, links: map[string]*uplink.Relay{}, pools: map[string]*uplink.Relay{}, state: filepath.Join(c.RuntimeDir, "shared.json")}
+	s.journal = journal
 	raw, err := os.ReadFile(s.state)
 	if err == nil {
+		if journal != nil {
+			return nil, errors.New("unexpected runtime-only shared state, recover before deployment")
+		}
 		var stale []uplink.Binding
 		if err = json.Unmarshal(raw, &stale); err != nil {
 			return nil, err
@@ -124,16 +135,25 @@ func sharedSetup(c *Config) (*sharedGateways, error) {
 			} else if b.Main != first.Main || b.Namespace != first.Namespace || b.Addresses[0] != first.Addresses[0] {
 				return nil, errors.Join(errors.New("shared interface changed between roles"), s.close())
 			}
-			b.Pool = pool
-			if err = b.CreatePair(nil); err != nil {
+			if journal != nil && !journal.owns(b) {
 				_ = s.close()
-				return nil, err
+				return nil, fmt.Errorf("shared gateway %s changed before attachment", i.Name)
 			}
-			r, err := b.Open(genevePorts(c, i.Name))
+			b.Pool = pool
+			bindings = append(bindings, b)
+			var record func() error
+			if journal != nil {
+				record = func() error { return journal.save(bindings) }
+			}
+			if err = b.CreateGatewayPair(record); err != nil {
+				return nil, errors.Join(err, s.close())
+			}
+			r, err := b.OpenRecorded(genevePorts(c, i.Name), record)
 			if err != nil {
-				_ = b.Remove()
-				_ = s.close()
-				return nil, err
+				if journal == nil {
+					err = errors.Join(err, b.Remove())
+				}
+				return nil, errors.Join(err, s.close())
 			}
 			s.all = append(s.all, r)
 			if pool {
@@ -141,7 +161,9 @@ func sharedSetup(c *Config) (*sharedGateways, error) {
 			} else {
 				s.links[i.Name] = r
 			}
-			bindings = append(bindings, b)
+			if journal != nil {
+				continue
+			}
 			raw, err = json.Marshal(bindings)
 			if err == nil {
 				err = writeOutput(s.state, raw)

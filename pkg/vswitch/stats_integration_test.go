@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
@@ -333,6 +334,8 @@ func TestNativeStatsRealLateTCWriteAndLockedReset(t *testing.T) {
 	// the exact packet/byte relation, including the final current generation.
 	var senders sync.WaitGroup
 	var runs atomic.Uint64
+	request := make(chan struct{}, 1)
+	completed := make(chan struct{})
 	ready := make(chan struct{}, 4)
 	stop := make(chan struct{})
 	for range 4 {
@@ -347,9 +350,12 @@ func TestNativeStatsRealLateTCWriteAndLockedReset(t *testing.T) {
 				}
 			}()
 			for {
+				ack := false
 				select {
 				case <-stop:
 					return
+				case <-request:
+					ack = true
 				default:
 				}
 				value, err := manager.GetStats(0)
@@ -363,6 +369,9 @@ func TestNativeStatsRealLateTCWriteAndLockedReset(t *testing.T) {
 					return
 				}
 				runs.Add(1)
+				if ack {
+					close(completed)
+				}
 				if !started {
 					ready <- struct{}{}
 					started = true
@@ -375,7 +384,7 @@ func TestNativeStatsRealLateTCWriteAndLockedReset(t *testing.T) {
 		<-ready
 	}
 	before := runs.Load()
-	for range 100 {
+	for i := range 100 {
 		prior, err := manager.GetStats(0)
 		if err != nil {
 			t.Fatal(err)
@@ -386,6 +395,17 @@ func TestNativeStatsRealLateTCWriteAndLockedReset(t *testing.T) {
 		}
 		if err := manager.ResetStats(0); err != nil {
 			t.Fatal(err)
+		}
+		if i == 0 {
+			// A fast reset loop can finish in a single scheduling quantum.
+			// Require a full TC batch started after the first reset. All
+			// four senders keep racing the remaining resets and reads.
+			request <- struct{}{}
+			select {
+			case <-completed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no TC batch completed after the first reset")
+			}
 		}
 		for range 8 {
 			value, err := manager.GetStats(0)

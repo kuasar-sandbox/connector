@@ -151,6 +151,11 @@ func interfaceIdentities(c Config) (map[string]interfaceIdentity, error) {
 // Serve owns a file-configured native process. SIGHUP reloads the source
 // files; diagnostics are output files, never an alternate configuration source.
 func Serve(ctx context.Context, path string, log io.Writer) error {
+	return ServeWithSharedState(ctx, path, log, "")
+}
+
+// ServeWithSharedState pins shared interface ownership to a prepared deployment.
+func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state string) (result error) {
 	reloads := make(chan os.Signal, 1)
 	signal.Notify(reloads, syscall.SIGHUP)
 	defer signal.Stop(reloads)
@@ -175,11 +180,29 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 	}
 	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
 	source := c
-	shared, err := sharedSetup(source)
+	var journal *sharedJournal
+	if state != "" {
+		owner, err := lockJournal(state)
+		if err != nil {
+			return err
+		}
+		defer owner.Close()
+		journal, err = loadJournal(state)
+		if err != nil {
+			return err
+		}
+		if err = journal.verify(source); err != nil {
+			return err
+		}
+		if err = journal.cleanup(); err != nil {
+			return err
+		}
+	}
+	shared, err := sharedSetup(source, journal)
 	if err != nil {
 		return err
 	}
-	defer shared.close()
+	defer func() { result = errors.Join(result, shared.close()) }()
 	c, err = shared.materialize(source)
 	if err != nil {
 		return err

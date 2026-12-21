@@ -46,6 +46,7 @@ type Binding struct {
 	Persistent            bool
 	NextHop               string
 	Filter                int
+	FilterPriority        uint16
 	Outbound              int
 	Reinject, AfterPacket int
 	Tap                   Device
@@ -248,7 +249,18 @@ func nameSuffix() string { var n [6]byte; rand.Read(n[:]); return hex.EncodeToSt
 
 // CreatePair owns both ends, never the borrowed interface. A nil namespace
 // keeps the private receiver in the caller's namespace (VPP AF_PACKET).
-func (b *Binding) CreatePair(ns *netns.NetNS) (err error) {
+func (b *Binding) CreatePair(ns *netns.NetNS) error {
+	return b.createPair(ns, nil)
+}
+
+// CreateGatewayPair records intent before creating a local pair and its
+// full identity before configuring it. A crash between the two writes must
+// never turn an unverified name into permission to delete a device.
+func (b *Binding) CreateGatewayPair(record func() error) error {
+	return b.createPair(nil, record)
+}
+
+func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
 	if err = b.Check(); err != nil {
 		return err
 	}
@@ -277,6 +289,12 @@ func (b *Binding) CreatePair(ns *netns.NetNS) (err error) {
 		}
 		v.PeerNamespace = netlink.NsFd(ns.Handle())
 	}
+	if record != nil {
+		b.Host.Name, b.Private.Name = attr.Name, v.PeerName
+		if err = record(); err != nil {
+			return err
+		}
+	}
 	if err = netlink.LinkAdd(v); err != nil {
 		return fmt.Errorf("create private pair: %w", err)
 	}
@@ -289,7 +307,18 @@ func (b *Binding) CreatePair(ns *netns.NetNS) (err error) {
 	if err != nil {
 		return err
 	}
-	b.Host = device(host)
+	if record != nil {
+		peer, e := netlink.LinkByName(v.PeerName)
+		if e != nil {
+			return e
+		}
+		b.Host, b.Private = device(host), device(peer)
+		if err = record(); err != nil {
+			return err
+		}
+	} else {
+		b.Host = device(host)
+	}
 	if b.LocalReceiver && !b.Pool {
 		if err = completeTunnelChecksums(b.Host.Name); err != nil {
 			return fmt.Errorf("prepare Geneve receiver %s: %w", b.Host.Name, err)
@@ -308,6 +337,9 @@ func (b *Binding) CreatePair(ns *netns.NetNS) (err error) {
 		if err != nil {
 			return err
 		}
+		if record != nil && device(private) != b.Private {
+			return errors.New("private gateway peer changed during setup")
+		}
 		b.Private = device(private)
 		return netlink.LinkSetUp(private)
 	}
@@ -318,7 +350,11 @@ func (b *Binding) CreatePair(ns *netns.NetNS) (err error) {
 }
 
 func (b *Binding) filter() (*netlink.BpfFilter, error) {
-	return findFilter(b.Main, b.Host.Name, b.Filter)
+	f, err := findFilter(b.Main, b.Host.Name, b.Filter)
+	if f != nil && b.FilterPriority != 0 && f.Priority != b.FilterPriority {
+		return nil, fmt.Errorf("shared filter priority changed on %s", b.Main.Name)
+	}
+	return f, err
 }
 func findFilter(d Device, name string, id int) (*netlink.BpfFilter, error) {
 	l, err := d.lookup()
@@ -347,13 +383,20 @@ func (b *Binding) Remove() error {
 	}
 	var errs []error
 	if b.Filter != 0 {
-		f, err := b.filter()
-		if err == nil && f != nil {
-			err = netlink.FilterDel(f)
+		f, err := b.cleanupFilter()
+		if err != nil {
+			return err
 		}
-		var missing netlink.LinkNotFoundError
-		if err != nil && !errors.As(err, &missing) && !errors.Is(err, errReplaced) {
-			errs = append(errs, err)
+		if f != nil {
+			if err := netlink.FilterDel(f); err != nil {
+				return err
+			}
+			if f, err = b.cleanupFilter(); err != nil {
+				return err
+			}
+			if f != nil {
+				return fmt.Errorf("shared filter %d remains on ifindex %d", b.Filter, b.Main.Index)
+			}
 		}
 	}
 	if b.Host.Name != "" {
@@ -393,4 +436,123 @@ func (b *Binding) Remove() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// VerifyRecovery checks an entire saved gateway binding before cleanup.
+// A previous attempt may already have removed a device. A replacement,
+// including a renamed device still at the saved index, requires maintenance.
+func (b *Binding) VerifyRecovery() error {
+	if !b.LocalReceiver || len(b.Host.Name) != 14 || b.Host.Name[:2] != "ch" || b.Private.Name != "cp"+b.Host.Name[2:] {
+		return errors.New("invalid recorded gateway pair")
+	}
+	if b.Host.Index == 0 && b.Private.Index == 0 && b.Filter == 0 && b.Tap.Name == "" {
+		// Creation may not have happened. Only absence is safe to accept.
+		for _, name := range []string{b.Host.Name, b.Private.Name} {
+			var missing netlink.LinkNotFoundError
+			if _, err := netlink.LinkByName(name); !errors.As(err, &missing) {
+				return fmt.Errorf("unconfirmed private gateway device %s, explicit maintenance required", name)
+			}
+		}
+		return nil
+	}
+	if b.Host.Index <= 0 || b.Private.Index <= 0 || b.Host.Index == b.Private.Index || b.Main.Index == b.Host.Index || b.Main.Index == b.Private.Index {
+		return errors.New("invalid recorded gateway indexes")
+	}
+	if b.Filter != 0 && (b.FilterPriority == 0 || b.FilterPriority > maxFilterPriority) {
+		return errors.New("invalid recorded gateway filter priority")
+	}
+	if _, err := b.cleanupFilter(); err != nil {
+		return err
+	}
+	for _, d := range []Device{b.Host, b.Private, b.Tap} {
+		if d.Name == "" {
+			continue
+		}
+		l, err := d.lookup()
+		if err != nil {
+			var missing netlink.LinkNotFoundError
+			if !errors.As(err, &missing) {
+				return err
+			}
+			if _, err = netlink.LinkByIndex(d.Index); errors.As(err, &missing) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("recorded %s index %d still in use", d.Name, d.Index)
+		}
+		if d == b.Tap {
+			return fmt.Errorf("recorded TAP %s is still present", d.Name)
+		}
+		peer := b.Host
+		if d == b.Host {
+			peer = b.Private
+		}
+		if l.Type() != "veth" || l.Attrs().ParentIndex != peer.Index {
+			return fmt.Errorf("recorded veth %s has changed peer", d.Name)
+		}
+	}
+	return nil
+}
+
+// In the original netns a renamed uplink (or one with a new MAC) can
+// still carry our ingress program. Recovery must never follow a reused
+// device name. Match the TC attachment, never delete or reconfigure the NIC.
+func (b *Binding) cleanupFilter() (*netlink.BpfFilter, error) {
+	l, err := netlink.LinkByIndex(b.Main.Index)
+	if err != nil {
+		var missing netlink.LinkNotFoundError
+		if errors.As(err, &missing) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	filters, err := netlink.FilterList(l, netlink.HANDLE_MIN_INGRESS)
+	if err != nil {
+		return nil, err
+	}
+	var match *netlink.BpfFilter
+	for _, f := range filters {
+		p, ok := f.(*netlink.BpfFilter)
+		if !ok || p.Name != b.Host.Name && (b.Filter == 0 || p.Id != b.Filter) {
+			continue
+		}
+		if match != nil || b.Filter == 0 || p.Name != b.Host.Name || p.Id != b.Filter ||
+			p.LinkIndex != b.Main.Index || p.Parent != netlink.HANDLE_MIN_INGRESS ||
+			p.Priority == 0 || p.Priority > maxFilterPriority || (b.FilterPriority != 0 && p.Priority != b.FilterPriority) ||
+			p.Protocol != unix.ETH_P_IP || p.Handle != uint32(b.Filter) || !p.DirectAction ||
+			(p.Chain != nil && *p.Chain != 0) {
+			return nil, fmt.Errorf("shared filter identity changed on ifindex %d", b.Main.Index)
+		}
+		match = p
+	}
+	return match, nil
+}
+
+func (b *Binding) VerifyRemoved() error {
+	if err := b.VerifyRecovery(); err != nil {
+		return err
+	}
+	if b.Filter != 0 {
+		f, err := b.filter()
+		if err != nil {
+			return err
+		}
+		if f != nil {
+			return fmt.Errorf("shared filter %d remains on %s", b.Filter, b.Main.Name)
+		}
+	}
+	for _, d := range []Device{b.Host, b.Private} {
+		var missing netlink.LinkNotFoundError
+		_, err := d.lookup()
+		if errors.As(err, &missing) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("recorded %s remains after cleanup", d.Name)
+	}
+	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -46,6 +47,15 @@ func (s *switchContext) Status() (*StatusOutput, error) {
 		TransitDevMode: meta.transitMode(),
 		TransitDev:     meta.TransitDevName(),
 		TransitDevIP:   meta.TransitDevAddrStr(),
+	}
+
+	if meta.Shared != nil {
+		// Report the addresses actually leased by the lifetime owner, not
+		// a fresh enumeration of the current Linux interface.
+		for _, p := range meta.Shared.Addresses {
+			output.TransitDevAddresses = append(output.TransitDevAddresses, p.String())
+		}
+		slices.Sort(output.TransitDevAddresses)
 	}
 
 	// Check conditions in switch namespace
