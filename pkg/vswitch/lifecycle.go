@@ -539,11 +539,14 @@ func buildStartOutput(cfg *Config, mgmtPlanes []MgmtPlaneInfo, transitDevIP stri
 // PortKindVeth (default) creates veth pairs and requires --port-netns; PortKindTap
 // creates persistent tap devices in switch-netns and does not need --port-netns.
 func Start(cfg *Config) (*StartOutput, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	output, err := StartReserved(cfg)
 	if err != nil {
 		return nil, err
 	}
-	_, err = ProvisionPorts(cfg.Name, ProvisionOptions{Mode: cfg.DefaultMode})
+	_, err = provisionPorts(cfg.Name, ProvisionOptions{Mode: cfg.DefaultMode}, output)
 	if err != nil {
 		return nil, err
 	}
@@ -747,11 +750,12 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 		PortsAvailable: free,
 		PortsReserved:  reserved,
 		FloatingIPBase: bpf.Uint32ToIP(cfg.FloatingIpBase).String(),
+		GenerationBits: cfg.GenerationBits,
 		MgmtPlanes:     meta.MgmtPlaneInfos(),
 		MgmtServices:   meta.MgmtServiceInfos(),
 		TransitDevMode: meta.transitMode(),
 		TransitDev:     meta.TransitDevName(),
-		TransitDevIP:   meta.TransitDevAddrStr(),
+		TransitDevIP:   meta.transitOutputIP(),
 	}
 	if meta.TransitDevName() != "" {
 		out.TransitType = "overlay-geneve"
@@ -814,6 +818,9 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 		mismatches = append(mismatches, fmt.Sprintf("transit_dev: requested %s, existing %s", requested.TransitDev, existingTransitDev))
 	}
 
+	if existingTransitDev != "" && requested.GeneveEncapEth != (existing.GeneveEncapEth != 0) {
+		mismatches = append(mismatches, "geneve_encap_eth")
+	}
 	existingLocator := geneveLocatorFromConfig(existing)
 	if requested.GeneveLocator != existingLocator {
 		mismatches = append(mismatches, fmt.Sprintf("geneve_locator: requested %s, existing %s", requested.GeneveLocator, existingLocator))

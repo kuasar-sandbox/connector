@@ -180,6 +180,10 @@ func deleteOldSlotDeviceByIfindex(sw Interface, switchNs *netns.NetNS, slotID, o
 // Each slot transitions: Reserved → (create veth + TC attach + write ifindex) → Free.
 // This is idempotent: already-Free/Allocated slots are skipped.
 func ProvisionPorts(switchName string, opts ProvisionOptions) (*ProvisionOutput, error) {
+	return provisionPorts(switchName, opts, nil)
+}
+
+func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput) (*ProvisionOutput, error) {
 	// Acquire control lock (ensures bpffs is mounted)
 	lock, err := acquireControlLockFn(switchName)
 	if err != nil {
@@ -419,12 +423,19 @@ func ProvisionPorts(switchName string, opts ProvisionOptions) (*ProvisionOutput,
 		}
 	}
 
-	// Count available (Free) slots
-	available := 0
+	// Take one post-provisioning snapshot while holding the control lock.
+	available, reserved := 0, 0
 	for i := uint32(0); i < cfg.N_ports; i++ {
-		if mmapSlots.GetInnerIP(i) == InnerIPFree {
+		switch mmapSlots.GetInnerIP(i) {
+		case InnerIPFree:
 			available++
+		case InnerIPReserved:
+			reserved++
 		}
+	}
+	if start != nil {
+		start.PortsAvailable, start.PortsReserved = uint32(available), uint32(reserved)
+		start.PortsUsed = cfg.N_ports - uint32(available+reserved)
 	}
 
 	return &ProvisionOutput{

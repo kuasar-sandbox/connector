@@ -12,6 +12,7 @@ tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source_args=()
 [[ -z ${EGRESS_SOURCE_ROOT:-} ]] || source_args=(--source "$EGRESS_SOURCE_ROOT")
 python3 "$tests/runtime.py" validate --arch "$(uname -m)" --runtime "$runtime" "${source_args[@]}"
+unshare --net --mount --pid --fork --mount-proc bash "$tests/worker.sh" "$ctl"
 python3 "$tests/wire.py" --ctl "$ctl" --runtime "$runtime" --output "$output/wire-tlv" --locator tlv
 python3 "$tests/wire.py" --ctl "$ctl" --runtime "$runtime" --output "$output/wire-port" --locator port
 python3 "$tests/wire.py" --ctl "$ctl" --runtime "$runtime" --output "$output/scale-vni" --contexts 12288 --flows 16

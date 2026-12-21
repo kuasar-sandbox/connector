@@ -96,6 +96,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid --mode: %w", err)
 	}
 	cfg.DefaultMode = mode
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
 
 	// Step 1: Fast initialization with all slots Reserved (may be idempotent)
 	if _, err := vswitchStartReserved(cfg); err != nil {

@@ -46,7 +46,7 @@ func (s *switchContext) Status() (*StatusOutput, error) {
 		MgmtServices:   meta.MgmtServiceInfos(),
 		TransitDevMode: meta.transitMode(),
 		TransitDev:     meta.TransitDevName(),
-		TransitDevIP:   meta.TransitDevAddrStr(),
+		TransitDevIP:   meta.transitOutputIP(),
 	}
 
 	if meta.Shared != nil {
