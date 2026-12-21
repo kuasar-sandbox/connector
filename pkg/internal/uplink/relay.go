@@ -322,3 +322,37 @@ func (r *Relay) Close() error {
 func (r *Relay) Fragments(ctx context.Context) error {
 	return r.fragments.run(r.tap, func() bool { return ctx.Err() == nil })
 }
+
+// CommitReload keeps the fragment barrier across staging, but only
+// measures sends from begin (immediately before native commit) through
+// TC publication. A rejected preflight never calls begin.
+func CommitReload(relays []*Relay, apply func(begin func() error) (bool, error)) error {
+	return CommitFragments(relays, func() (committed bool, err error) {
+		var marked int
+		defer func() {
+			for _, r := range relays[:marked] {
+				err = errors.Join(err, r.objects.Maps["publishing"].Put(uint32(0), uint32(0)))
+			}
+		}()
+		begin := func() error {
+			for i, r := range relays {
+				if err := r.objects.Maps["publishing"].Put(uint32(0), uint32(1)); err != nil {
+					return err
+				}
+				marked = i + 1
+			}
+			return nil
+		}
+		return apply(begin)
+	})
+}
+
+func (r *Relay) ReportDrops(details map[string]any) {
+	var counters relayRelayDrops
+	if err := r.objects.Maps["egress_drops"].Lookup(uint32(0), &counters); err != nil {
+		details["drop_counter_error"] = err.Error()
+		return
+	}
+	details["reload_egress_drops"] = counters.Reload
+	details["mtu_egress_drops"] = counters.Mtu
+}

@@ -299,6 +299,61 @@ int reinject(struct __sk_buff *skb)
     return bpf_redirect(config.main, BPF_F_INGRESS);
 }
 
+// A relay has one private ingress and a fixed public address. Keep
+// only failed destinations, never packet data. The controller rechecks
+// each entry against the live FIB before applying any smaller budget.
+struct mtu_path {
+    __be32 src, dst;
+    __u8 tos, protocol;
+    __u16 pad;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16);
+    __type(key, struct mtu_path);
+    __type(value, __u32);
+} mtu_paths SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} publishing SEC(".maps");
+
+struct relay_drops {
+    __u64 reload, mtu;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct relay_drops);
+} egress_drops SEC(".maps");
+
+static __always_inline void count_drop(struct ipv4 *ip, int mtu)
+{
+    if (!config.gateway_ip || ip->src != config.gateway_ip)
+        return;
+    __u32 key = 0;
+    if (mtu) {
+        struct mtu_path path = {ip->src, ip->dst, ip->tos, ip->protocol, 0};
+        __u32 seen = bpf_ntohs(ip->len);
+        bpf_map_update_elem(&mtu_paths, &path, &seen, BPF_ANY);
+    } else {
+        __u32 *active = bpf_map_lookup_elem(&publishing, &key);
+        if (!active || !*active)
+            return;
+    }
+    struct relay_drops *drops = bpf_map_lookup_elem(&egress_drops, &key);
+    if (drops) {
+        if (mtu)
+            __sync_fetch_and_add(&drops->mtu, 1);
+        else
+            __sync_fetch_and_add(&drops->reload, 1);
+    }
+}
+
 // Run only through BPF_PROG_TEST_RUN, never attached. The XDP variant
 // checks tot_len against the forwarding route MTU even on Linux 5.10,
 // where the TC helper only checks the size of the test skb.
@@ -308,18 +363,21 @@ int transit_route(struct xdp_md *ctx)
     struct route_query {
         __u32 index, src, dst;
         __u16 required;
-        __u8 family, pad;
+        __u8 family, protocol, tos, pad[3];
     } *query = (void *)(long)ctx->data;
     if ((void *)(query + 1) > (void *)(long)ctx->data_end)
         return 0;
     struct bpf_fib_lookup fib = {
-        .family = 2, .ifindex = query->index, .l4_protocol = 17,
+        .family = 2, .ifindex = query->index,
+        .l4_protocol = query->protocol, .tos = query->tos,
         .ipv4_src = query->src, .ipv4_dst = query->dst,
         .tot_len = query->required,
     };
     int result = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
-    if (result == BPF_FIB_LKUP_RET_FRAG_NEEDED)
+    if (result == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
+        query->required = fib.mtu_result;
         return 2;
+    }
     if ((result != BPF_FIB_LKUP_RET_SUCCESS && result != BPF_FIB_LKUP_RET_NO_NEIGH) ||
         (fib.family != 2 && fib.family != 10))
         return 0;
@@ -340,8 +398,11 @@ int to_main(struct __sk_buff *skb)
         return TC_ACT_SHOT;
     __u16 *anchor = bpf_map_lookup_elem(&local_ips, &ip.src);
     __u32 len = 14 + 4 * (ip.ver & 15);
-    if (!anchor || !send_path(skb, &ip, *anchor, len) ||
-        bpf_skb_pull_data(skb, len))
+    if (!anchor || !send_path(skb, &ip, *anchor, len)) {
+        count_drop(&ip, 0);
+        return TC_ACT_SHOT;
+    }
+    if (bpf_skb_pull_data(skb, len))
         return TC_ACT_SHOT;
     void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
     if (data + len > end)
@@ -358,6 +419,10 @@ int to_main(struct __sk_buff *skb)
         .tot_len = !config.pool && skb->gso_size ? 0 : bpf_ntohs(ip.len),
     };
     int result = bpf_fib_lookup(skb, &fib, sizeof(fib), 0);
+    if (result == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
+        count_drop(&ip, 1);
+        return TC_ACT_SHOT;
+    }
     if ((result != BPF_FIB_LKUP_RET_SUCCESS && result != BPF_FIB_LKUP_RET_NO_NEIGH) ||
         fib.ifindex != config.main)
         return TC_ACT_SHOT;

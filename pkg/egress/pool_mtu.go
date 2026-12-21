@@ -20,14 +20,14 @@ func lowerBound(mtu, index int, routes []netlink.Route) (int, error) {
 			continue
 		}
 		uses := route.LinkIndex == index
+		unknown := route.LinkIndex == 0 && len(route.MultiPath) == 0
 		for _, hop := range route.MultiPath {
 			uses = uses || hop.LinkIndex == index
+			unknown = unknown || hop.LinkIndex == 0
 		}
-		if uses {
-			found = true
-			if route.MTU > 0 {
-				mtu = min(mtu, route.MTU)
-			}
+		found = found || uses
+		if (uses || unknown) && route.MTU > 0 {
+			mtu = min(mtu, route.MTU)
 		}
 	}
 	if !found || mtu < 68 {
@@ -45,7 +45,7 @@ func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[st
 	if len(s.all) == 0 {
 		return nil
 	}
-	routes, dumpErr := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+	routes, dumpErr := routeMTUs()
 	for _, r := range s.all {
 		name := r.Private.Name
 		if disabled[r.Private.Name] {
@@ -56,6 +56,11 @@ func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[st
 		mtu, err := r.MTU()
 		if err == nil {
 			err = dumpErr
+		}
+		if err == nil {
+			// An unrelated route may have a smaller limit. It cannot
+			// establish that a destination exception has expired.
+			mtu, err = r.ForwardMTU(mtu)
 		}
 		if err == nil {
 			mtu, err = lowerBound(mtu, r.Main.Index, routes)
@@ -103,7 +108,7 @@ func (s *sharedGateways) watch() (<-chan struct{}, func(), error) {
 		return nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), "egress-route-events")
-	groups := unix.RTMGRP_LINK | unix.RTMGRP_IPV4_ROUTE | unix.RTMGRP_IPV4_RULE | unix.RTMGRP_IPV4_IFADDR
+	groups := unix.RTMGRP_LINK | unix.RTMGRP_IPV4_ROUTE | unix.RTMGRP_IPV4_RULE | unix.RTMGRP_IPV4_IFADDR | (1 << (unix.RTNLGRP_NEXTHOP - 1))
 	if err = unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: uint32(groups)}); err != nil {
 		_ = f.Close()
 		return nil, nil, err

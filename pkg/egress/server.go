@@ -317,13 +317,16 @@ func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state
 			state := map[string]any{}
 			for name, r := range shared.links {
 				up, carrier := r.LinkState()
-				state[name] = map[string]any{
+				details := map[string]any{
 					"up": up, "carrier": carrier,
 					"uplink_mtu": shared.paths[r.Private.Name].mtu, "mtu_error": shared.paths[r.Private.Name].failure,
 					"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
+				r.ReportDrops(details)
+				state[name] = details
 			}
 			for name, r := range shared.pools {
 				details := r.PoolCapacity()
+				r.ReportDrops(details)
 				details["up"], details["carrier"] = r.LinkState()
 				details["ifindex"] = r.Main.Index
 				details["address"] = r.Addresses[0].Addr()
@@ -378,8 +381,8 @@ func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state
 				e = checkInterfaces(*next, false)
 			}
 			if e == nil {
-				err = uplink.CommitFragments(shared.all, func() (bool, error) {
-					e = engine.Reload(ctx, *next)
+				err = uplink.CommitReload(shared.all, func(begin func() error) (bool, error) {
+					e = engine.reload(ctx, *next, begin)
 					if e != nil {
 						return false, nil
 					}
