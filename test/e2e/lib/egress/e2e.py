@@ -282,7 +282,66 @@ except TimeoutError:print('timeout')'''
         wire('eg','inject',pool['Private']['Name'],pool['Host']['MAC'],port,ident,mode)
     def packets(proc):
         return json.loads(proc.communicate('end\n',timeout=2)[0])
+    def migrate_standalone_exit():
+        # Dedicated Geneve ingress, one independent shared exit and one
+        # dedicated exit. Never change the declared interfaces on reload.
+        nonlocal service
+        service.terminate();service.wait(timeout=5)
+        out=tag+'x0'
+        ip=['ip','-n',names['eg']]
+        run(*ip,'addr','add','192.0.2.1/24','dev',out)
+        run(*ip,'route','add','203.0.113.0/24','via','192.0.2.2','dev',out)
+        candidate=copy.deepcopy(cfg)
+        candidate['interfaces'][1]={'name':out,'snat_ports':['42000-42003']}
+        initial=copy.deepcopy(area)
+        initial['pools'][0]={'name':'primary','interface':out,'max_connections':8}
+        write_json(cfgfile,candidate)
+        write_json(areafile,initial)
+        cmd=['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile)]
+        key=out+'/pool'
+        service=spawn(cmd,'gateway-separate.log')
+        ready=wait_status(lambda st:st['configuration_generation']==1)['shared_uplinks'][key]
+        check('standalone exit active',ready['up'] and ready['carrier'] and ready['udp']==4,ready)
+        def through(n,want):
+            result=call('ga','separate'+str(n),32600+n,'203.0.113.11')
+            check('standalone exit '+str(n),result.get('ok') and result['reply']['peer'][0]==want,result)
+        through(0,'192.0.2.1')
+        for direction,carrier in [('down',False),('up',True)]:
+            run('ip','-n',names['out'],'link','set',tag+'b0',direction)
+            state=wait_status(lambda st:st['shared_uplinks'][key]['carrier']==carrier)['shared_uplinks'][key]
+            check('real uplink carrier '+direction,state['up'] and state['udp']==4 and
+                  (state['ifindex'],state['pool_interface'])==(ready['ifindex'],ready['pool_interface']),state)
+        through(1,'192.0.2.1')
+        moved=copy.deepcopy(initial)
+        moved['pools'][0].update(moved['pools'][1],name='primary',max_connections=8)
+        state=reload_area(moved)['shared_uplinks'][key]
+        check('standalone exit drains',state['draining']>0 and state['udp']==0,state)
+        through(2,'198.19.0.1')
+        revoked=copy.deepcopy(moved)
+        revoked['acl']=[{'action':'deny'}]
+        reload_area(revoked)
+        wait_status(lambda st:st['shared_uplinks'][key]['draining']==0)
+        reload_area(moved)
+        through(3,'198.19.0.1')
+        service.terminate();service.wait(timeout=5)
+        ctl('egress','validate','--config',cfgfile)
+        service=spawn(cmd,'gateway-idle.log')
+        idle=wait_status(lambda st:st['configuration_generation']==1)['shared_uplinks'][key]
+        check('unchanged config restarts with idle exit',idle['udp']==idle['tcp']==idle['draining']==0,idle)
+        run('ip','netns','exec',names['eg'],'python3','-c',
+            "import socket; sockets=[socket.socket(2,t) for t in (1,2) for p in range(4)]; "+
+            "[s.bind(('192.0.2.1',42000+i%4)) for i,s in enumerate(sockets)]")
+        through(4,'198.19.0.1')
+        reload_area(initial)
+        through(5,'192.0.2.1')
     def fragment_handoff():
+        for n,(order,values,want) in enumerate([((0,1),(0xa2,3),'163'),((1,0),(0xa2,3),'163'),
+                                                ((0,1),(0xa0,2),'no'),((1,0),(0xa0,2),'no')]):
+            app=observe('eg','receive-fragment',gateway,46000,1,'tos')
+            for part in order:
+                wire('rt','send-fragment',46000,52010+n,part,values[part])
+            result=app.communicate(timeout=3)[0].strip()
+            check('ordinary UDP fragment IP_RECVTOS '+str(n),result==want,result)
         port=42003
         changed=copy.deepcopy(cfg)
         changed['interfaces'][0]['snat_ports']=['40000-40003','42000-42002']
@@ -902,6 +961,8 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
             area['pools'][0]['addresses'].append('192.0.2.3')
             reload_area(area)
             check('dedicated collision can use another address of this Pool',gre('gb')=='ok' and gre('ga')=='ok')
+        if dedicated_gre:
+            migrate_standalone_exit()
         busy=stop_switch(check=False)
         check('normal stop refuses active sandboxes',busy.returncode!=0)
         for who,port in [('ga',1),('gb',2)]:ctl('vswitch','detach',switch,'--port='+str(port),'--from-netns='+names[who])

@@ -315,12 +315,16 @@ func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state
 		if len(shared.all) > 0 {
 			state := map[string]any{}
 			for name, r := range shared.links {
+				up, carrier := r.LinkState()
 				state[name] = map[string]any{
+					"up": up, "carrier": carrier,
 					"uplink_mtu": shared.paths[r.Private.Name].mtu, "mtu_error": shared.paths[r.Private.Name].failure,
 					"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
 			}
 			for name, r := range shared.pools {
 				details := r.PoolCapacity()
+				details["up"], details["carrier"] = r.LinkState()
+				details["ifindex"] = r.Main.Index
 				details["address"] = r.Addresses[0].Addr()
 				details["pool_interface"] = r.Private.Name
 				details["uplink_mtu"] = shared.paths[r.Private.Name].mtu

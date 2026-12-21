@@ -75,23 +75,43 @@ func transitPorts(c *Config) []uint16 {
 }
 
 func activateShared(cfg *Config, ns *netns.NetNS, objects *bpf.Objects, b *uplink.Binding) (string, error) {
+	b.Activating = true
+	record := func() error {
+		return updateSwitchMetadataFields(objects.Maps.Metadata, func(m *SwitchMetadata) { m.Shared = b })
+	}
+	if err := record(); err != nil {
+		return "", err
+	}
+	info, err := objects.Programs.IngressTransit.Info()
+	if err != nil {
+		return "", err
+	}
+	id, ok := info.ID()
+	if !ok || id == 0 {
+		return "", fmt.Errorf("shared Transit ingress program ID unavailable")
+	}
+	b.TransitIngress = int(id)
 	if err := ns.Do(func() error { return netlinkAttachTC(b.Private.Name, objects.Programs.IngressTransit, netlink.Ingress) }); err != nil {
 		return "", err
 	}
 	ports := transitPorts(cfg)
-	r, err := b.Open(ports)
+	r, err := b.OpenRecorded(ports, record)
 	if err != nil {
 		return "", err
 	}
 	b.Persistent = true
-	if err = updateSwitchMetadataFields(objects.Maps.Metadata, func(m *SwitchMetadata) { m.Shared = b }); err != nil {
-		b.Persistent = false
-		r.Close()
+	// From here on a crash may leave a guardian. Retain the TAP identity
+	// until the handoff is acknowledged and the leases are published.
+	if err = record(); err != nil {
+		r.Release()
 		return "", err
 	}
 	if err = r.Persist(ports); err != nil {
-		b.Persistent = false
-		r.Close()
+		r.Release()
+		return "", err
+	}
+	b.Activating = false
+	if err = record(); err != nil {
 		return "", err
 	}
 	if len(b.Addresses) == 1 {
@@ -125,13 +145,17 @@ func (s *switchContext) transitSource(id uint32, kind PortKind, gateway net.IP, 
 	if err != nil {
 		return 0, fmt.Errorf("shared Transit port %s MTU: %w", name, err)
 	}
-	overhead := GeneveIPOverhead
-	if s.cfg.GeneveEncapEth != 0 {
-		overhead = GeneveEthOverhead
-	}
-	ip, err := s.meta.Shared.Resolve(gateway, mtu+overhead+options)
+	ip, err := s.meta.Shared.Resolve(gateway, transitRequiredMTU(s.cfg, mtu, options))
 	if err != nil {
 		return 0, err
 	}
 	return bpf.IPToUint32(ip), nil
+}
+
+func transitRequiredMTU(cfg *SwitchConfig, mtu, options int) int {
+	overhead := GeneveIPOverhead
+	if cfg.GeneveEncapEth != 0 {
+		overhead = GeneveEthOverhead
+	}
+	return mtu + overhead + options
 }

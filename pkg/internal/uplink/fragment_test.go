@@ -3,6 +3,7 @@ package uplink
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"testing"
 	"time"
 )
@@ -95,5 +96,62 @@ func TestFragmentGateQueuedFrames(t *testing.T) {
 	copy(got[30:], g.address[:])
 	if checksum(got[14:34]) != 0 {
 		t.Fatal("invalid restored checksum")
+	}
+}
+
+func TestFragmentECN(t *testing.T) {
+	tos := func(f []byte, value byte) []byte {
+		ip := f[14:34]
+		ip[1], ip[10], ip[11] = value, 0, 0
+		binary.BigEndian.PutUint16(ip[10:], checksum(ip))
+		return f
+	}
+	for first := byte(0); first < 4; first++ {
+		for last := byte(0); last < 4; last++ {
+			for _, reverse := range []bool{false, true} {
+				var table fragmentTable
+				a := tos(fragment(7, 0, true, "12345678"), 0xa0|first)
+				b := tos(fragment(7, 1, false, "end"), 0x40|last)
+				if reverse {
+					a, b = b, a
+				}
+				now := time.Now()
+				table.accept(a, now)
+				got := table.accept(b, now)
+				if (first == 0) != (last == 0) {
+					if got != nil || table.Invalid != 1 || len(table.pending) != 0 {
+						t.Fatalf("mixed Not-ECT %d/%d: %x", first, last, got)
+					}
+					continue
+				}
+				want := byte(0xa0) | first
+				if last == 3 {
+					want |= 3
+				}
+				if got == nil || got[15] != want || checksum(got[14:34]) != 0 {
+					t.Fatalf("ECN %d/%d reverse=%v: want TOS %x, got %x", first, last, reverse, want, got)
+				}
+			}
+		}
+	}
+}
+
+func TestFragmentWriteCounters(t *testing.T) {
+	f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var g fragmentGate
+	for _, fd := range []int{int(f.Fd()), -1} {
+		if err := g.inject(fd, fragment(7, 0, true, "01234567")); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.inject(fd, fragment(7, 1, false, "89")); (err != nil) != (fd == -1) {
+			t.Fatalf("fd %d: %v", fd, err)
+		}
+	}
+	if g.table.Assembled != 2 || g.table.Delivered != 1 || g.table.WriteFailed != 1 {
+		t.Fatalf("reassembly confused with delivery: %+v", g.table)
 	}
 }

@@ -239,3 +239,43 @@ func TestValidateConfigMatchTLVLocator(t *testing.T) {
 		t.Fatalf("TLV mismatch error = %v", err)
 	}
 }
+
+func TestMatchTransitEncapsulation(t *testing.T) {
+	for _, locator := range []GeneveLocator{GeneveLocatorPort, GeneveLocatorVNI, GeneveLocatorTLV} {
+		for _, eth := range []bool{true, false} {
+			c, existing, meta := testRequestedConfig(), testSwitchConfig(), testSwitchMetadata()
+			c.GeneveLocator, existing.GeneveLocator = locator, uint8(locator)
+			if locator == GeneveLocatorTLV {
+				c.GeneveTLVLocator = &GeneveTLVLocator{Class: 258, Type: 129}
+				existing.GeneveTlvClass, existing.GeneveTlvType = 258, 129
+			}
+			c.GeneveEncapEth = eth
+			if eth {
+				existing.GeneveEncapEth = 1
+			}
+			if err := validateConfigMatch(c, existing, meta); err != nil {
+				t.Fatal(err)
+			}
+			c.GeneveEncapEth = !eth
+			if err := validateConfigMatch(c, existing, meta); !IsConfigMismatch(err) || !strings.Contains(err.Error(), "geneve_encap_eth") {
+				t.Fatalf("locator %v, existing eth %v: %v", locator, eth, err)
+			}
+			c.TransitDev, meta.TransitDev = "", ""
+			if err := validateConfigMatch(c, existing, meta); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestStartRequiresVethNamespaceBeforeReservation(t *testing.T) {
+	c := testRequestedConfig()
+	c.PortNetNS = ""
+	c.DefaultMode = PortKindVeth
+	if err := c.ValidateReserved(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Start(c); err == nil || !strings.Contains(err.Error(), "port netns") {
+		t.Fatalf("expected early veth validation, got %v", err)
+	}
+}

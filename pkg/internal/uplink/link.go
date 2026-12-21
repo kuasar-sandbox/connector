@@ -16,6 +16,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/features"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 
 	"github.com/kuasar-sandbox/connector/pkg/netns"
@@ -44,6 +45,8 @@ type Binding struct {
 	Limit                 int
 	PortMTU               int
 	Persistent            bool
+	Activating            bool `json:",omitempty"`
+	TransitIngress        int  `json:",omitempty"`
 	NextHop               string
 	Filter                int
 	FilterPriority        uint16
@@ -59,6 +62,16 @@ func namespace() (uint64, error) {
 }
 
 func Inspect(name string, fixed *net.IPNet) (*Binding, error) {
+	return inspect(name, fixed, true)
+}
+
+// InspectForCleanup checks identity without requiring a provider to bring
+// its device back up. Admission must continue to use Inspect.
+func InspectForCleanup(name string) (*Binding, error) {
+	return inspect(name, nil, false)
+}
+
+func inspect(name string, fixed *net.IPNet, requireUp bool) (*Binding, error) {
 	ns, err := namespace()
 	if err != nil {
 		return nil, err
@@ -68,7 +81,7 @@ func Inspect(name string, fixed *net.IPNet) (*Binding, error) {
 		return nil, fmt.Errorf("shared uplink %s: %w", name, err)
 	}
 	a := link.Attrs()
-	if a.Flags&net.FlagUp == 0 || len(a.HardwareAddr) != 6 || a.Flags&net.FlagLoopback != 0 {
+	if (requireUp && a.Flags&net.FlagUp == 0) || len(a.HardwareAddr) != 6 || a.Flags&net.FlagLoopback != 0 {
 		return nil, fmt.Errorf("shared uplink %s requires an UP Ethernet interface", name)
 	}
 	addresses, err := netlink.AddrList(link, netlink.FAMILY_V4)
@@ -94,6 +107,17 @@ func Inspect(name string, fixed *net.IPNet) (*Binding, error) {
 	return b, nil
 }
 
+// LinkState samples the borrowed device, never its private receiver.
+// An unconfirmed device is unavailable even if its old name is UP.
+func (b *Binding) LinkState() (up, carrier bool) {
+	main, err := b.Main.lookup()
+	if err != nil {
+		return false, false
+	}
+	a := main.Attrs()
+	return a.Flags&net.FlagUp != 0, a.RawFlags&unix.IFF_LOWER_UP != 0
+}
+
 func (b *Binding) MTU() (int, error) {
 	main, err := b.Main.lookup()
 	if err != nil {
@@ -116,6 +140,17 @@ func (b *Binding) Resolve(gateway net.IP, required int) (net.IP, error) {
 	if len(b.Addresses) == 1 {
 		src = net.IP(b.Addresses[0].Addr().AsSlice())
 	}
+	return b.resolveRoute(src, gateway, required)
+}
+
+// CheckPublishedRoute preserves the source already chosen for this Slot.
+// A new source selection cannot validate an existing packet path.
+func (b *Binding) CheckPublishedRoute(src, gateway net.IP, required int) error {
+	_, err := b.resolveRoute(src, gateway, required)
+	return err
+}
+
+func (b *Binding) resolveRoute(src, gateway net.IP, required int) (net.IP, error) {
 	mtu, err := b.MTU()
 	if err != nil {
 		return nil, err
@@ -326,7 +361,7 @@ func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
 	}
 	// fib_lookup checks IN_DEV_FORWARD on the lookup input, even for a
 	// simple egress check on Linux 5.10. Enable it only on our private veth.
-	if err = os.WriteFile("/proc/sys/net/ipv4/conf/"+b.Host.Name+"/forwarding", []byte("1"), 0600); err != nil {
+	if err = b.enablePrivateForwarding(); err != nil {
 		return fmt.Errorf("private route lookup: %w", err)
 	}
 	if err = netlink.LinkSetUp(host); err != nil {
@@ -347,6 +382,41 @@ func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
 		return ns.Do(up)
 	}
 	return up()
+}
+
+// Enable FIB lookups on the newly created private veth only. The node image
+// keeps /proc/sys read-only. Use the per-link IPv4 configuration API and
+// verify the setting before bringing the device up.
+func (b *Binding) enablePrivateForwarding() error {
+	host, err := b.Host.lookup()
+	if err != nil {
+		return err
+	}
+	if host.Type() != "veth" || b.Host.Index <= 0 || b.Host.Index == b.Main.Index {
+		return errors.New("invalid private veth")
+	}
+	const ipv4DevconfForwarding = 1 // IPV4_DEVCONF_FORWARDING in linux/ip.h
+	req := nl.NewNetlinkRequest(unix.RTM_NEWLINK, unix.NLM_F_ACK)
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = int32(b.Host.Index)
+	req.AddData(msg)
+	spec := nl.NewRtAttr(unix.IFLA_AF_SPEC, nil)
+	inet := spec.AddRtAttr(unix.AF_INET, nil)
+	conf := inet.AddRtAttr(unix.IFLA_INET_CONF, nil)
+	conf.AddRtAttr(ipv4DevconfForwarding, nl.Uint32Attr(1))
+	req.AddData(spec)
+	if _, err = req.Execute(unix.NETLINK_ROUTE, 0); err != nil {
+		return err
+	}
+	value, err := os.ReadFile("/proc/sys/net/ipv4/conf/" + b.Host.Name + "/forwarding")
+	if err != nil {
+		return err
+	}
+	if string(value) != "1\n" {
+		return fmt.Errorf("IPv4 forwarding unavailable on private veth %s", b.Host.Name)
+	}
+	_, err = b.Host.lookup()
+	return err
 }
 
 func (b *Binding) filter() (*netlink.BpfFilter, error) {
@@ -373,6 +443,70 @@ func findFilter(d Device, name string, id int) (*netlink.BpfFilter, error) {
 	return nil, nil
 }
 
+// CheckTransitIngress runs in the switch namespace. The relay's other
+// filters belong to the owner namespace and are checked by Check.
+func (b *Binding) CheckTransitIngress() error {
+	if b.TransitIngress == 0 { // Switches created before program IDs were recorded.
+		return nil
+	}
+	peer, err := b.Private.lookup()
+	if err != nil {
+		return err
+	}
+	if peer.Type() != "veth" || peer.Attrs().ParentIndex != b.Host.Index {
+		return errors.New("shared Transit peer changed")
+	}
+	filters, err := netlink.FilterList(peer, netlink.HANDLE_MIN_INGRESS)
+	if err != nil {
+		return err
+	}
+	for _, f := range filters {
+		p, ok := f.(*netlink.BpfFilter)
+		if ok && p.Id == b.TransitIngress && p.DirectAction && p.Protocol == unix.ETH_P_ALL &&
+			p.LinkIndex == b.Private.Index && p.Parent == netlink.HANDLE_MIN_INGRESS &&
+			(p.Chain == nil || *p.Chain == 0) {
+			return nil
+		}
+	}
+	return fmt.Errorf("shared Transit ingress program %d missing on %s", b.TransitIngress, b.Private.Name)
+}
+
+// Resolve by the original index. A different device can already have the
+// original name. If the veth has changed, require both its peer and the
+// original outbound program before authorizing deletion.
+func (b *Binding) removePair() error {
+	if b.Host.Name == "" || b.Host.Index == 0 {
+		return nil
+	}
+	host, err := netlink.LinkByIndex(b.Host.Index)
+	var missing netlink.LinkNotFoundError
+	if errors.As(err, &missing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if host.Type() != "veth" || host.Attrs().Index == b.Main.Index || b.Private.Index <= 0 ||
+		host.Attrs().ParentIndex != b.Private.Index {
+		return fmt.Errorf("private veth %d has changed peer", b.Host.Index)
+	}
+	if device(host) != b.Host {
+		if b.LocalReceiver || b.Outbound == 0 {
+			return fmt.Errorf("private veth %d changed identity", b.Host.Index)
+		}
+		f, err := findFilter(device(host), b.Host.Name, b.Outbound)
+		if err != nil {
+			return err
+		}
+		if f == nil || !f.DirectAction || f.Parent != netlink.HANDLE_MIN_INGRESS ||
+			f.Protocol != unix.ETH_P_IP || f.Handle != uint32(b.Outbound) ||
+			f.LinkIndex != b.Host.Index || (f.Chain != nil && *f.Chain != 0) {
+			return fmt.Errorf("cannot confirm private veth %d ownership", b.Host.Index)
+		}
+	}
+	return netlink.LinkDel(host)
+}
+
 func (b *Binding) Remove() error {
 	ns, err := namespace()
 	if err != nil {
@@ -381,7 +515,6 @@ func (b *Binding) Remove() error {
 	if ns != b.Namespace {
 		return fmt.Errorf("wrong namespace for %s", b.Main.Name)
 	}
-	var errs []error
 	if b.Filter != 0 {
 		f, err := b.cleanupFilter()
 		if err != nil {
@@ -399,27 +532,22 @@ func (b *Binding) Remove() error {
 			}
 		}
 	}
-	if b.Host.Name != "" {
-		l, err := b.Host.lookup()
-		if err == nil {
-			err = netlink.LinkDel(l)
-		}
-		var missing netlink.LinkNotFoundError
-		if err != nil && !errors.As(err, &missing) && !errors.Is(err, errReplaced) {
-			errs = append(errs, err)
-		}
+	if err := b.removePair(); err != nil {
+		return err
 	}
-	if len(errs) == 0 && b.Persistent {
+	if b.Persistent {
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			// Check by original index as well as the release signal. This
 			// also handles guardians started before the signal was added.
 			var missing netlink.LinkNotFoundError
-			_, lookupErr := netlink.LinkByIndex(b.Tap.Index)
+			link, lookupErr := netlink.LinkByIndex(b.Tap.Index)
 			if lookupErr != nil && !errors.As(lookupErr, &missing) {
 				return fmt.Errorf("verify shared TAP release: %w", lookupErr)
 			}
-			if lookupErr != nil {
+			// Even an old guardian without a completion signal owns its
+			// renamed TAP. A non-TAP replacement cannot be that device.
+			if lookupErr != nil || (link.Type() != "tuntap" && link.Type() != "tun") {
 				fd, err := b.guardianSignal()
 				if err == nil {
 					unix.Close(fd)
@@ -435,7 +563,7 @@ func (b *Binding) Remove() error {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 // VerifyRecovery checks an entire saved gateway binding before cleanup.
@@ -458,7 +586,9 @@ func (b *Binding) VerifyRecovery() error {
 	if b.Host.Index <= 0 || b.Private.Index <= 0 || b.Host.Index == b.Private.Index || b.Main.Index == b.Host.Index || b.Main.Index == b.Private.Index {
 		return errors.New("invalid recorded gateway indexes")
 	}
-	if b.Filter != 0 && (b.FilterPriority == 0 || b.FilterPriority > maxFilterPriority) {
+	// Standalone runtime records predate priority recording. The deployment
+	// journal additionally requires a nonzero priority for every filter.
+	if b.Filter != 0 && b.FilterPriority > maxFilterPriority {
 		return errors.New("invalid recorded gateway filter priority")
 	}
 	if _, err := b.cleanupFilter(); err != nil {

@@ -62,6 +62,18 @@ type sharedMetadata struct {
 	Binding *uplink.Binding `json:"transit_dev"`
 }
 
+// Report the actual single lease for both auto and explicit selection.
+// Preserve TransitDevAddr as the configured CIDR used for matching.
+func (m *SwitchMetadata) transitOutputIP() string {
+	if m.Shared == nil {
+		return m.TransitDevAddrStr()
+	}
+	if len(m.Shared.Addresses) == 1 {
+		return m.Shared.Addresses[0].Addr().String()
+	}
+	return ""
+}
+
 // TransitDevAddrStr returns the transit device address (CIDR format, e.g. "192.168.1.2/24").
 func (m *SwitchMetadata) TransitDevAddrStr() string { return m.TransitDevAddr }
 
@@ -139,7 +151,7 @@ func LoadMetadata(metadataMap BPFMap) (*SwitchMetadata, error) {
 	var meta SwitchMetadata
 	if err := json.Unmarshal(trimmed, &meta); err != nil {
 		shared := sharedMetadata{SwitchMetadata: &SwitchMetadata{}}
-		if json.Unmarshal(trimmed, &shared) != nil || shared.Binding == nil || shared.Binding.Main.Name == "" || shared.Binding.Host.Name == "" || shared.Binding.Filter == 0 {
+		if json.Unmarshal(trimmed, &shared) != nil || shared.Binding == nil || shared.Binding.Main.Name == "" || shared.Binding.Host.Name == "" || (shared.Binding.Filter == 0 && !shared.Binding.Activating) {
 			return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
 		}
 		meta = *shared.SwitchMetadata

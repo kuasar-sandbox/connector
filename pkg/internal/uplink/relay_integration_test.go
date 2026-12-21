@@ -65,6 +65,9 @@ func TestLease(t *testing.T) {
  ip addr add 198.18.0.1/24 dev pub0
  ip addr add 198.18.0.4/32 dev pub0
  ip route add 198.18.0.3/32 dev pub0 src 198.18.0.4 mtu 1300
+ # The node image protects kernel settings before starting either role.
+ mount --bind /proc/sys /proc/sys
+ mount -o remount,bind,ro /proc/sys
  export CONNECTOR_LEASE_FIXTURE=1
  exec "$1" -test.run '^TestLease$'`
 		exe, err := os.Executable()
@@ -81,6 +84,15 @@ func TestLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	readForwarding := func(name string) string {
+		t.Helper()
+		buf, err := os.ReadFile("/proc/sys/net/ipv4/conf/" + name + "/forwarding")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(buf)
+	}
+	mainForwarding := readForwarding("pub0")
 	t.Run("pool", testPool)
 	ns, err := netns.GetByName("sw")
 	if err != nil {
@@ -92,6 +104,9 @@ func TestLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Remove()
+	if readForwarding("pub0") != mainForwarding || readForwarding(b.Host.Name) != "1\n" {
+		t.Fatal("forwarding must be configured on the private veth only")
+	}
 	for gateway, src := range map[string]string{"198.18.0.2": "198.18.0.1", "198.18.0.3": "198.18.0.4"} {
 		ip, err := b.Resolve(net.ParseIP(gateway), 1300)
 		if err != nil || ip.String() != src {
@@ -479,6 +494,23 @@ func testGuardianRelease(t *testing.T, ns *netns.NetNS) {
 			}
 		} else if err := b.Remove(); err != nil {
 			t.Fatal(err)
+		}
+		if round == 2 {
+			// A different device can reuse the TAP's index before a repeated Stop.
+			dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "reuse-index", Index: b.Tap.Index}}
+			if err := netlink.LinkAdd(dummy); err != nil {
+				t.Fatal(err)
+			}
+			defer netlink.LinkDel(dummy)
+			for range 2 {
+				if err := b.Remove(); err != nil {
+					t.Fatal(err)
+				}
+				l, err := netlink.LinkByIndex(b.Tap.Index)
+				if err != nil || l.Attrs().Name != "reuse-index" {
+					t.Fatalf("replacement changed: %v, %v", l, err)
+				}
+			}
 		}
 		// No sleeps or lease retries are allowed between rounds.
 		sock, err := net.ListenPacket("udp4", "198.18.0.1:60102")

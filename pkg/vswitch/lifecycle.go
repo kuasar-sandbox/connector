@@ -2,6 +2,7 @@ package vswitch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -539,11 +540,14 @@ func buildStartOutput(cfg *Config, mgmtPlanes []MgmtPlaneInfo, transitDevIP stri
 // PortKindVeth (default) creates veth pairs and requires --port-netns; PortKindTap
 // creates persistent tap devices in switch-netns and does not need --port-netns.
 func Start(cfg *Config) (*StartOutput, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	output, err := StartReserved(cfg)
 	if err != nil {
 		return nil, err
 	}
-	_, err = ProvisionPorts(cfg.Name, ProvisionOptions{Mode: cfg.DefaultMode})
+	_, err = provisionPorts(cfg.Name, ProvisionOptions{Mode: cfg.DefaultMode}, output)
 	if err != nil {
 		return nil, err
 	}
@@ -704,7 +708,15 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	var transitDevIP string
 	if shared != nil {
 		transitDevIP, err = activateShared(cfg, switchNs, objects, shared)
-		cs.sharedCommitted = err == nil
+		// Keep the original metadata pinned if activation rollback needs
+		// another Stop. Never discard the only proof of TC ownership.
+		cs.sharedCommitted = true
+		if err != nil {
+			if cleanupErr := shared.Remove(); cleanupErr != nil {
+				objects.Close()
+				return nil, errors.Join(err, cleanupErr)
+			}
+		}
 	} else {
 		transitDevIP, err = configureTransitDevice(cfg, switchNs, objects, cs)
 	}
@@ -747,11 +759,12 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 		PortsAvailable: free,
 		PortsReserved:  reserved,
 		FloatingIPBase: bpf.Uint32ToIP(cfg.FloatingIpBase).String(),
+		GenerationBits: cfg.GenerationBits,
 		MgmtPlanes:     meta.MgmtPlaneInfos(),
 		MgmtServices:   meta.MgmtServiceInfos(),
 		TransitDevMode: meta.transitMode(),
 		TransitDev:     meta.TransitDevName(),
-		TransitDevIP:   meta.TransitDevAddrStr(),
+		TransitDevIP:   meta.transitOutputIP(),
 	}
 	if meta.TransitDevName() != "" {
 		out.TransitType = "overlay-geneve"
@@ -802,6 +815,9 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 		mismatches = append(mismatches, "transit_dev_mode")
 	}
 	if b := existingMeta.Shared; b != nil {
+		if b.Activating {
+			return errors.New("shared Transit activation incomplete, stop and recreate switch")
+		}
 		if err := b.Check(); err != nil {
 			return fmt.Errorf("shared transit unavailable, stop and recreate switch: %w", err)
 		}
@@ -814,6 +830,9 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 		mismatches = append(mismatches, fmt.Sprintf("transit_dev: requested %s, existing %s", requested.TransitDev, existingTransitDev))
 	}
 
+	if existingTransitDev != "" && requested.GeneveEncapEth != (existing.GeneveEncapEth != 0) {
+		mismatches = append(mismatches, "geneve_encap_eth")
+	}
 	existingLocator := geneveLocatorFromConfig(existing)
 	if requested.GeneveLocator != existingLocator {
 		mismatches = append(mismatches, fmt.Sprintf("geneve_locator: requested %s, existing %s", requested.GeneveLocator, existingLocator))

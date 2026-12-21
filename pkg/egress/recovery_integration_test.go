@@ -43,6 +43,12 @@ func TestLocalLinkSharedGatewayRecovery(t *testing.T) {
 		if err := create(); err != nil {
 			return err
 		}
+		if err := privateDirectory(conf.RuntimeDir); err != nil {
+			return err
+		}
+		if err := testStandaloneInterruption(conf); err != nil {
+			return err
+		}
 		if err := PrepareShared(conf, path); err != nil {
 			return err
 		}
@@ -202,10 +208,21 @@ func TestLocalLinkSharedGatewayRecovery(t *testing.T) {
 		if err = netlink.LinkSetName(old, "out0"); err != nil {
 			return err
 		}
-		if err = netlink.LinkSetUp(old); err != nil {
-			return err
+		// A provider may retain the identical device DOWN. This prevents
+		// new admission but must not require its participation in cleanup.
+		if CheckShared(conf, path) == nil {
+			return errors.New("admitted administratively down gateway")
 		}
-		return RecoverShared(path)
+		for range 2 {
+			if err = RecoverShared(path); err != nil {
+				return err
+			}
+			now, err := netlink.LinkByName("out0")
+			if err != nil || now.Attrs().Index != old.Attrs().Index || now.Attrs().Flags&net.FlagUp != 0 {
+				return fmt.Errorf("cleanup changed provider device: %v", err)
+			}
+		}
+		return s.all[0].VerifyRemoved()
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -220,4 +237,49 @@ func TestLocalLinkSharedGatewayRecovery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Release the process descriptors immediately after OpenRecorded. No
+// successful-start write is allowed to repair the journal before recovery.
+func testStandaloneInterruption(c *Config) error {
+	for roles := 1; roles <= 2; roles++ {
+		s := &sharedGateways{state: filepath.Join(c.RuntimeDir, "shared.json")}
+		var saved []*uplink.Binding
+		for n := 0; n < roles; n++ {
+			b, err := uplink.Inspect("out0", nil)
+			if err != nil {
+				return err
+			}
+			b.Pool = n == 1
+			saved = append(saved, b)
+			record := func() error { return s.record(saved) }
+			if err := b.CreateGatewayPair(record); err != nil {
+				return err
+			}
+			r, err := b.OpenRecorded([]uint16{51000}, record)
+			if err != nil {
+				return err
+			}
+			s.all = append(s.all, r)
+		}
+		for _, r := range s.all {
+			r.Release()
+		}
+		next, err := sharedSetup(c, nil)
+		if err != nil {
+			return err
+		}
+		if err := next.close(); err != nil {
+			return err
+		}
+		for _, b := range saved {
+			if err := b.VerifyRemoved(); err != nil {
+				return err
+			}
+		}
+		if _, err := os.Stat(s.state); !os.IsNotExist(err) {
+			return fmt.Errorf("runtime record remains: %v", err)
+		}
+	}
+	return nil
 }
