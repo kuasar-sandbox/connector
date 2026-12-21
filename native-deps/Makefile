@@ -42,20 +42,16 @@ vpp-patches-format:
 	STAGE=patches-format $(VPP_INVOKE) bash deps/build-vpp.sh
 vpp-build:
 	STAGE=build $(VPP_INVOKE) bash deps/build-vpp.sh
+	$(MAKE) test-policy
 vpp: vpp-patches-apply
 	STAGE=build $(VPP_INVOKE) bash deps/build-vpp.sh
+	$(MAKE) test-policy
 
 # After a native VPP build, exercise the patched session helpers directly.
 .PHONY: test-policy
 test-policy:
-	$(CC) -O2 -Wno-address-of-packed-member -ffunction-sections -fdata-sections \
-		-march=$(if $(filter x86_64,$(TARGET_ARCH)),x86-64-v2,armv8-a+crc) \
-		-I"$(VPP_BUILD_SRC)/src" -I"$(VPP_BUILD_SRC)/src/plugins" \
-		-I"$(VPP_BUILD_OUT)/obj" -I"$(VPP_BUILD_OUT)/obj/CMakeFiles" \
-		-I"$(VPP_BUILD_OUT)/obj/CMakeFiles/plugins" -Wl,--gc-sections \
-		tests/policy_sessions.c "$(VPP_BUILD_OUT)/obj/CMakeFiles/vppinfra/libvppinfra.a" \
-		-o "$(VPP_BUILD_OUT)/test-policy" -lm -ldl -lpthread
-	"$(VPP_BUILD_OUT)/test-policy"
+	cmake --build "$(VPP_BUILD_OUT)/obj" --target egress-policy-test
+	"$(VPP_BUILD_OUT)/obj/egress-policy-test"
 
 test:
 	bash -n deps/*.sh

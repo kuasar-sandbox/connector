@@ -28,7 +28,10 @@ for location in local remote shared; do
   done
 done
 for locator in port vni; do
-  python3 "$tests/e2e.py" --ctl "$ctl" --runtime "$runtime" --output "$output/pool-$locator" --shared-pool --locator "$locator"
+  # Keep VNI on the single-worker handoff path on every executor.
+  options=()
+  if [[ "$locator" == vni ]]; then options=(--workers 1); fi
+  python3 "$tests/e2e.py" --ctl "$ctl" --runtime "$runtime" --output "$output/pool-$locator" --shared-pool --locator "$locator" "${options[@]}"
 done
 # Main-only reload and the single-worker NAT44-ED path both omit handoff.
 for workers in 0 1; do

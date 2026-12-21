@@ -1,0 +1,188 @@
+From f23d42d3801b00345f4312dff896df21021bb3c9 Mon Sep 17 00:00:00 2001
+From: Chen Xiaohui <graych@gmail.com>
+Date: Mon, 21 Dec 2026 14:28:51 +0800
+Subject: [PATCH] nat44-ed: return path feedback and quoted GRE translation
+
+---
+ src/plugins/nat/nat44-ed/nat44_ed.c         | 92 ++++++++++++---------
+ src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 37 ++++++++-
+ 2 files changed, 87 insertions(+), 42 deletions(-)
+
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed.c b/src/plugins/nat/nat44-ed/nat44_ed.c
+index b4f1796..19c970e 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed.c
++++ b/src/plugins/nat/nat44-ed/nat44_ed.c
+@@ -3988,17 +3988,22 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+ 	}
+       else
+ 	{
+-	  ip_csum_t sum = ip_incremental_checksum (
+-	    0, icmp,
+-	    clib_net_to_host_u16 (ip->length) - ip4_header_bytes (ip));
+-	  sum = (u16) ~ip_csum_fold (sum);
+-	  if (sum != 0)
+-	    {
+-	      return NAT_ED_TRNSL_ERR_INVALID_CSUM;
+-	    }
+-
+-	  // errors are not fragmented
+-	  ip4_header_t *inner_ip = (ip4_header_t *) (echo + 1);
++          /* Reassembled errors may span several buffers. Check exactly the
++           * declared ICMP payload, including an odd last byte, in the chain. */
++          u32 ip_bytes = ip4_header_bytes (ip);
++          u32 packet_bytes = clib_net_to_host_u16 (ip->length);
++          ip4_header_t *inner_ip = (ip4_header_t *) (echo + 1);
++          if (packet_bytes < ip_bytes + 8 + sizeof (*inner_ip) ||
++              !it_fits (vm, b, inner_ip, sizeof (*inner_ip)))
++            return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
++          u32 icmp_bytes = packet_bytes - ip_bytes;
++          if (ip_calculate_l4_checksum (vm, b, 0, icmp_bytes, (u8 *) ip,
++                                        ip_bytes, 0) != 0)
++            return NAT_ED_TRNSL_ERR_INVALID_CSUM;
++          u32 inner_bytes = ip4_header_bytes (inner_ip);
++          if (inner_bytes < sizeof (*inner_ip) || icmp_bytes < 8 + inner_bytes + 8 ||
++              !it_fits (vm, b, inner_ip, inner_bytes + 8))
++            return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
+ 
+ 	  if (!ip4_header_checksum_is_valid (inner_ip))
+ 	    {
+@@ -4017,6 +4022,18 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+ 
+ 	  switch (inner_proto)
+ 	    {
++	    case IP_PROTOCOL_GRE:
++	      if (f->match.proto != IP_PROTOCOL_GRE ||
++	          !it_fits (vm, b, ip4_next_header (inner_ip), 8))
++		return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
++	      nat_6t_flow_ip4_translate (sm, b, inner_ip, f, inner_proto, 1, 0);
++	      /* GRE has no pseudo-header. Only the quoted IPv4 header
++	       * changed, including its checksum. */
++	      new_icmp_sum = ip_csum_sub_even (old_icmp_sum, f->l3_csum_delta);
++	      new_icmp_sum = ip_csum_update (new_icmp_sum, old_inner_ip_sum,
++	                                     inner_ip->checksum, ip4_header_t, checksum);
++	      icmp->checksum = ip_csum_fold (new_icmp_sum);
++	      break;
+ 	    case IP_PROTOCOL_UDP:
+ 	      udp = (udp_header_t *) (inner_ip + 1);
+ 	      if (!it_fits (vm, b, udp, sizeof (*udp)))
+@@ -4086,36 +4103,29 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+               break;
+             }
+ 	    case IP_PROTOCOL_ICMP:
+-	      nat_6t_flow_ip4_translate (sm, b, inner_ip, f, inner_proto,
+-					 1 /* is_icmp_inner_ip4 */,
+-					 0 /* skip_saddr_rewrite */);
+-	      if (f->ops & NAT_FLOW_OP_ICMP_ID_REWRITE)
+-		{
+-		  icmp46_header_t *inner_icmp = ip4_next_header (inner_ip);
+-		  if (!it_fits (vm, b, inner_icmp, sizeof (*inner_icmp)))
+-		    {
+-		      return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
+-		    }
+-		  nat_icmp_echo_header_t *inner_echo =
+-		    (nat_icmp_echo_header_t *) (inner_icmp + 1);
+-		  if (f->rewrite.icmp_id != inner_echo->identifier)
+-		    {
+-		      ip_csum_t sum = icmp->checksum;
+-		      sum = ip_csum_update (sum, inner_echo->identifier,
+-					    f->rewrite.icmp_id,
+-					    nat_icmp_echo_header_t,
+-					    identifier /* changed member */);
+-		      icmp->checksum = ip_csum_fold (sum);
+-		      ip_csum_t inner_sum = inner_icmp->checksum;
+-		      inner_sum = ip_csum_update (
+-			sum, inner_echo->identifier, f->rewrite.icmp_id,
+-			nat_icmp_echo_header_t,
+-			identifier /* changed member */);
+-		      inner_icmp->checksum = ip_csum_fold (inner_sum);
+-		      inner_echo->identifier = f->rewrite.icmp_id;
+-		    }
+-		}
+-	      break;
++              {
++                icmp46_header_t *inner_icmp = ip4_next_header (inner_ip);
++                nat_icmp_echo_header_t *inner_echo =
++                  (nat_icmp_echo_header_t *) (inner_icmp + 1);
++                nat_6t_flow_ip4_translate (sm, b, inner_ip, f, inner_proto,
++                                          1 /* is_icmp_inner_ip4 */, 0);
++                if ((f->ops & NAT_FLOW_OP_ICMP_ID_REWRITE) &&
++                    f->rewrite.icmp_id != inner_echo->identifier)
++                  {
++                    /* Only the Echo header may have been quoted. Update
++                     * its original checksum without reading missing data. */
++                    ip_csum_t inner_sum = ip_csum_update (
++                      inner_icmp->checksum, inner_echo->identifier,
++                      f->rewrite.icmp_id, nat_icmp_echo_header_t, identifier);
++                    inner_echo->identifier = f->rewrite.icmp_id;
++                    inner_icmp->checksum = ip_csum_fold (inner_sum);
++                  }
++                /* Include the entire quote, even across buffer boundaries. */
++                icmp->checksum = 0;
++                icmp->checksum = ip_calculate_l4_checksum (
++                  vm, b, 0, icmp_bytes, (u8 *) ip, ip_bytes, 0);
++                break;
++              }
+ 	    default:
+ 	      clib_warning ("unexpected NAT protocol value `%d'", inner_proto);
+ 	      return NAT_ED_TRNSL_ERR_TRANSLATION_FAILED;
+diff --git a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h b/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
+index 765f8f6..529b4ca 100644
+--- a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
++++ b/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
+@@ -34,7 +34,25 @@ nat44_ed_policy_guard (vlib_buffer_t *b, ip4_header_t *ip, u64 cookie,
+   if (mtu && clib_net_to_host_u16 (ip->length) > mtu &&
+       (clib_net_to_host_u16 (ip->flags_and_fragment_offset) & 0x4000))
+     {
+-      vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
++      /* A managed return arrives in a lookup-only FIB. Send feedback
++       * through the immutable forward path, before translating the quote. */
++      if (out2in && cookie != NAT44_ED_POLICY_NONE)
++        {
++          /* The feedback itself leaves through the Pool. Limit only the
++           * error node's copy of the quote, before it adds IPv4 and ICMP
++           * headers and computes the checksums. Do not change the quoted
++           * datagram's IP length or tuple. This buffer is consumed by
++           * ip4-icmp-error, never forwarded as the original datagram. */
++          int outside = nat44_ed_policy_hooks.path_mtu (
++            cookie, expected_path, inside_fib, route_fib, translated_dst, forward_dst, 0);
++          int quote = clib_min (576, outside) - (int) sizeof (ip4_header_t) - 8;
++          if (quote < (int) ip4_header_bytes (ip) + 8)
++            return -1;
++          b->current_length = clib_min ((int) b->current_length, quote);
++          vnet_buffer (b)->sw_if_index[VLIB_TX] = route_fib;
++        }
++      else
++        vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
+       b->flags &= ~VNET_BUFFER_F_IS_NATED;
+       icmp4_error_set_vnet_buffer (
+         b, ICMP4_destination_unreachable,
+@@ -176,12 +194,29 @@ nat_get_icmp_session_lookup_values (vlib_buffer_t *b, ip4_header_t *ip0,
+   else
+     {
+       inner_ip0 = (ip4_header_t *) (echo0 + 1);
++      u32 length = clib_net_to_host_u16 (ip0->length);
++      u32 offset = (u8 *) inner_ip0 - (u8 *) ip0;
++      if (length < offset + sizeof (*inner_ip0) ||
++          (u8 *) (inner_ip0 + 1) > (u8 *) vlib_buffer_get_current (b) + b->current_length ||
++          inner_ip0->ip_version_and_header_length < 0x45 ||
++          inner_ip0->ip_version_and_header_length > 0x4f)
++        return NAT_IN2OUT_ED_ERROR_UNSUPPORTED_PROTOCOL;
+       l4_header = ip4_next_header (inner_ip0);
++      if (length < offset + ip4_header_bytes (inner_ip0) + 8 ||
++          (u8 *) l4_header + 8 > (u8 *) vlib_buffer_get_current (b) + b->current_length)
++        return NAT_IN2OUT_ED_ERROR_UNSUPPORTED_PROTOCOL;
+       *lookup_protocol = inner_ip0->protocol;
+       lookup_saddr->as_u32 = inner_ip0->dst_address.as_u32;
+       lookup_daddr->as_u32 = inner_ip0->src_address.as_u32;
+       switch (inner_ip0->protocol)
+ 	{
++	case IP_PROTOCOL_GRE:
++	  /* The quoted address pair and FIB identify an existing
++	   * protocol-only mapping. Both ports remain zero. */
++	  if (ip4_is_fragment (inner_ip0) &&
++	      ip4_get_fragment_offset (inner_ip0) != 0)
++	    return NAT_IN2OUT_ED_ERROR_UNSUPPORTED_PROTOCOL;
++	  break;
+ 	case IP_PROTOCOL_ICMP:
+ 	  inner_icmp0 = (icmp46_header_t *) l4_header;
+ 	  inner_echo0 = (nat_icmp_echo_header_t *) (inner_icmp0 + 1);

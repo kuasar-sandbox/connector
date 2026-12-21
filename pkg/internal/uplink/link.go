@@ -35,19 +35,20 @@ func device(link netlink.Link) Device {
 }
 
 type Binding struct {
-	Pool                bool
-	Namespace           uint64
-	Main, Host, Private Device
-	Addresses           []netip.Prefix
-	Peer                bool
-	LocalReceiver       bool
-	Limit               int
-	PortMTU             int
-	Persistent          bool
-	NextHop             string
-	Filter              int
-	Outbound            int
-	Tap                 Device
+	Pool                  bool
+	Namespace             uint64
+	Main, Host, Private   Device
+	Addresses             []netip.Prefix
+	Peer                  bool
+	LocalReceiver         bool
+	Limit                 int
+	PortMTU               int
+	Persistent            bool
+	NextHop               string
+	Filter                int
+	Outbound              int
+	Reinject, AfterPacket int
+	Tap                   Device
 }
 
 func namespace() (uint64, error) {
@@ -134,14 +135,14 @@ func (b *Binding) Resolve(gateway net.IP, required int) (net.IP, error) {
 			}
 			continue
 		}
-		if b.NextHop != "" && !r.Gw.Equal(net.ParseIP(b.NextHop)) {
-			return nil, fmt.Errorf("gateway %s uses next hop %v, expected %s", gateway, r.Gw, b.NextHop)
-		}
 		if r.MTU > 0 {
 			mtu = min(mtu, r.MTU)
 		}
 		if mtu < required {
 			return nil, fmt.Errorf("shared route to %s MTU %d requires at least %d", gateway, mtu, required)
+		}
+		if err := b.CheckRoute(src, gateway, required); err != nil {
+			return nil, err
 		}
 		return src, nil
 	}
@@ -177,22 +178,50 @@ func (b *Binding) Check() error {
 		}
 	}
 	if b.Host.Name != "" {
-		if _, err = b.Host.lookup(); err != nil {
+		host, err := b.Host.lookup()
+		if err != nil {
 			return err
+		}
+		if host.Attrs().Flags&net.FlagUp == 0 || host.Attrs().MTU < ReceiveMTU {
+			return fmt.Errorf("private uplink %s is down or below receive MTU %d", b.Host.Name, ReceiveMTU)
+		}
+		if b.LocalReceiver {
+			peer, err := b.Private.lookup()
+			if err != nil {
+				return err
+			}
+			if peer.Attrs().Flags&net.FlagUp == 0 {
+				return fmt.Errorf("private receiver %s is down", b.Private.Name)
+			}
 		}
 	}
 	if b.Tap.Name != "" {
-		if _, err := b.Tap.lookup(); err != nil {
+		tap, err := b.Tap.lookup()
+		if err != nil {
 			return fmt.Errorf("shared uplink lease holder unavailable: %w", err)
 		}
+		if tap.Attrs().Flags&net.FlagUp == 0 {
+			return fmt.Errorf("shared reassembly TAP %s is down", b.Tap.Name)
+		}
 	}
-	if b.Outbound != 0 {
-		f, err := findFilter(b.Host, b.Host.Name, b.Outbound)
+	for _, filter := range []struct {
+		dev  Device
+		id   int
+		role string
+	}{
+		{b.Host, b.Outbound, "private uplink"},
+		{b.Tap, b.Reinject, "fragment reinjection"},
+		{b.Private, b.AfterPacket, "private receive"},
+	} {
+		if filter.id == 0 {
+			continue
+		}
+		f, err := findFilter(filter.dev, b.Host.Name, filter.id)
 		if err != nil {
 			return err
 		}
 		if f == nil {
-			return errors.New("private uplink filter missing")
+			return fmt.Errorf("%s filter missing on %s", filter.role, filter.dev.Name)
 		}
 	}
 	if b.Filter != 0 {
@@ -340,8 +369,22 @@ func (b *Binding) Remove() error {
 	if len(errs) == 0 && b.Persistent {
 		deadline := time.Now().Add(3 * time.Second)
 		for {
-			if _, err := b.Tap.lookup(); err != nil {
-				break
+			// Check by original index as well as the release signal. This
+			// also handles guardians started before the signal was added.
+			var missing netlink.LinkNotFoundError
+			_, lookupErr := netlink.LinkByIndex(b.Tap.Index)
+			if lookupErr != nil && !errors.As(lookupErr, &missing) {
+				return fmt.Errorf("verify shared TAP release: %w", lookupErr)
+			}
+			if lookupErr != nil {
+				fd, err := b.guardianSignal()
+				if err == nil {
+					unix.Close(fd)
+					break
+				}
+				if !errors.Is(err, unix.EADDRINUSE) {
+					return fmt.Errorf("verify guardian release: %w", err)
+				}
 			}
 			if time.Now().After(deadline) {
 				return errors.New("timed out awaiting shared socket release")

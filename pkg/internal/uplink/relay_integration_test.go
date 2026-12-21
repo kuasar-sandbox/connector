@@ -81,6 +81,17 @@ func TestLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("pool", testPool)
+	ns, err := netns.GetByName("sw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.Close()
+	testGuardianRelease(t, ns)
+	if err = b.CreatePair(ns); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Remove()
 	for gateway, src := range map[string]string{"198.18.0.2": "198.18.0.1", "198.18.0.3": "198.18.0.4"} {
 		ip, err := b.Resolve(net.ParseIP(gateway), 1300)
 		if err != nil || ip.String() != src {
@@ -93,16 +104,6 @@ func TestLease(t *testing.T) {
 	if _, err := b.Resolve(net.ParseIP("198.18.0.4"), 100); err == nil {
 		t.Fatal("accepted local gateway")
 	}
-	t.Run("pool", testPool)
-	ns, err := netns.GetByName("sw")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ns.Close()
-	if err = b.CreatePair(ns); err != nil {
-		t.Fatal(err)
-	}
-	defer b.Remove()
 	ports := []uint16{60100}
 	r, err := b.Open(ports)
 	if err != nil {
@@ -341,13 +342,13 @@ func testPool(t *testing.T) {
 	if err = r.ActivatePool(next); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.TrimPool([]Resource{{TCP, 49152}}); err != nil {
+	if _, err := r.TrimPool([]Resource{{TCP, 49152}}); err != nil {
 		t.Fatal(err)
 	}
 	if !r.Draining() {
 		t.Fatal("dropped a referenced port")
 	}
-	if err := r.TrimPool(nil); err != nil {
+	if _, err := r.TrimPool(nil); err != nil {
 		t.Fatal(err)
 	}
 	if r.Draining() {
@@ -375,7 +376,7 @@ func testPool(t *testing.T) {
 		if err = r.ActivatePool(nil); err != nil {
 			t.Fatal(err)
 		}
-		if err = r.TrimPool(live); err != nil {
+		if _, err = r.TrimPool(live); err != nil {
 			t.Fatal(err)
 		}
 		if err = ips.Lookup(key, &anchor); err != nil || binary.BigEndian.Uint16(anchor[:]) != 41001 || len(r.fds) != 2 {
@@ -388,7 +389,7 @@ func testPool(t *testing.T) {
 			t.Fatalf("draining anchor bind: %v", err)
 		}
 	}
-	if err = r.TrimPool(nil); err != nil {
+	if _, err = r.TrimPool(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err = ips.Lookup(key, &anchor); !errors.Is(err, ebpf.ErrKeyNotExist) || len(r.fds) != 0 {
@@ -399,4 +400,70 @@ func testPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock.Close()
+}
+
+// Keep the owner alive while its TAP is renamed. A lookup by old name
+// alone would let Stop return before either lease has been released.
+func testGuardianRelease(t *testing.T, ns *netns.NetNS) {
+	t.Helper()
+	ports := []uint16{60102}
+	for round := range 3 {
+		b, err := Inspect("pub0", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CreatePair(ns); err != nil {
+			t.Fatal(err)
+		}
+		r, err := b.Open(ports)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Persistent = true
+		if err := r.Persist(ports); err != nil {
+			t.Fatal(err)
+		}
+		if round == 0 {
+			if err := r.holder.Signal(unix.SIGSTOP); err != nil {
+				t.Fatal(err)
+			}
+			defer r.holder.Signal(unix.SIGCONT)
+			tap, err := b.Tap.lookup()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := netlink.LinkSetDown(tap); err != nil {
+				t.Fatal(err)
+			}
+			if err := netlink.LinkSetName(tap, "renamed-tap"); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- b.Remove() }()
+			select {
+			case err := <-done:
+				t.Fatalf("returned before guardian release: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			if err := r.holder.Signal(unix.SIGCONT); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		} else if err := b.Remove(); err != nil {
+			t.Fatal(err)
+		}
+		// No sleeps or lease retries are allowed between rounds.
+		sock, err := net.ListenPacket("udp4", "198.18.0.1:60102")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sock.Close()
+		owners, err := b.ClaimFragments()
+		if err != nil {
+			t.Fatal(err)
+		}
+		owners.Close()
+	}
 }

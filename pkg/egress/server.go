@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -291,14 +292,16 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		if len(shared.all) > 0 {
 			state := map[string]any{}
 			for name, r := range shared.links {
-				state[name] = map[string]any{"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
+				state[name] = map[string]any{
+					"uplink_mtu": shared.paths[r.Private.Name].mtu, "mtu_error": shared.paths[r.Private.Name].failure,
+					"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
 			}
 			for name, r := range shared.pools {
 				details := r.PoolCapacity()
 				details["address"] = r.Addresses[0].Addr()
 				details["pool_interface"] = r.Private.Name
-				details["uplink_mtu"] = shared.paths[name].mtu
-				details["mtu_error"] = shared.paths[name].failure
+				details["uplink_mtu"] = shared.paths[r.Private.Name].mtu
+				details["mtu_error"] = shared.paths[r.Private.Name].failure
 				details["receive_mtu"] = nativeInterface(r).MTU
 				state[name+"/pool"] = details
 			}
@@ -321,8 +324,12 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case err = <-fragErr:
-			return fmt.Errorf("shared reassembly: %w", err)
+		case failure := <-fragErr:
+			if err := shared.disable(ctx, engine, failedInterfaces, failure.relay.Private.Name,
+				fmt.Errorf("shared reassembly: %w", failure.err), log); err != nil {
+				return err
+			}
+			publish()
 		case err = <-finished:
 			stopped = true
 			return fmt.Errorf("native dataplane stopped: %v", err)
@@ -339,7 +346,16 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				e = checkInterfaces(*next, false)
 			}
 			if e == nil {
-				e = engine.Reload(ctx, *next)
+				err = uplink.CommitFragments(shared.all, func() (bool, error) {
+					e = engine.Reload(ctx, *next)
+					if e != nil {
+						return false, nil
+					}
+					return true, shared.publish(candidate, next)
+				})
+				if err != nil {
+					return fmt.Errorf("publish shared leases: %w", err)
+				}
 			}
 			if e != nil {
 				if rollback := shared.publish(source, c); rollback != nil {
@@ -348,9 +364,6 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				lastError = e.Error()
 				fmt.Fprintf(log, "Egress reload rejected; current configuration retained: %v\n", e)
 			} else {
-				if err = shared.publish(candidate, next); err != nil {
-					return fmt.Errorf("publish shared leases: %w", err)
-				}
 				source = candidate
 				c = next
 				generation++
@@ -388,34 +401,46 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				if e == nil {
 					e = checkInterfaces(single, false)
 				}
-				if failedInterfaces[iface.Name] {
-					continue
-				}
-				for _, r := range shared.all {
-					if r.Private.Name != iface.Name {
-						continue
-					}
-					if e == nil {
-						e = r.Check()
-					}
-					if e != nil {
-						if err := r.Isolate(); err != nil {
-							return fmt.Errorf("isolate %s: %w", r.Main.Name, err)
+				if !failedInterfaces[iface.Name] && e == nil {
+					for _, r := range shared.all {
+						if r.Private.Name == iface.Name {
+							e = r.Check()
+							break
 						}
 					}
-					break
 				}
 				if e != nil {
-					failedInterfaces[iface.Name] = true
-					if down := engine.empty(ctx, "set interface state host-"+iface.Name+" down"); down != nil {
-						return down
+					if err := shared.disable(ctx, engine, failedInterfaces, iface.Name, e, log); err != nil {
+						return err
 					}
-					fmt.Fprintf(log, "Egress interface %s disabled pending controlled repair: %v\n", iface.Name, e)
 				}
 			}
 			publish()
 		}
 	}
+}
+
+// The control loop serializes reassembly failures with health checks and
+// reloads. A failed hook must stop intercepting before its VPP interface
+// goes down. Only an unconfirmed isolation requires a gateway shutdown.
+func (s *sharedGateways) disable(ctx context.Context, engine *Engine, failed map[string]bool, name string, cause error, log io.Writer) error {
+	if failed[name] {
+		return nil
+	}
+	for _, r := range s.all {
+		if r.Private.Name == name {
+			if err := r.Isolate(); err != nil {
+				return fmt.Errorf("isolate %s after %v: %w", r.Main.Name, cause, err)
+			}
+			break
+		}
+	}
+	if err := engine.empty(ctx, "set interface state host-"+name+" down"); err != nil {
+		return fmt.Errorf("disable %s after %v: %w", name, cause, err)
+	}
+	failed[name] = true
+	fmt.Fprintf(log, "Egress interface %s disabled pending controlled repair: %v\n", name, cause)
+	return nil
 }
 
 func writeOutput(path string, data []byte) error {

@@ -22,15 +22,17 @@ func privateHop(i Interface) string {
 }
 
 type sharedGateways struct {
-	wg    sync.WaitGroup
-	links map[string]*uplink.Relay
-	paths map[string]poolPath
-	pools map[string]*uplink.Relay
-	all   []*uplink.Relay
-	state string
+	wg     sync.WaitGroup
+	links  map[string]*uplink.Relay
+	paths  map[string]poolPath
+	pools  map[string]*uplink.Relay
+	all    []*uplink.Relay
+	state  string
+	owners uplink.FragmentOwners
 }
 
 func (s *sharedGateways) close() error {
+	defer s.owners.Close()
 	var errs []error
 	for _, r := range s.all {
 		if err := r.Close(); err != nil {
@@ -98,6 +100,7 @@ func sharedSetup(c *Config) (*sharedGateways, error) {
 			_ = s.close()
 			return nil, fmt.Errorf("unused shared uplink %s", i.Name)
 		}
+		var first *uplink.Binding
 		for _, pool := range []bool{false, true} {
 			if (pool && !usesPool) || (!pool && len(ports) == 0) {
 				continue
@@ -110,6 +113,16 @@ func sharedSetup(c *Config) (*sharedGateways, error) {
 			if len(b.Addresses) != 1 {
 				_ = s.close()
 				return nil, fmt.Errorf("ambiguous shared gateway %s: %v", i.Name, b.Addresses)
+			}
+			if first == nil {
+				owners, err := b.ClaimFragments()
+				if err != nil {
+					return nil, errors.Join(err, s.close())
+				}
+				s.owners = append(s.owners, owners...)
+				first = b
+			} else if b.Main != first.Main || b.Namespace != first.Namespace || b.Addresses[0] != first.Addresses[0] {
+				return nil, errors.Join(errors.New("shared interface changed between roles"), s.close())
 			}
 			b.Pool = pool
 			if err = b.CreatePair(nil); err != nil {
@@ -190,10 +203,6 @@ func (s *sharedGateways) materialize(c *Config) (*Config, error) {
 			return nil, err
 		}
 		count++
-		mtu, err := r.MTU()
-		if err != nil {
-			return nil, err
-		}
 		private := nativeInterface(r)
 		next.Interfaces = append(next.Interfaces, private)
 		for k := range next.Attachments {
@@ -201,12 +210,9 @@ func (s *sharedGateways) materialize(c *Config) (*Config, error) {
 			if a.Interface != i.Name {
 				continue
 			}
-			if a.MTU == 0 {
-				a.MTU = uint32(mtu)
-			}
-			if a.MTU > uint32(mtu) {
-				return nil, fmt.Errorf("attachment %s exceeds shared MTU %d", a.Name, mtu)
-			}
+			// Keep an explicit ceiling. An omitted MTU takes the private
+			// interface limit at validation. refresh installs the live path
+			// bound before publish and updates it independently on link events.
 			a.Interface = private.Name
 			a.NextHop = privateHop(private)
 		}
@@ -243,12 +249,17 @@ func (s *sharedGateways) publish(c, native *Config) error {
 	return nil
 }
 
-func (s *sharedGateways) run(ctx context.Context) <-chan error {
-	failed := make(chan error, len(s.all))
+type fragmentFailure struct {
+	relay *uplink.Relay
+	err   error
+}
+
+func (s *sharedGateways) run(ctx context.Context) <-chan fragmentFailure {
+	failed := make(chan fragmentFailure, len(s.all))
 	for _, r := range s.all {
 		s.wg.Go(func() {
 			if err := r.Fragments(ctx); err != nil {
-				failed <- err
+				failed <- fragmentFailure{r, err}
 			}
 		})
 	}

@@ -101,7 +101,15 @@ func (s *sharedGateways) drain(ctx context.Context, e *Engine) error {
 		if refs.Used == nil {
 			return fmt.Errorf("missing native port references for %s", r.Main.Name)
 		}
-		if err := r.TrimPool(refs.Used); err != nil {
+		// Either ingress filter may collect an IP fragment before its
+		// transport protocol and destination port are known.
+		group := []*uplink.Relay{r}
+		if transit := s.links[r.Main.Name]; transit != nil {
+			group = append(group, transit)
+		}
+		if err := uplink.CommitFragments(group, func() (bool, error) {
+			return r.TrimPool(refs.Used)
+		}); err != nil {
 			return fmt.Errorf("drain shared Pool on %s: %w", r.Main.Name, err)
 		}
 	}

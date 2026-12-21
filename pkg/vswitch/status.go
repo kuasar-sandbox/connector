@@ -117,6 +117,53 @@ func buildPortsToCheck(numPorts uint32, mmapSlots *MmappedSlots) ([]portCheck, m
 	return ports, mgmtIfindexes, transitIfindexes
 }
 
+// The send path checks the actual FIB result for every packet. Report
+// affected ports without disabling other gateways on the same uplink.
+func checkSharedTransit(meta *SwitchMetadata, count uint32, slots *MmappedSlots) error {
+	b := meta.Shared
+	if err := b.Check(); err != nil {
+		return err
+	}
+	if slots == nil {
+		return nil
+	}
+	type path struct{ src, gw uint32 }
+	checked := map[path]error{}
+	var failures []string
+	for i := uint32(0); i < count; i++ {
+		slot := slots.GetSlot(i)
+		if atomic.LoadUint32(&slot.Flags)&PortFUp == 0 {
+			continue
+		}
+		ip := slots.GetInnerIP(i)
+		if !IsSlotAllocated(ip) {
+			continue
+		}
+		generation := atomic.LoadUint32(&slot.Generation)
+		key := path{atomic.LoadUint32(&slot.TransitIp), atomic.LoadUint32(&slot.TransitGatewayIp)}
+		if key.gw == 0 {
+			continue
+		}
+		if _, ok := checked[key]; !ok {
+			checked[key] = b.CheckRoute(bpf.Uint32ToIP(key.src), bpf.Uint32ToIP(key.gw), 0)
+		}
+		if err := checked[key]; err != nil {
+			// A detach or deferred publication may race the FIB lookup.
+			// Never report an obsolete path against the new attachment.
+			if slots.GetInnerIP(i) != ip || atomic.LoadUint32(&slot.Generation) != generation ||
+				atomic.LoadUint32(&slot.TransitIp) != key.src || atomic.LoadUint32(&slot.TransitGatewayIp) != key.gw ||
+				atomic.LoadUint32(&slot.Flags)&PortFUp == 0 {
+				continue
+			}
+			failures = append(failures, fmt.Sprintf("port %d: %v", i+1, err))
+		}
+	}
+	if len(failures) != 0 {
+		return errors.New(strings.Join(failures, "; "))
+	}
+	return nil
+}
+
 // checkConditions performs all health checks in the switch namespace.
 // All netlink operations are done inside a single netnsDoFn call: one LinkList
 // builds nsIfindexMap, then all check functions use it — avoiding per-port netlink queries.
@@ -164,7 +211,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	}
 
 	if meta.Shared != nil {
-		if err := meta.Shared.Check(); err != nil {
+		if err := checkSharedTransit(meta, cfg.N_ports, mmapSlots); err != nil {
 			transitCond = Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: "SharedTransitUnavailable", Message: err.Error()}
 		}
 	}
