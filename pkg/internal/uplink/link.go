@@ -378,13 +378,20 @@ func (b *Binding) Remove() error {
 	}
 	var errs []error
 	if b.Filter != 0 {
-		f, err := b.filter()
-		if err == nil && f != nil {
-			err = netlink.FilterDel(f)
+		f, err := b.cleanupFilter()
+		if err != nil {
+			return err
 		}
-		var missing netlink.LinkNotFoundError
-		if err != nil && !errors.As(err, &missing) && !errors.Is(err, errReplaced) {
-			errs = append(errs, err)
+		if f != nil {
+			if err := netlink.FilterDel(f); err != nil {
+				return err
+			}
+			if f, err = b.cleanupFilter(); err != nil {
+				return err
+			}
+			if f != nil {
+				return fmt.Errorf("shared filter %d remains on ifindex %d", b.Filter, b.Main.Index)
+			}
 		}
 	}
 	if b.Host.Name != "" {
@@ -446,7 +453,7 @@ func (b *Binding) VerifyRecovery() error {
 	if b.Host.Index <= 0 || b.Private.Index <= 0 || b.Host.Index == b.Private.Index || b.Main.Index == b.Host.Index || b.Main.Index == b.Private.Index {
 		return errors.New("invalid recorded gateway indexes")
 	}
-	if err := b.verifyIngress(); err != nil {
+	if _, err := b.cleanupFilter(); err != nil {
 		return err
 	}
 	for _, d := range []Device{b.Host, b.Private, b.Tap} {
@@ -481,23 +488,37 @@ func (b *Binding) VerifyRecovery() error {
 	return nil
 }
 
-// Refuse a program under our recorded name with another ID, or the
-// original program under a different name. Unrelated filters are left alone.
-func (b *Binding) verifyIngress() error {
-	l, err := b.Main.lookup()
+// In the original netns a renamed uplink (or one with a new MAC) can
+// still carry our ingress program. Recovery must never follow a reused
+// device name. Match the TC attachment, never delete or reconfigure the NIC.
+func (b *Binding) cleanupFilter() (*netlink.BpfFilter, error) {
+	l, err := netlink.LinkByIndex(b.Main.Index)
 	if err != nil {
-		return err
+		var missing netlink.LinkNotFoundError
+		if errors.As(err, &missing) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	filters, err := netlink.FilterList(l, netlink.HANDLE_MIN_INGRESS)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var match *netlink.BpfFilter
 	for _, f := range filters {
-		if p, ok := f.(*netlink.BpfFilter); ok && (p.Name == b.Host.Name) != (b.Filter != 0 && p.Id == b.Filter) {
-			return fmt.Errorf("shared filter identity changed on %s", b.Main.Name)
+		p, ok := f.(*netlink.BpfFilter)
+		if !ok || p.Name != b.Host.Name && (b.Filter == 0 || p.Id != b.Filter) {
+			continue
 		}
+		if match != nil || b.Filter == 0 || p.Name != b.Host.Name || p.Id != b.Filter ||
+			p.LinkIndex != b.Main.Index || p.Parent != netlink.HANDLE_MIN_INGRESS ||
+			p.Protocol != unix.ETH_P_IP || p.Handle != uint32(b.Filter) || !p.DirectAction ||
+			(p.Chain != nil && *p.Chain != 0) {
+			return nil, fmt.Errorf("shared filter identity changed on ifindex %d", b.Main.Index)
+		}
+		match = p
 	}
-	return nil
+	return match, nil
 }
 
 func (b *Binding) VerifyRemoved() error {

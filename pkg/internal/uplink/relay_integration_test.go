@@ -194,10 +194,36 @@ func TestLease(t *testing.T) {
 	if b.Check() == nil {
 		t.Fatal("missing lease holder accepted")
 	}
+	// A renamed original still carries our TC hook even when a new
+	// interface is already using its old name.
+	for _, args := range [][]string{
+		{"link", "set", "pub0", "down"},
+		{"link", "set", "pub0", "name", "original0"},
+		{"link", "add", "pub0", "type", "dummy"},
+		{"link", "set", "pub0", "up"},
+	} {
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	if out, err := exec.Command("tc", "qdisc", "add", "dev", "pub0", "clsact").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if out, err := exec.Command("tc", "filter", "add", "dev", "pub0", "ingress", "pref", "97", "protocol", "ip", "matchall", "action", "pass").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
 	if err := b.Remove(); err != nil {
 		t.Fatal(err)
 	}
-	l, err := netlink.LinkByName("pub0")
+	replacement, err := netlink.LinkByName("pub0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := netlink.FilterList(replacement, netlink.HANDLE_MIN_INGRESS)
+	if err != nil || len(saved) != 1 || saved[0].Attrs().Priority != 97 {
+		t.Fatalf("replacement changed: %v %v", saved, err)
+	}
+	l, err := netlink.LinkByName("original0")
 	if err != nil {
 		t.Fatal(err)
 	}

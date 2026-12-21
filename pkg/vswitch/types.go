@@ -103,21 +103,22 @@ type AttachOutput struct {
 
 // StatusOutput represents the JSON output of the status command.
 type StatusOutput struct {
-	Switch         string            `json:"switch"`
-	State          string            `json:"state"`
-	SwitchNetNS    string            `json:"switch_netns"`
-	PortNetNS      string            `json:"port_netns"`
-	Ports          uint32            `json:"ports"`
-	PortsUsed      uint32            `json:"ports_used"`
-	PortsAvailable uint32            `json:"ports_available"`
-	PortsReserved  uint32            `json:"ports_reserved"`
-	GenerationBits uint8             `json:"generation_bits,omitempty"`
-	MgmtPlanes     []MgmtPlaneInfo   `json:"mgmt_planes,omitempty"`
-	MgmtServices   []MgmtServiceInfo `json:"mgmt_services,omitempty"`
-	TransitDevMode string            `json:"transit_dev_mode,omitempty"`
-	TransitDev     string            `json:"transit_dev,omitempty"`
-	TransitDevIP   string            `json:"transit_dev_ip,omitempty"`
-	Conditions     []Condition       `json:"conditions,omitempty"`
+	Switch              string            `json:"switch"`
+	State               string            `json:"state"`
+	SwitchNetNS         string            `json:"switch_netns"`
+	PortNetNS           string            `json:"port_netns"`
+	Ports               uint32            `json:"ports"`
+	PortsUsed           uint32            `json:"ports_used"`
+	PortsAvailable      uint32            `json:"ports_available"`
+	PortsReserved       uint32            `json:"ports_reserved"`
+	GenerationBits      uint8             `json:"generation_bits,omitempty"`
+	MgmtPlanes          []MgmtPlaneInfo   `json:"mgmt_planes,omitempty"`
+	MgmtServices        []MgmtServiceInfo `json:"mgmt_services,omitempty"`
+	TransitDevMode      string            `json:"transit_dev_mode,omitempty"`
+	TransitDev          string            `json:"transit_dev,omitempty"`
+	TransitDevIP        string            `json:"transit_dev_ip,omitempty"`
+	TransitDevAddresses []string          `json:"transit_dev_addresses,omitempty"`
+	Conditions          []Condition       `json:"conditions,omitempty"`
 }
 
 // Condition represents a health check condition (Kubernetes-style).
