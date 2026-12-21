@@ -24,17 +24,20 @@ func privateHop(i Interface) string {
 type sharedGateways struct {
 	wg    sync.WaitGroup
 	links map[string]*uplink.Relay
+	paths map[string]poolPath
+	pools map[string]*uplink.Relay
+	all   []*uplink.Relay
 	state string
 }
 
 func (s *sharedGateways) close() error {
 	var errs []error
-	for _, r := range s.links {
+	for _, r := range s.all {
 		if err := r.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) == 0 && len(s.links) != 0 {
+	if len(errs) == 0 && len(s.all) != 0 {
 		if err := os.Remove(s.state); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
@@ -66,7 +69,7 @@ func genevePorts(c *Config, name string) []uint16 {
 // Called with the gateway's exclusive runtime lock held. A killed process
 // leaves inert classic TC filters: delete only recorded program/device IDs.
 func sharedSetup(c *Config) (*sharedGateways, error) {
-	s := &sharedGateways{links: map[string]*uplink.Relay{}, state: filepath.Join(c.RuntimeDir, "shared.json")}
+	s := &sharedGateways{paths: map[string]poolPath{}, links: map[string]*uplink.Relay{}, pools: map[string]*uplink.Relay{}, state: filepath.Join(c.RuntimeDir, "shared.json")}
 	raw, err := os.ReadFile(s.state)
 	if err == nil {
 		var stale []uplink.Binding
@@ -89,43 +92,64 @@ func sharedSetup(c *Config) (*sharedGateways, error) {
 		if !i.shared() {
 			continue
 		}
-		b, err := uplink.Inspect(i.Name, nil)
-		if err != nil {
+		ports := genevePorts(c, i.Name)
+		usesPool := poolUses(c, i.Name)
+		if len(ports) == 0 && !usesPool {
 			_ = s.close()
-			return nil, err
+			return nil, fmt.Errorf("unused shared uplink %s", i.Name)
 		}
-		if len(b.Addresses) != 1 {
-			_ = s.close()
-			return nil, fmt.Errorf("ambiguous shared gateway %s: %v", i.Name, b.Addresses)
-		}
-		if err = b.CreatePair(nil); err != nil {
-			_ = s.close()
-			return nil, err
-		}
-		r, err := b.Open(genevePorts(c, i.Name))
-		if err != nil {
-			_ = b.Remove()
-			_ = s.close()
-			return nil, err
-		}
-		s.links[i.Name] = r
-		bindings = append(bindings, b)
-		raw, err = json.Marshal(bindings)
-		if err == nil {
-			err = writeOutput(s.state, raw)
-		}
-		if err != nil {
-			_ = s.close()
-			return nil, err
+		for _, pool := range []bool{false, true} {
+			if (pool && !usesPool) || (!pool && len(ports) == 0) {
+				continue
+			}
+			b, err := uplink.Inspect(i.Name, nil)
+			if err != nil {
+				_ = s.close()
+				return nil, err
+			}
+			if len(b.Addresses) != 1 {
+				_ = s.close()
+				return nil, fmt.Errorf("ambiguous shared gateway %s: %v", i.Name, b.Addresses)
+			}
+			b.Pool = pool
+			if err = b.CreatePair(nil); err != nil {
+				_ = s.close()
+				return nil, err
+			}
+			r, err := b.Open(genevePorts(c, i.Name))
+			if err != nil {
+				_ = b.Remove()
+				_ = s.close()
+				return nil, err
+			}
+			s.all = append(s.all, r)
+			if pool {
+				s.pools[i.Name] = r
+			} else {
+				s.links[i.Name] = r
+			}
+			bindings = append(bindings, b)
+			raw, err = json.Marshal(bindings)
+			if err == nil {
+				err = writeOutput(s.state, raw)
+			}
+			if err != nil {
+				_ = s.close()
+				return nil, err
+			}
 		}
 	}
 	return s, nil
 }
 
+func nativeInterface(r *uplink.Relay) Interface {
+	return Interface{Name: r.Private.Name, Address: netip.PrefixFrom(r.Addresses[0].Addr(), 31).String(), MTU: uplink.ReceiveMTU}
+}
+
 // Resolve the public configuration into an independent native candidate.
 // Source files and the configuration used for rollback retain public names.
 func (s *sharedGateways) materialize(c *Config) (*Config, error) {
-	if len(s.links) == 0 {
+	if len(s.all) == 0 {
 		for _, i := range c.Interfaces {
 			if i.shared() {
 				return nil, errors.New("adding a shared uplink requires restart")
@@ -134,16 +158,33 @@ func (s *sharedGateways) materialize(c *Config) (*Config, error) {
 		return c, nil
 	}
 	next := *c
-	next.Interfaces = append([]Interface(nil), c.Interfaces...)
+	next.Interfaces = nil
+	next.Areas = append([]Area(nil), c.Areas...)
+	for i := range next.Areas {
+		next.Areas[i].Pools = append([]Pool(nil), c.Areas[i].Pools...)
+	}
+	next.sharedPools = map[string]poolRuntime{}
 	next.Attachments = append([]Attachment(nil), c.Attachments...)
 	count := 0
-	for n, i := range c.Interfaces {
+	for _, i := range c.Interfaces {
 		if !i.shared() {
+			next.Interfaces = append(next.Interfaces, i)
 			continue
+		}
+		if outside := s.pools[i.Name]; outside != nil {
+			if err := s.outside(c, &next, i, outside); err != nil {
+				return nil, err
+			}
+			count++
+		} else if poolUses(c, i.Name) {
+			return nil, errors.New("adding a shared Pool interface requires restart")
 		}
 		r := s.links[i.Name]
 		if r == nil {
-			return nil, errors.New("changing a shared uplink requires restart")
+			if len(genevePorts(c, i.Name)) > 0 {
+				return nil, errors.New("adding a shared ingress requires restart")
+			}
+			continue
 		}
 		if err := r.Check(); err != nil {
 			return nil, err
@@ -153,8 +194,8 @@ func (s *sharedGateways) materialize(c *Config) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		private := Interface{Name: r.Private.Name, Address: netip.PrefixFrom(r.Addresses[0].Addr(), 31).String(), MTU: uplink.ReceiveMTU}
-		next.Interfaces[n] = private
+		private := nativeInterface(r)
+		next.Interfaces = append(next.Interfaces, private)
 		for k := range next.Attachments {
 			a := &next.Attachments[k]
 			if a.Interface != i.Name {
@@ -170,7 +211,7 @@ func (s *sharedGateways) materialize(c *Config) (*Config, error) {
 			a.NextHop = privateHop(private)
 		}
 	}
-	if count != len(s.links) {
+	if count != len(s.all) {
 		return nil, errors.New("removing a shared uplink requires restart")
 	}
 	if err := next.Validate(); err != nil {
@@ -188,7 +229,12 @@ func (s *sharedGateways) reserve(c *Config) error {
 	return nil
 }
 
-func (s *sharedGateways) publish(c *Config) error {
+func (s *sharedGateways) publish(c, native *Config) error {
+	for _, r := range s.pools {
+		if err := r.ActivatePool(native.sharedPools[r.Private.Name].ports); err != nil {
+			return err
+		}
+	}
 	for name, r := range s.links {
 		if err := r.Publish(genevePorts(c, name)); err != nil {
 			return err
@@ -198,8 +244,8 @@ func (s *sharedGateways) publish(c *Config) error {
 }
 
 func (s *sharedGateways) run(ctx context.Context) <-chan error {
-	failed := make(chan error, len(s.links))
-	for _, r := range s.links {
+	failed := make(chan error, len(s.all))
+	for _, r := range s.all {
 		s.wg.Go(func() {
 			if err := r.Fragments(ctx); err != nil {
 				failed <- err

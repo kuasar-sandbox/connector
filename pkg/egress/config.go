@@ -18,6 +18,7 @@ import (
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 type Config struct {
+	sharedPools        map[string]poolRuntime
 	Name               string       `json:"name"`
 	RuntimeDir         string       `json:"runtime_dir"`
 	VPP                string       `json:"vpp,omitempty"`
@@ -33,9 +34,11 @@ type Config struct {
 	StatsSize          string       `json:"stats_size,omitempty"`
 }
 type Interface struct {
-	Name    string `json:"name"`
-	Address string `json:"address,omitempty"`
-	MTU     uint32 `json:"mtu,omitempty"`
+	ExclusiveProtocols []uint16 `json:"exclusive_protocols,omitempty"`
+	SNATPorts          portSet  `json:"snat_ports,omitempty"`
+	Name               string   `json:"name"`
+	Address            string   `json:"address,omitempty"`
+	MTU                uint32   `json:"mtu,omitempty"`
 }
 type Attachment struct {
 	Name        string    `json:"name"`
@@ -74,7 +77,7 @@ type Route struct {
 type Pool struct {
 	Name           string    `json:"name"`
 	Interface      string    `json:"interface"`
-	NextHop        string    `json:"next_hop"`
+	NextHop        string    `json:"next_hop,omitempty"`
 	Addresses      StringSet `json:"addresses,omitempty"`
 	MaxConnections uint32    `json:"max_connections"`
 }
@@ -310,6 +313,12 @@ func (c *Config) Validate() error {
 		if _, ok := interfaces[i.Name]; ok {
 			return errors.New("duplicate interface")
 		}
+		if i.SNATPorts != nil && (!i.shared() || len(i.SNATPorts) == 0) {
+			return errors.New("snat_ports requires a shared interface and non-empty set")
+		}
+		if p := i.ExclusiveProtocols; p != nil && (!i.shared() || len(p) != 1 || p[0] != 47) {
+			return errors.New("exclusive_protocols currently accepts only [47] on a shared Pool")
+		}
 		if i.shared() {
 			interfaces[i.Name] = i
 			continue
@@ -351,6 +360,19 @@ func (c *Config) Validate() error {
 		}
 	}
 	names := map[string]bool{}
+	// The borrowed address stays reserved for this outside interface even
+	// if a reload has removed its last Pool and old flows are draining.
+	for name := range c.sharedPools {
+		p, err := netip.ParsePrefix(interfaces[name].Address)
+		if err != nil {
+			return fmt.Errorf("missing shared outside interface %q", name)
+		}
+		ip := p.Addr().String()
+		if other, ok := snat[ip]; ok && other != name {
+			return fmt.Errorf("borrowed address %s conflicts with %s", ip, other)
+		}
+		snat[ip] = name
+	}
 	for n := range c.Attachments {
 		a := &c.Attachments[n]
 		if !identifier.MatchString(a.Name) || names[a.Name] {
@@ -365,9 +387,9 @@ func (c *Config) Validate() error {
 		if i.shared() && a.NextHop != "" {
 			return errors.New("shared attachment must omit next_hop")
 		}
-		// The outer destination demultiplexes Geneve from NAT return traffic.
-		// An interface may serve both roles when these addresses are distinct.
-		if _, conflict := snat[addr.Addr().String()]; conflict {
+		// Only the admitted, separate private Geneve interface may use
+		// the same address as a shared outside interface.
+		if outside, conflict := snat[addr.Addr().String()]; conflict && c.sharedPools[outside].geneve != i.Name {
 			return errors.New("Geneve gateway address overlaps a SNAT address")
 		}
 		if len(a.Peer) != 0 {
@@ -444,6 +466,18 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	for _, i := range c.Interfaces {
+		if !i.shared() || len(i.SNATPorts) == 0 {
+			continue
+		}
+		for _, port := range genevePorts(c, i.Name) {
+			for _, span := range i.SNATPorts {
+				if span.first <= port && port <= span.last {
+					return fmt.Errorf("shared interface %s UDP port %d overlaps Geneve", i.Name, port)
+				}
+			}
+		}
+	}
 	return nil
 }
 func (c *Config) ValidateArea(a Area) error {
@@ -467,7 +501,10 @@ func (c *Config) ValidateArea(a Area) error {
 			return errors.New("Pool references unknown interface")
 		}
 		if iface.shared() {
-			return errors.New("shared interface cannot be a dedicated Pool")
+			if len(p.Addresses) != 0 || p.NextHop != "" {
+				return errors.New("shared Pool must omit addresses and next_hop")
+			}
+			continue
 		}
 		hop, err := ipv4(p.NextHop)
 		if err != nil {

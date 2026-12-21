@@ -179,6 +179,11 @@ func (e *Engine) stageArea(ctx context.Context, c Config, a Area, ids map[poolKe
 		if err = e.empty(ctx, fmt.Sprintf("egress-policy pool id %d interface host-%s next-hop %s return-table %d limit %d", id, p.Interface, p.NextHop, e.interfaceTable(p.Interface), p.MaxConnections)); err != nil {
 			return err
 		}
+		if entry, ok := c.sharedPools[p.Interface]; ok {
+			if err = e.stageShared(ctx, id, entry); err != nil {
+				return err
+			}
+		}
 		for _, addr := range p.Addresses {
 			if err = e.empty(ctx, fmt.Sprintf("egress-policy address pool %d %s", id, addr)); err != nil {
 				return err
@@ -388,6 +393,7 @@ func (e *Engine) Reload(ctx context.Context, c Config) error {
 	if err = json.Unmarshal(raw, &owned); err != nil {
 		return err
 	}
+	owned.sharedPools = c.sharedPools
 	c = owned
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -398,6 +404,7 @@ func (e *Engine) Reload(ctx context.Context, c Config) error {
 		return err
 	}
 	oldResources, newResources := e.config, c
+	oldResources.sharedPools, newResources.sharedPools = nil, nil
 	oldResources.Areas = nil
 	newResources.Areas = nil
 	oldResources.AreaFiles = nil

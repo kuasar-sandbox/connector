@@ -18,6 +18,11 @@ import traceback
 
 SERVER = r'''
 import json,socket,threading
+def echo_gre(ip):
+ s=socket.socket(socket.AF_INET,socket.SOCK_RAW,47);s.bind((ip,0))
+ while True:
+  data,peer=s.recvfrom(65535)
+  s.sendto(data[20:],peer)
 def udp(ip):
  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind((ip,18080))
  while True:
@@ -38,7 +43,35 @@ def tcp(ip):
    c.sendall(json.dumps(reply).encode())
 for ip in ('203.0.113.11','203.0.113.12'):
  for f in (udp,tcp):threading.Thread(target=f,args=(ip,),daemon=True).start()
+if __import__('sys').argv[1:]:
+ for ip in ('203.0.113.11','203.0.113.13'):
+  threading.Thread(target=echo_gre,args=(ip,),daemon=True).start()
 threading.Event().wait()
+'''
+OBSERVE = r'''
+import socket,sys,time,json
+mode=sys.argv[1]
+if mode=='fragments':
+ s=socket.socket(socket.AF_PACKET,socket.SOCK_DGRAM,socket.htons(0x0800))
+ s.bind((sys.argv[2],0))
+else:
+ s=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP)
+print('ready',flush=True)
+out=[];end=time.monotonic()+1.5
+while time.monotonic()<end:
+ s.settimeout(max(.01,end-time.monotonic()))
+ try:b=s.recv(65535)
+ except TimeoutError:break
+ if mode=='fragments':
+  if b[9]!=17 or b[12:20]!=socket.inet_aton('198.18.0.1')+socket.inet_aton('203.0.113.11'):continue
+  out.append(int.from_bytes(b[2:4],'big'))
+  if not (b[6]&32):break
+ else:
+  if b[20:22]!=bytes([3,4]):continue
+  out=[int.from_bytes(b[26:28],'big'),socket.inet_ntoa(b[40:44]),socket.inet_ntoa(b[44:48]),
+       int.from_bytes(b[48:50],'big'),int.from_bytes(b[50:52],'big')]
+  break
+print(json.dumps(out))
 '''
 CLIENT = r'''
 import json,socket,sys,time,uuid
@@ -62,6 +95,7 @@ for line in sys.stdin:
     chunks.append(chunk)
    payload=b''.join(chunks);s.close();del sessions[key]
   else:
+   s.setsockopt(socket.IPPROTO_IP,10,2 if q.get('df') else 0) # IP_MTU_DISCOVER
    s.sendto(data,(q['target'],q.get('port',18080)))
    deadline=time.monotonic()+.4
    # A reply queued during the earlier link failure must not satisfy a later
@@ -90,8 +124,11 @@ def main():
     ap.add_argument('--legacy',action='store_true')
     ap.add_argument('--remote',action='store_true',help='Use externally owned routed transit instead of local managed pair')
     ap.add_argument('--shared', action='store_true', help='Borrow Linux uplinks on both sides')
+    ap.add_argument('--shared-pool', action='store_true')
     args=ap.parse_args()
+    if args.shared_pool:args.shared=True
     if args.shared: args.remote=True
+    dedicated_gre=args.remote and not args.shared and args.locator=='port' and args.encap=='ether'
     output=Path(args.output).resolve();output.mkdir(parents=True,exist_ok=True)
     tag='e'+str(os.getpid())
     names={n:tag+n for n in ['ow','eg','sw','pn','ga','gb','out','rt']}
@@ -173,6 +210,17 @@ def main():
         line=p.stdout.readline()
         if not line:raise RuntimeError('client stopped: '+who)
         return json.loads(line)
+    def gre(who,target='203.0.113.11'):
+        program='''import socket,sys,os
+s=socket.socket(socket.AF_INET,socket.SOCK_RAW,47)
+s.settimeout(.6)
+d=bytes.fromhex("00006558")+os.urandom(64)
+s.sendto(d,(sys.argv[1],0))
+try:
+ reply,peer=s.recvfrom(2048)
+ print('ok' if peer[0]==sys.argv[1] and reply[20:]==d else 'bad')
+except TimeoutError:print('timeout')'''
+        return run('ip','netns','exec',names[who],'python3','-c',program,target).stdout.strip()
     def attach(who,port,generation):
         ctl('vswitch','attach',switch,'--port='+str(port),'--to-netns='+names[who],
             '--inner-ip=10.7.0.2','--generation='+str(generation),'--transit-gateway-ip=198.18.0.1','--transit-geneve-vni=7',
@@ -227,7 +275,9 @@ def main():
             run('ip','-n',names['out'],'addr','add',network+'.2/24','dev',b)
         run('ip','-n',names['out'],'addr','add','203.0.113.11/32','dev','lo')
         run('ip','-n',names['out'],'addr','add','203.0.113.12/32','dev','lo')
-        spawn(['ip','netns','exec',names['out'],'python3','-u','-c',SERVER],'backend.log')
+        if args.shared_pool or dedicated_gre:
+            run('ip','-n',names['out'],'addr','add','203.0.113.13/32','dev','lo')
+        spawn(['ip','netns','exec',names['out'],'python3','-u','-c',SERVER,*(['gre'] if args.shared_pool or dedicated_gre else [])],'backend.log')
         runtime=Path(args.runtime).resolve()
         area={'vni':7,'pools':[{'name':'primary','interface':tag+'x0','next_hop':'192.0.2.2','addresses':['192.0.2.1'],'max_connections':2},
                                {'name':'secondary','interface':tag+'x1','next_hop':'198.19.0.2','addresses':['198.19.0.1'],'max_connections':1}],
@@ -251,6 +301,18 @@ def main():
             cfg['interfaces'][0]={'name':gateway}
             del cfg['attachments'][0]['next_hop']
             if args.locator=='port':cfg['attachments'][0]['geneve_ports']='51000-51001'
+        if args.shared_pool:
+            cfg['interfaces'].pop(1)
+            cfg['interfaces'][0]['exclusive_protocols']=[47]
+            run('ip','netns','exec',names['eg'],'sysctl','-qw','net.ipv4.ping_group_range=0 2147483647')
+            run('ip','-n',names['eg'],'route','add','203.0.113.0/24','via','198.18.0.2','dev',gateway,'onlink','mtu','1500')
+            cfg['interfaces'][0]['snat_ports']=['40000-40003','42000-42003']
+            area['pools'][0]={'name':'primary','interface':gateway,'max_connections':2}
+            run('ip','-n',names['eg'],'link','set',tag+'x0','netns',names['rt'])
+            run('ip','-n',names['rt'],'link','set',tag+'x0','up')
+            run('ip','-n',names['rt'],'addr','add','192.0.2.1/24','dev',tag+'x0')
+            run('ip','-n',names['rt'],'route','add','203.0.113.0/24','via','192.0.2.2')
+            run('ip','-n',names['out'],'route','add','198.18.0.1/32','via','192.0.2.1')
         cpus=sorted(os.sched_getaffinity(0))
         if len(cpus)<args.workers+1:raise RuntimeError('not enough CPUs for requested workers')
         cfg['main_core']=cpus[0];cfg['workers']=cpus[1:args.workers+1]
@@ -265,7 +327,8 @@ def main():
         listeners=run('ip','netns','exec',names['eg'],'ss','-H','-lntup').stdout+run('ip','netns','exec',names['eg'],'ss','-H','-lx').stdout
         if args.shared:
             expected={51000,51001} if args.locator=='port' else {6081}
-            check('only leased Geneve sockets', {int(row.split()[4].split(':')[-1]) for row in listeners.splitlines()}==expected,listeners)
+            if args.shared_pool:expected.update(range(40000,40004));expected.update(range(42000,42004))
+            check('only leased Geneve and Pool sockets', {int(row.split()[4].split(':')[-1]) for row in listeners.splitlines() if not row.startswith('u_dgr')}==expected and all('@connector.egress.198.18.0.1.47' in row for row in listeners.splitlines() if row.startswith('u_dgr')),listeners)
             listeners=''
         check('no TCP UDP or Unix management listener',not listeners.strip(),listeners)
         shm=list(Path('/dev/shm').glob('connector-egress-'+str(service.pid)+'*'))
@@ -287,7 +350,7 @@ def main():
             a1=call('ga','a1',31000,'203.0.113.11')
             if a1.get('ok'):break
             time.sleep(.2)
-        check('traffic automatically creates context and NAT UDP roundtrip',a1.get('ok') and a1['reply']['peer'][0]=='192.0.2.1',a1)
+        check('traffic automatically creates context and NAT UDP roundtrip',a1.get('ok') and a1['reply']['peer'][0]==('198.18.0.1' if args.shared_pool else '192.0.2.1'),a1)
         a2=call('ga','a2',31001,'203.0.113.11')
         check('second mapping consumes final Pool quota',a2.get('ok'),a2)
         full=call('ga','a3',31002,'203.0.113.11')
@@ -296,6 +359,121 @@ def main():
         check('other sandbox has independent quota',other.get('ok'),other)
         another=call('ga','y1',31100,'203.0.113.12')
         check('LPM selects independent second Pool',another.get('ok') and another['reply']['peer'][0]=='198.19.0.1',another)
+        if args.shared_pool:
+            check('shared UDP allocation stays within configured ranges',all(v['reply']['peer'][1] in expected-{51000,51001,6081} for v in [a1,a2,other]))
+            tcp=call('gb','tcp',31400,'203.0.113.11',protocol='tcp',response_bytes=16384)
+            check('shared TCP returns to original guest',tcp.get('ok'),tcp)
+            poolkey=gateway+'/pool'
+            details=ready['shared_uplinks'][poolkey]
+            check('separate receive and route MTU',details['receive_mtu']>9000 and details['uplink_mtu']==1500,details)
+            check('held ping identifiers',details['echo']==256 and not details['echo_error'],details)
+            area['pools'][0]['max_connections']=32
+            area['dnat'][0]['pool']='primary'
+            reload_area(area)
+            dnat=call('gb','dnat',31300,'198.18.1.1',port=53)
+            check('DNAT restores original tuple',dnat.get('ok') and dnat['peer']==['198.18.1.1',53] and dnat['reply']['peer'][0]=='198.18.0.1',dnat)
+            ping=run('ip','netns','exec',names['ga'],'ping','-c','1','-W','1','203.0.113.11',check=False)
+            check('Echo uses a separate identifier lease',ping.returncode==0,ping.stdout)
+            check('portless mapping accepted',gre('ga')=='ok')
+            check('conflicting Slot cannot steal portless reply',gre('gb')=='timeout' and gre('ga')=='ok')
+            check('other remote has separate portless key',gre('gb','203.0.113.13')=='ok')
+            refused=run('ip','netns','exec',names['ga'],'python3','-c','''import socket
+s=socket.socket(type=socket.SOCK_DGRAM)
+s.settimeout(1)
+s.connect(("203.0.113.11",18081));s.send(b"not listening")
+try:s.recv(10)
+except ConnectionRefusedError:print("unreachable")''')
+            check('ICMP error translates embedded original tuple',refused.stdout.strip()=='unreachable')
+            def probe_mtu(lengths,df=False):
+                ns,kind=('gb','icmp') if df else ('rt','fragments')
+                observer=subprocess.Popen(['ip','netns','exec',names[ns],'python3','-u','-c',OBSERVE,kind,tag+'rg'],stdout=subprocess.PIPE,text=True)
+                children.append(observer)
+                assert observer.stdout.readline().strip()=='ready'
+                res=call('gb','dnat',31300,'198.18.1.1',port=53,data='M'*1339,df=df)
+                observed=json.loads(observer.communicate(timeout=3)[0])
+                check('existing DNAT flow uses current path MTU',observed==lengths and res['ok']!=df, [observed,res['ok']])
+            probe_mtu([1400])
+            route=['203.0.113.11/32','via','198.18.0.2','dev',gateway,'onlink','mtu','1300']
+            run('ip','-n',names['eg'],'route','add',*route)
+            wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300)
+            probe_mtu([1300,120])
+            probe_mtu([1300,'10.7.0.2','198.18.1.1',31300,53],True)
+            run('ip','-n',names['eg'],'route','del',route[0])
+            wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)
+            probe_mtu([1400])
+            held={v['reply']['peer'][1] for v in (a1,a2,other,dnat)}
+            for number in range(8-len(held)):
+                ok=call('ga','borrow'+str(number),32000+number,'203.0.113.11')
+                check('borrow unused shard',ok['ok'] and ok['reply']['peer'][1] not in held,ok)
+                held.add(ok['reply']['peer'][1])
+            check('exhaustion preserves all owners',not call('ga','excess',32030,'203.0.113.11')['ok'] and call('gb','b1',31000,'203.0.113.11')['reply']['peer']==other['reply']['peer'])
+            old=a1['reply']['peer'][1]
+            narrowed=copy.deepcopy(cfg)
+            narrowed['interfaces'][0]['snat_ports']=[min(held-{old})]
+            state=reload_config(narrowed)
+            check('removed ports kept until last reference',state['shared_uplinks'][poolkey]['draining']>=7 and call('ga','a1',31000,'203.0.113.11')['reply']['peer']==a1['reply']['peer'],state['shared_uplinks'][poolkey])
+            if args.locator=='port':
+                transfer=copy.deepcopy(narrowed)
+                transfer['attachments'][0]['geneve_ports']=['51000-51001',old]
+                write_json(cfgfile,transfer)
+                service.send_signal(signal.SIGHUP)
+                failure=wait_status(lambda st:bool(st['reload_error']))
+                check('Geneve cannot take draining port',str(old) in failure['reload_error'] and call('ga','a1',31000,'203.0.113.11')['ok'],failure['reload_error'])
+                reload_config(narrowed)
+            revoke=copy.deepcopy(area)
+            revoke['acl']=[{'action':'deny'}]
+            reload_area(revoke)
+            wait_status(lambda st:st['shared_uplinks'][poolkey]['draining']==0)
+            check('revocation drains old sessions',not call('ga','a1',31000,'203.0.113.11')['ok'])
+            if args.locator=='port':
+                reload_config(transfer)
+                check('drained port now available to Geneve',status()['shared_uplinks'][gateway]['geneve_port_count']==3)
+            reload_area(area)
+            check('portless retry succeeds after release',gre('gb')=='ok')
+            # Preserve the unrelated second Pool when removing the first.
+            extra=copy.deepcopy(area)
+            extra['pools']=extra['pools'][1:]
+            extra['dnat']=[]
+            extra['routes']=extra['routes'][1:]
+            reload_area(extra)
+            check('deleting Pool removes its return path only',gre('gb')=='timeout' and call('ga','y1',31100,'203.0.113.12')['ok'])
+            reload_area(area)
+            check('restored Pool creates a fresh mapping',call('ga','a1',31000,'203.0.113.11')['ok'])
+            # Keep the netns and TC hooks alive across a forced controller exit.
+            service.kill();service.wait(timeout=5)
+            owned=min(held-{old})
+            program='''import socket,sys
+port=int(sys.argv[1])
+tcp=socket.socket();tcp.bind(("198.18.0.1",port));tcp.listen(1)
+udp=socket.socket(type=socket.SOCK_DGRAM)
+udp.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,sys.argv[2].encode())
+udp.bind(("198.18.0.1",port))
+udp.setsockopt(socket.IPPROTO_IP,10,0) # router fragments the reply downstream
+udp.settimeout(2)
+print("ready",flush=True)
+data,peer=udp.recvfrom(10000)
+udp.sendto(data,peer)
+print(len(data))'''
+            app=subprocess.Popen(['ip','netns','exec',names['eg'],'python3','-u','-c',program,str(owned),gateway],stdout=subprocess.PIPE,text=True)
+            children.append(app)
+            assert app.stdout.readline().strip()=='ready'
+            run('ip','netns','exec',names['out'],'python3','-c','''import socket,sys
+s=socket.socket(type=socket.SOCK_DGRAM);s.settimeout(2)
+s.setsockopt(socket.IPPROTO_IP,10,0)
+s.sendto(b'x'*4000,('198.18.0.1',int(sys.argv[1])))
+assert s.recv(10000)==b'x'*4000''',owned)
+            check('application can rebind and receive fragmented replies after kill',app.communicate(timeout=3)[0].strip()=='4000')
+            write_json(cfgfile,cfg)
+            service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile)],'gateway-restart.log')
+            wait_status(lambda st:st['configuration_generation']==1)
+            check('fresh Pool recovers after kill',call('ga','a1',31000,'203.0.113.11')['ok'])
+            run('ip','-n',names['eg'],'addr','add','198.18.0.4/32','dev',gateway)
+            wait_status(lambda st:len(st['disabled_interfaces'])==2)
+            run('ip','-n',names['eg'],'addr','del','198.18.0.4/32','dev',gateway)
+            check('address drift isolates both borrowed roles pending restart',not call('ga','a1',31000,'203.0.113.11')['ok'] and service.poll() is None)
+            service.terminate();service.wait(timeout=5)
+            (output/'result.json').write_text(json.dumps({'pass':True,'checks':len(checks),'shared_pool':True}))
+            return
         if args.shared and args.locator=='port':
             scoped=copy.deepcopy(cfg)
             first=scoped['attachments'][0]
@@ -357,6 +535,12 @@ def main():
         empty=wait_status(lambda st: st['contexts']==0 and st['connections']==0,timeout=20)
         check('protocol timeout automatically reclaims NAT and contexts',empty['reclaimed']>0,empty)
         check('traffic recreates an idle context without registration',call('ga','y1',31100,'203.0.113.12')['ok'])
+        if dedicated_gre:
+            reload_area(area)
+            check('dedicated portless collision preserves first owner',gre('ga')=='ok' and gre('gb')=='timeout' and gre('ga')=='ok')
+            area['pools'][0]['addresses'].append('192.0.2.3')
+            reload_area(area)
+            check('dedicated collision can use another address of this Pool',gre('gb')=='ok' and gre('ga')=='ok')
         busy=stop_switch(check=False)
         check('normal stop refuses active sandboxes',busy.returncode!=0)
         for who,port in [('ga',1),('gb',2)]:ctl('vswitch','detach',switch,'--port='+str(port),'--from-netns='+names[who])

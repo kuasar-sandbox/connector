@@ -5,7 +5,7 @@
 #include <bpf/bpf_endian.h>
 
 struct relay_config {
-    __u32 main, host, tap;
+    __u32 main, host, tap, pool;
     __u8 l2[12];
 };
 const volatile struct relay_config config;
@@ -50,12 +50,134 @@ struct ipv4 {
     __be32 src, dst;
 };
 
+// Echo IDs and delegated protocols share the lifetime of a live Pool
+// reservation. There is one address per Pool relay.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536 + 256);
+    __type(key, __u32);
+    __type(value, __u32);
+} delegated SEC(".maps");
+
+struct fragment_id {
+    __u32 src, dst;
+    __u16 id;
+    __u8 protocol, pad;
+};
+struct owner {
+    __u64 until;
+    __be16 port;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, struct fragment_id);
+    __type(value, struct owner);
+} outgoing SEC(".maps");
+
+static __always_inline int claimed(struct __sk_buff *skb, __u32 addr,
+                                   __u8 proto, __be16 port, __be16 anchor)
+{
+    if (proto == 17)
+        return held(skb, addr, port);
+    if (proto == 6) {
+        struct bpf_sock_tuple tuple = {};
+        tuple.ipv4.daddr = addr;
+        tuple.ipv4.dport = port;
+        struct bpf_sock *sk = bpf_sk_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4),
+                                                  BPF_F_CURRENT_NETNS, 0);
+        if (!sk)
+            return 0;
+        __u32 *value = bpf_sk_storage_get(&leases, sk, 0, 0);
+        int ok = value && *value;
+        bpf_sk_release(sk);
+        return ok;
+    }
+    __u32 key = ((__u32)proto << 16) | bpf_ntohs(port);
+    return bpf_map_lookup_elem(&delegated, &key) && held(skb, addr, anchor);
+}
+
+static __always_inline int return_path(struct __sk_buff *skb, struct ipv4 *ip,
+                                        __be16 anchor)
+{
+    __u32 off = 14 + 4 * (ip->ver & 15);
+    __be16 port = 0;
+    __u8 proto = ip->protocol;
+    if (proto == 17 || proto == 6) {
+        if (bpf_skb_load_bytes(skb, off + 2, &port, 2))
+            return 0;
+    } else if (proto == 1) {
+        __u8 type;
+        if (bpf_skb_load_bytes(skb, off, &type, 1))
+            return 0;
+        if (type == 0) {
+            if (bpf_skb_load_bytes(skb, off + 4, &port, 2))
+                return 0;
+        } else if (type == 3 || type == 11 || type == 12) {
+            struct ipv4 inner;
+            off += 8;
+            if (bpf_skb_load_bytes(skb, off, &inner, sizeof(inner)) ||
+                inner.ver < 0x45 || inner.ver > 0x4f || inner.src != ip->dst ||
+                (inner.fragment & bpf_htons(0x1fff)))
+                return 0;
+            off += 4 * (inner.ver & 15);
+            proto = inner.protocol;
+            if (proto == 1) {
+                if (bpf_skb_load_bytes(skb, off, &type, 1) || type != 8)
+                    return 0;
+                off += 4;
+            }
+            if ((proto == 1 || proto == 17 || proto == 6) &&
+                bpf_skb_load_bytes(skb, off, &port, 2))
+                return 0;
+        } else {
+            return 0;
+        }
+    }
+    return claimed(skb, ip->dst, proto, port, anchor);
+}
+
+static __always_inline int send_path(struct __sk_buff *skb, struct ipv4 *ip,
+                                     __be16 anchor, __u32 off)
+{
+    __be16 port = 0;
+    if (!config.pool)
+        return ip->protocol == 17 && !(ip->fragment & bpf_htons(0x3fff)) &&
+               !bpf_skb_load_bytes(skb, off + 2, &port, 2) &&
+               held(skb, ip->src, port);
+
+    struct fragment_id key = {ip->src, ip->dst, ip->id, ip->protocol, 0};
+    if (ip->fragment & bpf_htons(0x1fff)) {
+        struct owner *first = bpf_map_lookup_elem(&outgoing, &key);
+        if (!first || bpf_ktime_get_ns() >= first->until)
+            return 0;
+        return claimed(skb, ip->src, ip->protocol, first->port, anchor);
+    }
+    if (ip->protocol == 1) {
+        __u8 type;
+        if (bpf_skb_load_bytes(skb, off, &type, 1) || type != 8)
+            return 0;
+        off += 4;
+    }
+    if ((ip->protocol == 6 || ip->protocol == 17 || ip->protocol == 1) &&
+        bpf_skb_load_bytes(skb, off, &port, 2))
+        return 0;
+    if (!claimed(skb, ip->src, ip->protocol, port, anchor))
+        return 0;
+    if (ip->fragment & bpf_htons(0x2000)) {
+        struct owner first = {bpf_ktime_get_ns() + 2000000000ULL, port};
+        if (bpf_map_update_elem(&outgoing, &key, &first, BPF_ANY))
+            return 0;
+    }
+    return 1;
+}
+
 static __always_inline int receive(struct __sk_buff *skb, int peer)
 {
     struct ipv4 ip;
     if (skb->ifindex != config.main ||
         bpf_skb_load_bytes(skb, 14, &ip, sizeof(ip)) ||
-        ip.ver < 0x45 || ip.ver > 0x4f || ip.protocol != 17)
+        ip.ver < 0x45 || ip.ver > 0x4f || (!config.pool && ip.protocol != 17))
         return TC_ACT_UNSPEC;
     __u16 *anchor = bpf_map_lookup_elem(&local_ips, &ip.dst);
     if (!anchor)
@@ -65,9 +187,7 @@ static __always_inline int receive(struct __sk_buff *skb, int peer)
             return TC_ACT_UNSPEC;
         return bpf_redirect(config.tap, 0);
     }
-    __be16 dport;
-    if (bpf_skb_load_bytes(skb, 16 + 4 * (ip.ver & 15), &dport, 2) ||
-        !held(skb, ip.dst, dport))
+    if (!return_path(skb, &ip, *anchor))
         return TC_ACT_UNSPEC;
 
     __u8 eth[12];
@@ -99,22 +219,19 @@ int reinject(struct __sk_buff *skb)
     return bpf_redirect(config.main, BPF_F_INGRESS);
 }
 
-// Both Geneve directions use the receiver's locator as UDP destination.
-// Never put a packet on the wire after surrendering that locator.
+// Require current ownership on the private send path too.
 SEC("classifier")
 int to_main(struct __sk_buff *skb)
 {
     struct ipv4 ip;
-    __be16 port;
     if (skb->ifindex != config.host ||
         bpf_skb_load_bytes(skb, 14, &ip, sizeof(ip)) ||
-        ip.ver < 0x45 || ip.ver > 0x4f || ip.protocol != 17 || ip.src == ip.dst ||
-        (ip.fragment & bpf_htons(0x3fff)) ||
-        !bpf_map_lookup_elem(&local_ips, &ip.src))
+        ip.ver < 0x45 || ip.ver > 0x4f || ip.src == ip.dst)
         return TC_ACT_SHOT;
+    __u16 *anchor = bpf_map_lookup_elem(&local_ips, &ip.src);
     __u32 len = 14 + 4 * (ip.ver & 15);
-    if (bpf_skb_load_bytes(skb, len + 2, &port, 2) ||
-        !held(skb, ip.src, port) || bpf_skb_pull_data(skb, len))
+    if (!anchor || !send_path(skb, &ip, *anchor, len) ||
+        bpf_skb_pull_data(skb, len))
         return TC_ACT_SHOT;
     void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
     if (data + len > end)

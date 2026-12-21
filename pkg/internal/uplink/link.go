@@ -35,6 +35,7 @@ func device(link netlink.Link) Device {
 }
 
 type Binding struct {
+	Pool                bool
 	Namespace           uint64
 	Main, Host, Private Device
 	Addresses           []netip.Prefix

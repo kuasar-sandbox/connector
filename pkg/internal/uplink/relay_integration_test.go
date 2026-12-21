@@ -92,6 +92,7 @@ func TestLease(t *testing.T) {
 	if _, err := b.Resolve(net.ParseIP("198.18.0.4"), 100); err == nil {
 		t.Fatal("accepted local gateway")
 	}
+	t.Run("pool", testPool)
 	ns, err := netns.GetByName("sw")
 	if err != nil {
 		t.Fatal(err)
@@ -204,4 +205,102 @@ func TestLease(t *testing.T) {
 	if b.Check() == nil {
 		t.Fatal("missing lease owner not detected")
 	}
+}
+
+func testPool(t *testing.T) {
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "pool0"}}
+	if err := netlink.LinkAdd(link); err != nil {
+		t.Fatal(err)
+	}
+	defer netlink.LinkDel(link)
+	a, err := netlink.ParseAddr("192.0.2.1/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = netlink.AddrAdd(link, a); err != nil {
+		t.Fatal(err)
+	}
+	if err = netlink.LinkSetUp(link); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Inspect("pool0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Pool = true
+	if err = b.CreatePair(nil); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Remove()
+	r, err := b.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	busy, err := net.ListenPacket("udp4", "192.0.2.1:49152")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	if _, err = r.ReservePool([]uint16{40000, 49152}, nil, nil); !errors.Is(err, unix.EADDRINUSE) || len(r.fds) != 0 {
+		t.Fatalf("provisional reservations after conflict: %v %d", err, len(r.fds))
+	}
+	var prior unix.Rlimit
+	if err = unix.Getrlimit(unix.RLIMIT_NOFILE, &prior); err != nil {
+		t.Fatal(err)
+	}
+	low := prior
+	low.Cur = 64
+	if err = unix.Setrlimit(unix.RLIMIT_NOFILE, &low); err != nil {
+		t.Fatal(err)
+	}
+	_, limited := r.ReservePool(nil, nil, nil)
+	if err = unix.Setrlimit(unix.RLIMIT_NOFILE, &prior); err != nil {
+		t.Fatal(err)
+	}
+	if limited == nil || len(r.fds) != 0 {
+		t.Fatalf("fd exhaustion did not roll back: %v", limited)
+	}
+	next, err := r.ReservePool(nil, []uint16{49153}, []uint16{47})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next[Resource{UDP, 49152}] || next[Resource{UDP, 49153}] || !next[Resource{TCP, 49152}] {
+		t.Fatal("cross-protocol exclusion")
+	}
+	if err = r.ActivatePool(next); err != nil {
+		t.Fatal(err)
+	}
+	if r.PoolCapacity()["tcp"] != 1024 || r.PoolCapacity()["udp"] != 1024 {
+		t.Fatal(r.PoolCapacity())
+	}
+	if listener, err := net.Listen("tcp4", ":49152"); err == nil {
+		listener.Close()
+		t.Fatal("wildcard TCP bind succeeded")
+	}
+	other := &Relay{Binding: b}
+	other.fds = make(map[Resource]int)
+	if err = other.acquire(Resource{47, 0}); !errors.Is(err, unix.EADDRINUSE) {
+		t.Fatalf("duplicate GRE delegation: %v", err)
+	}
+	next, err = r.ReservePool([]uint16{41000}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.ActivatePool(next); err != nil {
+		t.Fatal(err)
+	}
+	r.TrimPool([]Resource{{TCP, 49152}})
+	if !r.Draining() {
+		t.Fatal("dropped a referenced port")
+	}
+	r.TrimPool(nil)
+	if r.Draining() {
+		t.Fatal("did not release unused ports")
+	}
+	l, err := net.Listen("tcp4", ":49152")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
 }

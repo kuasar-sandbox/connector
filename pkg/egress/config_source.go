@@ -105,8 +105,28 @@ func (i *Interface) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 	for key := range fields {
+		if (strings.EqualFold(key, "snat_ports") && len(i.SNATPorts) == 0) || (strings.EqualFold(key, "exclusive_protocols") && len(i.ExclusiveProtocols) == 0) {
+			return fmt.Errorf("omit empty %s", key)
+		}
 		if (strings.EqualFold(key, "address") || strings.EqualFold(key, "mtu")) && (i.Address == "" || i.MTU == 0) {
 			return errors.New("interface address and mtu must be supplied together or both omitted")
+		}
+	}
+	return nil
+}
+
+func (p *Pool) UnmarshalJSON(raw []byte) error {
+	type plain Pool
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if err := decodeJSON(raw, (*plain)(p)); err != nil {
+		return err
+	}
+	for key := range fields {
+		if (strings.EqualFold(key, "addresses") && len(p.Addresses) == 0) || (strings.EqualFold(key, "next_hop") && p.NextHop == "") {
+			return errors.New("omit empty Pool addresses and next_hop")
 		}
 	}
 	return nil
@@ -487,6 +507,9 @@ func (a Area) MarshalJSON() ([]byte, error) {
 func (a *Area) normalize() error {
 	for i := range a.Pools {
 		p := &a.Pools[i]
+		if p.Addresses == nil {
+			continue
+		}
 		ranges, err := addressRanges(p.Addresses)
 		if err != nil {
 			return err
