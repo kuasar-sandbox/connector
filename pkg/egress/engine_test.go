@@ -19,6 +19,30 @@ func validConfig() Config {
 	}
 }
 
+func TestEngineOwnsInitialResourcesAndReloadsEmptyWorkers(t *testing.T) {
+	c := validConfig()
+	c.Workers = []uint32{}
+	e, err := NewEngine(c, &recordingRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Setup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c.Interfaces[0].Name = "changed"
+	if e.config.Interfaces[0].Name != "transit" {
+		t.Error("initial configuration still aliases the caller")
+	}
+	c.Interfaces[0].Name = "transit"
+	if err := e.Reload(context.Background(), c); err != nil {
+		t.Fatalf("same worker set: %v", err)
+	}
+	c.Workers = []uint32{1}
+	if err := e.Reload(context.Background(), c); err == nil {
+		t.Fatal("changed worker set did not require a restart")
+	}
+}
+
 func TestConfigurationRejectsAmbiguousOrUnsafeRouting(t *testing.T) {
 	for name, change := range map[string]func(*Config){
 		"command injection in address": func(c *Config) { c.Areas[0].Routes[0].Destination = "0.0.0.0/0\negress-policy commit" },
