@@ -55,6 +55,14 @@ func checkWorkerPeer(ns *netns.NetNS, link nl.Link, peer *netns.NetNS, name stri
 	if link.Type() != "veth" || p.Type() != "veth" || a.Index != b.ParentIndex || a.ParentIndex != b.Index || !slices.Equal(b.HardwareAddr, mac) {
 		return fmt.Errorf("shared peer %s changed", name)
 	}
+	// Same-namespace peers have reciprocal local indices and no
+	// IFLA_LINK_NETNSID. Compare the opened handles, including bind aliases.
+	if ns.Handle().Equal(peer.Handle()) {
+		if a.NetNsID >= 0 || b.NetNsID >= 0 {
+			return fmt.Errorf("shared peer %s is not local", name)
+		}
+		return nil
+	}
 	return ns.Do(func() error {
 		id, err := nl.GetNetNsIdByFd(int(peer.Handle()))
 		if err != nil {

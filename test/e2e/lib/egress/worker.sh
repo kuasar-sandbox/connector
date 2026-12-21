@@ -147,6 +147,23 @@ for device in sw-m0 sw-dummy; do
 done
 echo 'shared Worker retains recovery state on management and anchor drift'
 
+# Same-namespace pairs do not have a cross-namespace link ID. A second
+# name for the same namespace must work just like the original name.
+for target in plane ports; do
+    if [[ $target == ports ]]; then mount --bind /run/netns/plane /run/netns/ports; fi
+    "${ctl[@]}" start "${base[@]}" --mode=veth --port-netns="$target" \
+        --mgmt-extract="$target:mgmt0:169.254.169.254/32" >/dev/null
+    ip -n plane link show sw-p1 >/dev/null
+    ip -n plane link show mgmt0 >/dev/null
+    "${ctl[@]}" reserve sw --port=1 >/dev/null
+    "${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
+    "${ctl[@]}" stop sw
+    if ip -n plane link show sw-p1 2>/dev/null || ip -n plane link show mgmt0 2>/dev/null; then exit 1; fi
+    if [[ $target == ports ]]; then umount /run/netns/ports; fi
+    baseline
+done
+echo 'shared port and management peers accept identical namespace handles and aliases'
+
 # Management exists before Provision has filled any Slot.
 for round in first restart; do
     "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
