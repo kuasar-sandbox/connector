@@ -201,6 +201,11 @@ func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint3
 		defer switchNs.Close()
 	}
 
+	if sw.Metadata().Shared != nil {
+		if _, err := vswitch.SharedPort(sw, switchNs, slotID); err != nil {
+			return nil, err
+		}
+	}
 	// Open a tap fd inside switch-netns.
 	var tapFile *os.File
 	if err := switchNs.Do(func() error {

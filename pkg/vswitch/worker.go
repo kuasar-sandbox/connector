@@ -1,0 +1,457 @@
+package vswitch
+
+import (
+	"fmt"
+	"net"
+	"slices"
+	"sync/atomic"
+	"syscall"
+
+	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
+	"github.com/kuasar-sandbox/connector/pkg/netlink"
+	"github.com/kuasar-sandbox/connector/pkg/netns"
+	nl "github.com/vishvananda/netlink"
+)
+
+// The anchor comes first, followed by each management veth. Unlike ports,
+// these links can be live while every Slot still has zero device fields.
+type workerLink struct {
+	Index     int    `json:"i"`
+	Peer      int    `json:"p,omitempty"`
+	Namespace uint64 `json:"n,omitempty"`
+}
+
+func namespaceInode(ns *netns.NetNS) (uint64, error) {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(ns.Handle()), &st); err != nil {
+		return 0, err
+	}
+	return st.Ino, nil
+}
+
+func recordWorkerLink(m BPFMap, link nl.Link, peer *netns.NetNS) error {
+	a := link.Attrs()
+	stamp := workerLink{Index: a.Index, Peer: a.ParentIndex}
+	if peer != nil {
+		inode, err := namespaceInode(peer)
+		if err != nil {
+			return err
+		}
+		stamp.Namespace = inode
+	}
+	return updateSwitchMetadataFields(m, func(meta *SwitchMetadata) {
+		meta.WorkerLinks = append(meta.WorkerLinks, stamp)
+	})
+}
+
+// Both indices are namespace-local. A reciprocal index is insufficient if
+// the peer namespace was rebound or the peer moved to another namespace.
+func checkWorkerPeer(ns *netns.NetNS, link nl.Link, peer *netns.NetNS, name string, mac net.HardwareAddr) error {
+	p, err := netns.GetLinkInNs(peer, name)
+	if err != nil {
+		return fmt.Errorf("check shared peer %s: %w", name, err)
+	}
+	a, b := link.Attrs(), p.Attrs()
+	if link.Type() != "veth" || p.Type() != "veth" || a.Index != b.ParentIndex || a.ParentIndex != b.Index || !slices.Equal(b.HardwareAddr, mac) {
+		return fmt.Errorf("shared peer %s changed", name)
+	}
+	return ns.Do(func() error {
+		id, err := nl.GetNetNsIdByFd(int(peer.Handle()))
+		if err != nil {
+			return err
+		}
+		if id < 0 || a.NetNsID != id {
+			return fmt.Errorf("shared peer namespace changed for %s", name)
+		}
+		return nil
+	})
+}
+
+func (m *SwitchMetadata) checkWorkerLinks(ns *netns.NetNS, name string, cfg *SwitchConfig, require bool) error {
+	if ns == nil {
+		return nil
+	}
+	if len(m.WorkerLinks) > m.MgmtCount()+1 || (require && len(m.WorkerLinks) != m.MgmtCount()+1) {
+		return fmt.Errorf("incomplete shared Worker link record")
+	}
+	// Active older switches have the planned address but no saved index.
+	// During activation an unrecorded name may still be an unrelated link
+	// that predates LinkAdd. The rollback scan handles marked links only.
+	for i := 0; i <= m.MgmtCount(); i++ {
+		recorded := i < len(m.WorkerLinks)
+		if !recorded && m.Shared != nil && m.Shared.Activating {
+			break
+		}
+		var stamp workerLink
+		if recorded {
+			stamp = m.WorkerLinks[i]
+		}
+		dev := name + "-dummy"
+		if i > 0 {
+			dev = fmt.Sprintf("%s-m%d", name, i-1)
+		}
+		link, err := netnsGetLinkInNs(ns, dev)
+		if netlink.IsLinkNotExist(err) && !require {
+			if !recorded {
+				continue
+			}
+			// A previous cleanup may have succeeded before unpinning.
+			if err := ns.Do(func() error {
+				_, err := nl.LinkByIndex(stamp.Index)
+				if netlink.IsLinkNotExist(err) {
+					return nil
+				}
+				return fmt.Errorf("cannot confirm absence of shared link %s", dev)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		a := link.Attrs()
+		if recorded && (a.Index != stamp.Index || a.ParentIndex != stamp.Peer) {
+			return fmt.Errorf("shared link %s changed index or peer", dev)
+		}
+		if len(m.LinkOwner) != 6 || !slices.Equal(a.HardwareAddr, workerLinkMAC(m.LinkOwner, i)) {
+			return fmt.Errorf("shared link %s changed", dev)
+		}
+		if i == 0 {
+			if link.Type() != "dummy" && !isTAP(link) {
+				return fmt.Errorf("shared anchor %s changed", dev)
+			}
+			continue
+		}
+		me := m.MgmtExtracts[i-1]
+		var peer *netns.NetNS
+		if me.NetNS == "" {
+			peer, err = netnsGetCurrent()
+		} else {
+			peer, err = netnsGetByName(me.NetNS)
+		}
+		if err != nil {
+			return err
+		}
+		defer peer.Close()
+		inode, err := namespaceInode(peer)
+		if err != nil || (recorded && inode != stamp.Namespace) || a.Group != MgmtLinkGroup {
+			return fmt.Errorf("shared management peer %s changed", me.Dev)
+		}
+		if err := checkWorkerPeer(ns, link, peer, me.Dev, MgmtMAC(cfg.SwitchMac[:], i-1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isTAP(link nl.Link) bool {
+	tap, ok := link.(*nl.Tuntap)
+	return ok && tap.Mode == nl.TUNTAP_MODE_TAP
+}
+
+// Persist one random owner per switch, not one metadata entry per Slot.
+// Include the kind so an interrupted mode change can account for both ends.
+// Veth creation accepts the local address atomically. Keep the guest MAC
+// unchanged and use a separate range from the anchor and management links.
+func workerVethMAC(owner net.HardwareAddr, id uint32) net.HardwareAddr {
+	mac := slices.Clone(owner)
+	mac[1] ^= 1
+	mac[4] ^= byte(id >> 8)
+	mac[5] ^= byte(id)
+	return mac
+}
+
+func workerPortName(name string, id uint32, kind PortKind) string {
+	if kind == PortKindVeth {
+		return PeerDeviceName(name, id)
+	}
+	return TapDeviceName(name, id)
+}
+func portMarker(owner net.HardwareAddr, id uint32, kind PortKind) string {
+	if len(owner) != 6 {
+		return ""
+	}
+	if kind == PortKindVeth {
+		return workerVethMAC(owner, id).String()
+	}
+	return fmt.Sprintf("connector:%s:%s:%d", owner, kind, id)
+}
+
+func checkWorkerPort(name string, meta *SwitchMetadata, cfg *SwitchConfig, id uint32, kind PortKind, l nl.Link) error {
+	a := l.Attrs()
+	alias := portMarker(meta.LinkOwner, id, kind)
+	valid := false
+	switch kind {
+	case PortKindTap:
+		valid = a.Alias == alias && a.Name == TapDeviceName(name, id) && isTAP(l) && slices.Equal(a.HardwareAddr, GetPortMAC(cfg.SwitchMac[:], cfg.PortMac[:], id))
+	case PortKindVeth:
+		valid = a.HardwareAddr.String() == alias && a.Name == PeerDeviceName(name, id) && l.Type() == "veth" && a.ParentIndex != 0
+	}
+	if !valid || a.Group != PortLinkGroup || alias == "" {
+		return fmt.Errorf("cannot verify shared port %s for slot %d", a.Name, id)
+	}
+	return nil
+}
+
+type workerPorts struct {
+	name    string
+	meta    *SwitchMetadata
+	cfg     *SwitchConfig
+	ns      *netns.NetNS
+	peer    *netns.NetNS
+	index   map[int]nl.Link
+	names   map[string]nl.Link
+	markers map[string]nl.Link
+}
+
+func inspectWorkerPorts(ns *netns.NetNS, name string, meta *SwitchMetadata, cfg *SwitchConfig) (*workerPorts, error) {
+	if len(meta.LinkOwner) != 6 {
+		return nil, fmt.Errorf("missing shared Worker owner")
+	}
+	w := &workerPorts{name: name, meta: meta, cfg: cfg, ns: ns, index: make(map[int]nl.Link), names: make(map[string]nl.Link), markers: make(map[string]nl.Link)}
+	err := ns.Do(func() error {
+		links, err := netlinkLinkList()
+		if err != nil {
+			return err
+		}
+		for _, l := range links {
+			a := l.Attrs()
+			w.index[a.Index] = l
+			w.names[a.Name] = l
+			marker := a.Alias
+			if l.Type() == "veth" {
+				marker = a.HardwareAddr.String()
+			}
+			if marker != "" {
+				if _, ok := w.markers[marker]; ok {
+					w.markers[marker] = nil
+				} else {
+					w.markers[marker] = l
+				}
+			}
+		}
+		return nil
+	})
+	return w, err
+}
+
+func (w *workerPorts) close() {
+	if w.peer != nil {
+		w.peer.Close()
+	}
+}
+
+func (w *workerPorts) portNS(m BPFMap) (*netns.NetNS, error) {
+	if w.peer != nil {
+		return w.peer, nil
+	}
+	if w.meta.PortNetNS == "" {
+		return nil, fmt.Errorf("port-netns is required for veth-mode provision")
+	}
+	p, err := netnsGetByName(w.meta.PortNetNS)
+	if err != nil {
+		return nil, err
+	}
+	w.peer = p
+	inode, err := namespaceInode(p)
+	if err != nil {
+		return nil, err
+	}
+	if w.meta.PortNamespace == 0 && m != nil {
+		if err := updateSwitchMetadataFields(m, func(meta *SwitchMetadata) { meta.PortNamespace = inode }); err != nil {
+			return nil, err
+		}
+		w.meta.PortNamespace = inode
+	}
+	if inode != w.meta.PortNamespace {
+		return nil, fmt.Errorf("shared port namespace changed")
+	}
+	return p, nil
+}
+
+func (w *workerPorts) verify(l nl.Link, id uint32, kind PortKind) error {
+	if err := checkWorkerPort(w.name, w.meta, w.cfg, id, kind, l); err != nil {
+		return err
+	}
+	if kind == PortKindVeth {
+		peer, err := w.portNS(nil)
+		if err != nil {
+			return err
+		}
+		return checkWorkerPeer(w.ns, l, peer, PortDeviceName(w.name, id), GetPortMAC(w.cfg.SwitchMac[:], w.cfg.PortMac[:], id))
+	}
+	return nil
+}
+
+// All recorded selectors must agree. With no published index, a marked
+// device may still exist if the last provisioner stopped before the Slot write.
+func (w *workerPorts) find(id uint32, kind PortKind, idx uint32, requested bool) (nl.Link, error) {
+	alias := portMarker(w.meta.LinkOwner, id, kind)
+	l, marked := w.markers[alias]
+	if idx == 0 && !marked && !requested {
+		return nil, nil
+	}
+	name := workerPortName(w.name, id, kind)
+	if !marked && w.index[int(idx)] == nil && w.names[name] == nil {
+		return nil, nil
+	}
+	if l == nil || w.names[name] != l || idx != 0 && w.index[int(idx)] != l {
+		return nil, fmt.Errorf("shared port %s identity conflict (ifindex %d)", name, idx)
+	}
+	if err := w.verify(l, id, kind); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (w *workerPorts) recheck(id uint32, kind PortKind, idx int) error {
+	l, err := netns.GetLinkInNs(w.ns, workerPortName(w.name, id, kind))
+	if err != nil {
+		return fmt.Errorf("verify shared port %d: %w", id+1, err)
+	}
+	if l.Attrs().Index != idx {
+		return fmt.Errorf("shared port %d index changed", id+1)
+	}
+	return w.verify(l, id, kind)
+}
+
+type slotDevice struct {
+	id    uint32
+	kind  PortKind
+	index uint32
+}
+
+// A Reserved Slot may have received a new index but not its mode.
+// Inspect both kinds so an interrupted change cannot strand the old link.
+func (w *workerPorts) inspectSlot(m *Maps, id uint32, slot *SlotItem, requested *PortKind) ([]slotDevice, error) {
+	mode := SlotPortKind(slot)
+	if slot.Ifindex != 0 {
+		if mode != PortKindTap && mode != PortKindVeth {
+			return nil, fmt.Errorf("invalid shared slot %d mode", id)
+		}
+		if _, err := reverseSlot(m.IfindexToSlot, slot.Ifindex, id); err != nil {
+			return nil, err
+		}
+		if atomic.LoadUint32(&slot.InnerIp) == InnerIPReserved {
+			current := w.index[int(slot.Ifindex)]
+			if current != nil {
+				for _, kind := range []PortKind{PortKindTap, PortKindVeth} {
+					if w.markers[portMarker(w.meta.LinkOwner, id, kind)] == current {
+						mode = kind
+					}
+				}
+			}
+		}
+	}
+	var found []slotDevice
+	for _, kind := range []PortKind{PortKindTap, PortKindVeth} {
+		var idx uint32
+		if mode == kind {
+			idx = slot.Ifindex
+		}
+		l, err := w.find(id, kind, idx, requested != nil && *requested == kind)
+		if err != nil {
+			return nil, err
+		}
+		if l == nil {
+			continue
+		}
+		key := uint32(l.Attrs().Index)
+		if key != slot.Ifindex {
+			if _, err := reverseSlot(m.IfindexToSlot, key, id); err != nil {
+				return nil, err
+			}
+		}
+		found = append(found, slotDevice{id, kind, key})
+	}
+	return found, nil
+}
+
+func (w *workerPorts) releasePlan(ctx *switchContext) (func(int) error, error) {
+	devices := make(map[int]slotDevice)
+	var pending []int
+	// Verify the entire inventory before the first reservation or delete.
+	for id := uint32(0); id < w.cfg.N_ports; id++ {
+		slot := ctx.mmapSlots.GetSlot(id)
+		ports, err := w.inspectSlot(ctx.maps, id, slot, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range ports {
+			devices[int(p.index)] = p
+			if p.index != slot.Ifindex {
+				pending = append(pending, int(p.index))
+			}
+		}
+	}
+	remove := func(idx int) error {
+		p, ok := devices[idx]
+		if !ok {
+			return nil
+		} // already absent; never delete a new occupant
+		if err := w.recheck(p.id, p.kind, idx); err != nil {
+			return fmt.Errorf("shared device changed during cleanup: %v", err)
+		}
+		return netlinkDelLinkByIndexInNs(w.ns, idx)
+	}
+	// Unpublished devices do not appear in collectPortInterfaces.
+	for _, idx := range pending {
+		if err := remove(idx); err != nil {
+			return nil, err
+		}
+		if err := ctx.maps.IfindexToSlot.Delete(uint32(idx)); err != nil && !bpf.IsKeyNotExist(err) {
+			return nil, err
+		}
+	}
+	return remove, nil
+}
+
+// SharedPort verifies the switch endpoint and its reverse entry before a
+// shared port is published, moved or opened by the TAP fd service.
+func SharedPort(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {
+	meta, cfg := sw.Metadata(), sw.Config()
+	if meta.Shared == nil || ns == nil || id >= cfg.N_ports {
+		return nil, fmt.Errorf("invalid shared port %d", id+1)
+	}
+	if err := meta.Shared.CheckWorkerNamespaces(ns); err != nil {
+		return nil, err
+	}
+	slot := sw.MmapSlots().GetSlot(id)
+	idx := atomic.LoadUint32(&slot.Ifindex)
+	if err := requireReverseSlot(sw.Maps().IfindexToSlot, idx, id); err != nil {
+		return nil, err
+	}
+	kind := SlotPortKind(slot)
+	link, err := netns.GetLinkInNs(ns, workerPortName(sw.Name(), id, kind))
+	if err != nil {
+		return nil, err
+	}
+	if uint32(link.Attrs().Index) != idx {
+		return nil, fmt.Errorf("shared port %d index changed", id+1)
+	}
+	if err := checkWorkerPort(sw.Name(), meta, cfg, id, kind, link); err != nil {
+		return nil, err
+	}
+	return link, nil
+}
+
+func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS) error {
+	if s.meta == nil || s.meta.Shared == nil {
+		return nil
+	}
+	inode, err := namespaceInode(ports)
+	if err != nil || s.meta.PortNamespace != inode {
+		return fmt.Errorf("shared port namespace changed")
+	}
+	ns, err := netnsGetByName(s.meta.SwitchNetNS)
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+	link, err := SharedPort(s, ns, id)
+	if err != nil {
+		return err
+	}
+	return checkWorkerPeer(ns, link, source, PortDeviceName(s.name, id), GetPortMAC(s.cfg.SwitchMac[:], s.cfg.PortMac[:], id))
+}

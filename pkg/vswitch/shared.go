@@ -124,28 +124,19 @@ func (s *switchContext) transitSource(id uint32, kind PortKind, gateway net.IP, 
 		}
 		return 0, nil
 	}
-	if gateway == nil {
-		return 0, nil
-	}
 	ns, err := netnsGetByName(s.meta.SwitchNetnsName())
 	if err != nil {
 		return 0, err
 	}
 	defer ns.Close()
-	if err := s.meta.Shared.CheckWorkerNamespaces(ns); err != nil {
+	link, err := SharedPort(s, ns, id)
+	if err != nil || gateway == nil {
 		return 0, err
 	}
 	if err := ns.Do(s.meta.Shared.CheckTransitIngress); err != nil {
 		return 0, err
 	}
-	name := PeerDeviceName(s.name, id)
-	if kind == PortKindTap {
-		name = TapDeviceName(s.name, id)
-	}
-	mtu, err := netlinkGetMTUInNs(ns, name)
-	if err != nil {
-		return 0, fmt.Errorf("shared Transit port %s MTU: %w", name, err)
-	}
+	mtu := link.Attrs().MTU
 	ip, err := s.meta.Shared.Resolve(gateway, transitRequiredMTU(s.cfg, mtu, options))
 	if err != nil {
 		return 0, err

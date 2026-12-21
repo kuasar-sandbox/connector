@@ -281,6 +281,15 @@ func createMgmtPlanes(cfg *Config, switchNs *netns.NetNS, objects *bpf.Objects, 
 		}
 		if cs.linkOwner == nil {
 			cs.mgmtIfindexes = append(cs.mgmtIfindexes, mgmtIfindex)
+		} else {
+			link, err := netns.GetLinkInNs(switchNs, mgmtName)
+			if err == nil {
+				err = recordWorkerLink(objects.Maps.Metadata, link, mgmtNs)
+			}
+			if err != nil {
+				mgmtNs.Close()
+				return nil, err
+			}
 		}
 
 		// Attach TC ingress to mgmt port (ARP proxy + DNAT for responses)
@@ -669,6 +678,11 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 		if err != nil {
 			return fmt.Errorf("get block anchor device: %w", err)
 		}
+		if shared != nil {
+			if err := recordWorkerLink(objects.Maps.Metadata, link, nil); err != nil {
+				return err
+			}
+		}
 		if err := netlinkAddClsactWithBlock(link.Attrs().Index, PortIngressBlockID); err != nil {
 			return fmt.Errorf("add clsact with block: %w", err)
 		}
@@ -952,7 +966,7 @@ func (cs *cleanupState) cleanup(cfg *Config, switchNs *netns.NetNS, objects *bpf
 
 	// Tagged links may exist even if setup failed before returning an index.
 	if cs.linkOwner != nil && cs.mapsPinned {
-		if err := removeWorkerLinks(switchNs, cs.linkOwner, len(cfg.MgmtExtracts)); err != nil {
+		if err := removeWorkerLinks(switchNs, cfg.Name, cs.linkOwner, len(cfg.MgmtExtracts)); err != nil {
 			fmt.Fprintf(os.Stderr, "[cleanup] keep shared switch pins for retry: %v\n", err)
 			objects.Close()
 			return

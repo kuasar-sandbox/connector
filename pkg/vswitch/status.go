@@ -60,13 +60,12 @@ func (s *switchContext) Status() (*StatusOutput, error) {
 
 	// Check conditions in switch namespace
 	switchNetNSName := meta.SwitchNetnsName()
-	transitDevName := meta.TransitDevName()
 
 	if switchNetNSName != "" {
 		switchNs, err := netnsGetByName(switchNetNSName)
 		if err == nil {
 			defer switchNs.Close()
-			conditions, err := checkConditions(s.name, cfg, meta, switchNs, transitDevName, s.mmapSlots)
+			conditions, err := checkConditions(s.name, cfg, meta, switchNs, s.maps, s.mmapSlots)
 			if err != nil {
 				return nil, fmt.Errorf("check conditions: %w", err)
 			}
@@ -198,7 +197,7 @@ func checkSharedTransit(meta *SwitchMetadata, cfg *SwitchConfig, slots *MmappedS
 // checkConditions performs all health checks in the switch namespace.
 // All netlink operations are done inside a single netnsDoFn call: one LinkList
 // builds nsIfindexMap, then all check functions use it — avoiding per-port netlink queries.
-func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata, switchNs *netns.NetNS, transitDev string, mmapSlots *MmappedSlots) ([]Condition, error) {
+func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata, switchNs *netns.NetNS, maps *Maps, mmapSlots *MmappedSlots) ([]Condition, error) {
 	var portCond, mgmtCond, transitCond Condition
 	var nsIfindexMap map[int]netlink.Link
 
@@ -248,6 +247,19 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	}
 
 	if meta.Shared != nil {
+		if portCond.Status == ConditionTrue {
+			for _, p := range portsToCheck {
+				slot := mmapSlots.GetSlot(p.slotID)
+				if err := checkWorkerPort(switchName, meta, cfg, p.slotID, SlotPortKind(slot), nsIfindexMap[p.portIfindex]); err != nil {
+					portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "PortIdentityConflict", Message: err.Error()}
+					break
+				}
+				if err := requireReverseSlot(maps.IfindexToSlot, uint32(p.portIfindex), p.slotID); err != nil {
+					portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "PortMappingUnavailable", Message: err.Error()}
+					break
+				}
+			}
+		}
 		if err := checkSharedTransit(meta, cfg, mmapSlots, nsIfindexMap); err != nil {
 			transitCond = Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: "SharedTransitUnavailable", Message: err.Error()}
 		}

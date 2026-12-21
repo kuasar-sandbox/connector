@@ -10,7 +10,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/cilium/ebpf"
+
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
+	"github.com/kuasar-sandbox/connector/pkg/netlink"
 )
 
 func skipIfNotRoot(t *testing.T) {
@@ -431,4 +434,55 @@ func TestMmappedSlotsMapConsistency(t *testing.T) {
 
 	// Cleanup
 	mmapSlots.TryRelease(0, 0x0a000001)
+}
+
+// The API can exit after updating the Slot, leaving the original persistent
+// TAP in place. A real one-entry map forces the first insertion to fail.
+func TestProvisionReverseIndexRetry(t *testing.T) {
+	skipIfNotRoot(t)
+	defer resetDeps()
+	reverse, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 4, MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reverse.Close()
+	const idx = uint32(25)
+	sw := newProvisionTestSwitch("sw", []uint32{InnerIPReserved})
+	mockProvisionDeps(sw, nil, nil)
+	netlinkGetLinkIndexInNs = func(netlink.NetNS, string) (int, error) { return int(idx), nil }
+	provision := func(want uint32) {
+		t.Helper()
+		sw.maps.IfindexToSlot, err = reverse.Clone()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ProvisionPorts("sw", ProvisionOptions{Mode: PortKindTap, Port: 1})
+		if (err == nil) != (want == InnerIPFree) || sw.mmapSlots.GetInnerIP(0) != want || sw.mmapSlots.GetSlot(0).Ifindex != idx || SlotPortKind(sw.mmapSlots.GetSlot(0)) != PortKindTap {
+			t.Fatalf("expected %#x, got %+v, err=%v", want, sw.mmapSlots.GetSlot(0), err)
+		}
+	}
+	if err := reverse.Put(uint32(99), uint32(2)); err != nil {
+		t.Fatal(err)
+	}
+	provision(InnerIPReserved)
+	if err := requireReverseSlot(reverse, idx, 0); err == nil {
+		t.Fatal("missing mapping accepted")
+	}
+	if err := reverse.Delete(uint32(99)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reverse.Put(idx, uint32(2)); err != nil {
+		t.Fatal(err)
+	}
+	provision(InnerIPReserved)
+	if err := requireReverseSlot(reverse, idx, 2); err != nil {
+		t.Fatal("conflicting entry was overwritten", err)
+	}
+	if err := reverse.Delete(idx); err != nil {
+		t.Fatal(err)
+	}
+	provision(InnerIPFree)
+	if err := requireReverseSlot(reverse, idx, 0); err != nil {
+		t.Fatal(err)
+	}
 }

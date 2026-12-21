@@ -10,6 +10,7 @@ import (
 	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
+	nl "github.com/vishvananda/netlink"
 )
 
 // mockStopSwitch sets up common mocks for stop tests with configurable slot state.
@@ -154,17 +155,23 @@ func TestSharedStopVerifiesBothNamespacesBeforeDeletion(t *testing.T) {
 		t.Fatal("accepted a different owner")
 	}
 	b.Namespace = stat.Ino
-	if _, err := ReleasePorts("sw", ReleaseOptions{}); err != nil || deletes != 1 {
-		t.Fatalf("release: %v (%d)", err, deletes)
+	// Namespace identity alone no longer permits an unmarked port delete.
+	if _, err := ReleasePorts("sw", ReleaseOptions{}); err == nil || deletes != 0 || slots.GetSlot(0).Ifindex != 100 {
+		t.Fatalf("accepted an unmarked port: %v (%d)", err, deletes)
+	}
+	// Simulate completed port release and check the second namespace lookup.
+	slots.UpdateSlotFields(0, func(slot *SlotItem) { slot.Ifindex = 0 })
+	if !slots.TryReserve(0, InnerIPFree) {
+		t.Fatal("port was not free")
 	}
 	// A different handle can be returned between the two stop phases.
 	b.PeerNamespace++
-	if err := StopReleased("sw"); err == nil || deletes != 1 || slots.GetSlot(0).MgmtCidrs0.Ifindex != 200 {
+	if err := StopReleased("sw"); err == nil || deletes != 0 || slots.GetSlot(0).MgmtCidrs0.Ifindex != 200 {
 		t.Fatalf("finalized a replaced namespace: %v (%d)", err, deletes)
 	}
 	b.PeerNamespace--
-	if err := StopReleased("sw"); err != nil || deletes != 4 {
-		t.Fatalf("finalize: %v (%d)", err, deletes)
+	if err := StopReleased("sw"); err == nil || deletes != 0 || slots.GetSlot(0).MgmtCidrs0.Ifindex != 200 {
+		t.Fatalf("finalized a shared switch with no link owner: %v (%d)", err, deletes)
 	}
 }
 
@@ -919,5 +926,38 @@ func TestStopReleased_MgmtDeleteError(t *testing.T) {
 	}
 	if !containsSubstring(err.Error(), "delete mgmt veth ifindex") {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestSharedAnchorBeforeAndAfterActivation(t *testing.T) {
+	defer resetDeps()
+	ns := &netns.NetNS{}
+	meta := &SwitchMetadata{Shared: &uplink.Binding{Activating: true}, LinkOwner: []byte{2, 1, 2, 3, 4, 5}}
+	anchor := &nl.Dummy{LinkAttrs: nl.LinkAttrs{Name: "sw-dummy", Index: 7, HardwareAddr: []byte{2, 3, 4, 5, 6, 7}}}
+	netnsGetLinkInNs = func(_ *netns.NetNS, name string) (nl.Link, error) {
+		if name != anchor.Name {
+			t.Fatal(name)
+		}
+		return anchor, nil
+	}
+	check := func() error { return meta.checkWorkerLinks(ns, "sw", &SwitchConfig{}, false) }
+	if err := check(); err != nil {
+		t.Fatal("unrelated name before LinkAdd blocked rollback", err)
+	}
+	meta.Shared.Activating = false
+	if err := check(); err == nil {
+		t.Fatal("legacy activation accepted a different MAC")
+	}
+	anchor.HardwareAddr = meta.LinkOwner
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	meta.WorkerLinks = []workerLink{{Index: 9}}
+	if err := check(); err == nil {
+		t.Fatal("accepted a replacement with the planned MAC")
+	}
+	anchor.Index = 9
+	if err := check(); err != nil {
+		t.Fatal(err)
 	}
 }

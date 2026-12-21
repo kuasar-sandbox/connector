@@ -648,7 +648,7 @@ func TestCheckConditionsAllReady(t *testing.T) {
 		slot.TransitIfindex = uint32(state.getIfindex("eth0"))
 	}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "eth0", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() unexpected error: %v", err)
 	}
@@ -709,7 +709,7 @@ func TestCheckConditionsPartialFailure(t *testing.T) {
 		slot.TransitIfindex = 888 // non-existent (eth0 missing)
 	}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "eth0", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() unexpected error: %v", err)
 	}
@@ -747,7 +747,7 @@ func TestCheckConditionsNoMgmt(t *testing.T) {
 	defer mmapSlots.Close()
 	mmapSlots.GetSlot(0).Ifindex = uint32(state.getIfindex("sw-n1"))
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() unexpected error: %v", err)
 	}
@@ -787,7 +787,7 @@ func TestCheckConditionsNoTransit(t *testing.T) {
 		Ifindex: uint32(state.getIfindex("sw-m0")),
 	}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() unexpected error: %v", err)
 	}
@@ -912,7 +912,7 @@ func TestCheckConditionsWithReserved(t *testing.T) {
 	cfg := &SwitchConfig{N_ports: 4}
 	meta := &SwitchMetadata{}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() unexpected error: %v", err)
 	}
@@ -963,7 +963,7 @@ func TestCheckConditionsNoReservedConditionWhenZero(t *testing.T) {
 	cfg := &SwitchConfig{N_ports: 1}
 	meta := &SwitchMetadata{}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() unexpected error: %v", err)
 	}
@@ -1018,7 +1018,7 @@ func TestCheckConditionsLinkListDumpInterrupted(t *testing.T) {
 	cfg := &SwitchConfig{N_ports: 2}
 	meta := &SwitchMetadata{}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() should not return error for ErrDumpInterrupted, got: %v", err)
 	}
@@ -1052,7 +1052,7 @@ func TestCheckConditionsLinkListError(t *testing.T) {
 	cfg := &SwitchConfig{N_ports: 2}
 	meta := &SwitchMetadata{}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", nil)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, nil)
 	if err == nil {
 		t.Fatal("expected error from checkConditions when LinkList fails, got nil")
 	}
@@ -1074,7 +1074,7 @@ func TestCheckConditionsNetnsDoFnError(t *testing.T) {
 	cfg := &SwitchConfig{N_ports: 1}
 	meta := &SwitchMetadata{}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", nil)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, nil)
 	if err == nil {
 		t.Fatal("expected error from checkConditions when netnsDoFn fails, got nil")
 	}
@@ -1202,7 +1202,7 @@ func TestCheckConditionsSlotReadBeforeLinkList(t *testing.T) {
 	cfg := &SwitchConfig{N_ports: 4}
 	meta := &SwitchMetadata{}
 
-	conditions, err := checkConditions("sw", cfg, meta, nil, "", mmapSlots)
+	conditions, err := checkConditions("sw", cfg, meta, nil, nil, mmapSlots)
 	if err != nil {
 		t.Fatalf("checkConditions() unexpected error: %v", err)
 	}
