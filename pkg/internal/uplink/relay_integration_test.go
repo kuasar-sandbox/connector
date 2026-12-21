@@ -495,6 +495,23 @@ func testGuardianRelease(t *testing.T, ns *netns.NetNS) {
 		} else if err := b.Remove(); err != nil {
 			t.Fatal(err)
 		}
+		if round == 2 {
+			// A different device can reuse the TAP's index before a repeated Stop.
+			dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "reuse-index", Index: b.Tap.Index}}
+			if err := netlink.LinkAdd(dummy); err != nil {
+				t.Fatal(err)
+			}
+			defer netlink.LinkDel(dummy)
+			for range 2 {
+				if err := b.Remove(); err != nil {
+					t.Fatal(err)
+				}
+				l, err := netlink.LinkByIndex(b.Tap.Index)
+				if err != nil || l.Attrs().Name != "reuse-index" {
+					t.Fatalf("replacement changed: %v, %v", l, err)
+				}
+			}
+		}
 		// No sleeps or lease retries are allowed between rounds.
 		sock, err := net.ListenPacket("udp4", "198.18.0.1:60102")
 		if err != nil {

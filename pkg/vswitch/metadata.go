@@ -151,7 +151,7 @@ func LoadMetadata(metadataMap BPFMap) (*SwitchMetadata, error) {
 	var meta SwitchMetadata
 	if err := json.Unmarshal(trimmed, &meta); err != nil {
 		shared := sharedMetadata{SwitchMetadata: &SwitchMetadata{}}
-		if json.Unmarshal(trimmed, &shared) != nil || shared.Binding == nil || shared.Binding.Main.Name == "" || shared.Binding.Host.Name == "" || shared.Binding.Filter == 0 {
+		if json.Unmarshal(trimmed, &shared) != nil || shared.Binding == nil || shared.Binding.Main.Name == "" || shared.Binding.Host.Name == "" || (shared.Binding.Filter == 0 && !shared.Binding.Activating) {
 			return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
 		}
 		meta = *shared.SwitchMetadata

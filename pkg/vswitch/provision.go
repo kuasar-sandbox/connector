@@ -270,6 +270,12 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	var transitIfindex int
 	var transitIP uint32
 	if b := meta.Shared; b != nil {
+		if b.Activating {
+			return nil, fmt.Errorf("shared Transit activation incomplete")
+		}
+		if err := switchNs.Do(b.CheckTransitIngress); err != nil {
+			return nil, err
+		}
 		if err := b.Check(); err != nil {
 			return nil, err
 		}

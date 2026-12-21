@@ -2,6 +2,7 @@ package vswitch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -707,7 +708,15 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	var transitDevIP string
 	if shared != nil {
 		transitDevIP, err = activateShared(cfg, switchNs, objects, shared)
-		cs.sharedCommitted = err == nil
+		// Keep the original metadata pinned if activation rollback needs
+		// another Stop. Never discard the only proof of TC ownership.
+		cs.sharedCommitted = true
+		if err != nil {
+			if cleanupErr := shared.Remove(); cleanupErr != nil {
+				objects.Close()
+				return nil, errors.Join(err, cleanupErr)
+			}
+		}
 	} else {
 		transitDevIP, err = configureTransitDevice(cfg, switchNs, objects, cs)
 	}
@@ -806,6 +815,9 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 		mismatches = append(mismatches, "transit_dev_mode")
 	}
 	if b := existingMeta.Shared; b != nil {
+		if b.Activating {
+			return errors.New("shared Transit activation incomplete, stop and recreate switch")
+		}
 		if err := b.Check(); err != nil {
 			return fmt.Errorf("shared transit unavailable, stop and recreate switch: %w", err)
 		}

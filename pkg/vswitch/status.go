@@ -129,18 +129,24 @@ func buildPortsToCheck(numPorts uint32, mmapSlots *MmappedSlots) ([]portCheck, m
 
 // The send path checks the actual FIB result for every packet. Report
 // affected ports without disabling other gateways on the same uplink.
-func checkSharedTransit(meta *SwitchMetadata, count uint32, slots *MmappedSlots) error {
+func checkSharedTransit(meta *SwitchMetadata, cfg *SwitchConfig, slots *MmappedSlots, links map[int]netlink.Link) error {
 	b := meta.Shared
+	if b.Activating {
+		return errors.New("incomplete shared Transit activation")
+	}
 	if err := b.Check(); err != nil {
 		return err
 	}
 	if slots == nil {
 		return nil
 	}
-	type path struct{ src, gw uint32 }
+	type path struct {
+		src, gw  uint32
+		required int
+	}
 	checked := map[path]error{}
 	var failures []string
-	for i := uint32(0); i < count; i++ {
+	for i := uint32(0); i < cfg.N_ports; i++ {
 		slot := slots.GetSlot(i)
 		if atomic.LoadUint32(&slot.Flags)&PortFUp == 0 {
 			continue
@@ -150,17 +156,27 @@ func checkSharedTransit(meta *SwitchMetadata, count uint32, slots *MmappedSlots)
 			continue
 		}
 		generation := atomic.LoadUint32(&slot.Generation)
-		key := path{atomic.LoadUint32(&slot.TransitIp), atomic.LoadUint32(&slot.TransitGatewayIp)}
+		key := path{src: atomic.LoadUint32(&slot.TransitIp), gw: atomic.LoadUint32(&slot.TransitGatewayIp)}
 		if key.gw == 0 {
 			continue
 		}
+		idx := atomic.LoadUint32(&slot.Ifindex)
+		port := links[int(idx)]
+		if port == nil {
+			// The independent port condition reports missing devices.
+			continue
+		}
+		options := slot.GeneveOptsLen
+		key.required = transitRequiredMTU(cfg, port.Attrs().MTU,
+			int(geneveTotalOptionsLen(geneveLocatorFromConfig(cfg), options)))
 		if _, ok := checked[key]; !ok {
-			checked[key] = b.CheckRoute(bpf.Uint32ToIP(key.src), bpf.Uint32ToIP(key.gw), 0)
+			checked[key] = b.CheckPublishedRoute(bpf.Uint32ToIP(key.src), bpf.Uint32ToIP(key.gw), key.required)
 		}
 		if err := checked[key]; err != nil {
 			// A detach or deferred publication may race the FIB lookup.
 			// Never report an obsolete path against the new attachment.
 			if slots.GetInnerIP(i) != ip || atomic.LoadUint32(&slot.Generation) != generation ||
+				atomic.LoadUint32(&slot.Ifindex) != idx || slot.GeneveOptsLen != options ||
 				atomic.LoadUint32(&slot.TransitIp) != key.src || atomic.LoadUint32(&slot.TransitGatewayIp) != key.gw ||
 				atomic.LoadUint32(&slot.Flags)&PortFUp == 0 {
 				continue
@@ -179,6 +195,7 @@ func checkSharedTransit(meta *SwitchMetadata, count uint32, slots *MmappedSlots)
 // builds nsIfindexMap, then all check functions use it — avoiding per-port netlink queries.
 func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata, switchNs *netns.NetNS, transitDev string, mmapSlots *MmappedSlots) ([]Condition, error) {
 	var portCond, mgmtCond, transitCond Condition
+	var nsIfindexMap map[int]netlink.Link
 
 	// Read slot states BEFORE LinkList to avoid race with provisioning.
 	// Provisioning order: create device → CAS(Reserved→Free).
@@ -202,7 +219,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 			return err
 		}
 		// err == ErrDumpInterrupted: use partial links and continue
-		nsIfindexMap := make(map[int]netlink.Link, len(links))
+		nsIfindexMap = make(map[int]netlink.Link, len(links))
 		for _, l := range links {
 			nsIfindexMap[l.Attrs().Index] = l
 		}
@@ -214,6 +231,11 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 		}
 		if hasTransit {
 			transitCond = checkTransitDevice(transitIfindexes, nsIfindexMap)
+			if b := meta.Shared; b != nil {
+				if err := b.CheckTransitIngress(); err != nil {
+					transitCond = Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: "SharedTransitUnavailable", Message: err.Error()}
+				}
+			}
 		}
 		return nil
 	}); err != nil {
@@ -221,7 +243,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	}
 
 	if meta.Shared != nil {
-		if err := checkSharedTransit(meta, cfg.N_ports, mmapSlots); err != nil {
+		if err := checkSharedTransit(meta, cfg, mmapSlots, nsIfindexMap); err != nil {
 			transitCond = Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: "SharedTransitUnavailable", Message: err.Error()}
 		}
 	}

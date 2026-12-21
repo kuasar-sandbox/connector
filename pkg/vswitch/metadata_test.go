@@ -8,6 +8,7 @@ import (
 	"github.com/cilium/ebpf"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 )
 
 // mockMetadataMap stores data written via Update and returns it on Lookup.
@@ -68,6 +69,34 @@ func TestSaveAndLoadMetadataRoundTrip(t *testing.T) {
 	}
 	if len(loaded.MgmtExtracts) != 1 || loaded.MgmtExtracts[0].ServiceRoutes[0] != "192.168.0.0/16" {
 		t.Errorf("MgmtExtracts mismatch: %+v", loaded.MgmtExtracts)
+	}
+}
+
+func TestSharedActivationRecord(t *testing.T) {
+	m := &mockMetadataMap{}
+	b := &uplink.Binding{
+		Activating: true, Main: uplink.Device{Name: "pub0", Index: 2},
+		Host: uplink.Device{Name: "ch123", Index: 3}, Private: uplink.Device{Name: "cp123", Index: 4},
+	}
+	for stage := range 4 {
+		switch stage {
+		case 1:
+			b.Filter, b.FilterPriority, b.TransitIngress = 7, 2, 13
+		case 2:
+			b.Persistent = true
+		case 3:
+			b.Activating = false
+		}
+		if err := SaveMetadata(m, &SwitchMetadata{Shared: b}); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := LoadMetadata(m)
+		if err != nil || meta.Shared == nil || meta.Shared.Activating != b.Activating ||
+			meta.Shared.Persistent != b.Persistent || meta.Shared.Filter != b.Filter ||
+			meta.Shared.FilterPriority != b.FilterPriority || meta.Shared.TransitIngress != b.TransitIngress ||
+			meta.Shared.Host != b.Host || meta.Shared.Private != b.Private || meta.TransitDev != "" {
+			t.Fatalf("stage %d: lost recovery identity: %+v %v", stage, meta, err)
+		}
 	}
 }
 
