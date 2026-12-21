@@ -27,9 +27,22 @@ type sharedGateways struct {
 	paths   map[string]poolPath
 	pools   map[string]*uplink.Relay
 	all     []*uplink.Relay
+	pending *uplink.Binding
 	state   string
 	journal *sharedJournal
 	owners  uplink.FragmentOwners
+}
+
+func (s *sharedGateways) record(bindings []*uplink.Binding) error {
+	if s.journal != nil {
+		return s.journal.save(bindings)
+	}
+	// Keep the existing shared.json array readable across process restarts.
+	raw, err := json.Marshal(bindings)
+	if err != nil {
+		return err
+	}
+	return writeOutput(s.state, raw)
 }
 
 func (s *sharedGateways) close() error {
@@ -41,12 +54,17 @@ func (s *sharedGateways) close() error {
 		return s.journal.cleanup()
 	}
 	var errs []error
+	if s.pending != nil {
+		if err := s.pending.Remove(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, r := range s.all {
 		if err := r.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) == 0 && len(s.all) != 0 {
+	if len(errs) == 0 && (len(s.all) != 0 || s.pending != nil) {
 		if err := os.Remove(s.state); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
@@ -85,14 +103,28 @@ func sharedSetup(c *Config, journal *sharedJournal) (*sharedGateways, error) {
 		if journal != nil {
 			return nil, errors.New("unexpected runtime-only shared state, recover before deployment")
 		}
-		var stale []uplink.Binding
+		var stale []*uplink.Binding
 		if err = json.Unmarshal(raw, &stale); err != nil {
 			return nil, err
 		}
 		for _, b := range stale {
-			if err = b.Remove(); err != nil {
+			if b == nil {
+				return nil, errors.New("invalid runtime gateway binding")
+			}
+			current, err := uplink.InspectForCleanup(b.Main.Name)
+			if err != nil {
 				return nil, err
 			}
+			saved, err := identify(b)
+			if err != nil {
+				return nil, err
+			}
+			if owner, err := identify(current); err != nil || owner != saved {
+				return nil, fmt.Errorf("runtime gateway %s identity changed", b.Main.Name)
+			}
+		}
+		if err = cleanBindings(stale); err != nil {
+			return nil, err
 		}
 		if err = os.Remove(s.state); err != nil {
 			return nil, err
@@ -106,11 +138,9 @@ func sharedSetup(c *Config, journal *sharedJournal) (*sharedGateways, error) {
 			continue
 		}
 		ports := genevePorts(c, i.Name)
-		usesPool := poolUses(c, i.Name)
-		if len(ports) == 0 && !usesPool {
-			_ = s.close()
-			return nil, fmt.Errorf("unused shared uplink %s", i.Name)
-		}
+		// Migrating the last Pool leaves an admitted, idle exit. Match
+		// reload on cold start. outside reserves sockets only for live Pools.
+		usesPool := len(ports) == 0 || poolUses(c, i.Name)
 		var first *uplink.Binding
 		for _, pool := range []bool{false, true} {
 			if (pool && !usesPool) || (!pool && len(ports) == 0) {
@@ -141,36 +171,21 @@ func sharedSetup(c *Config, journal *sharedJournal) (*sharedGateways, error) {
 			}
 			b.Pool = pool
 			bindings = append(bindings, b)
-			var record func() error
-			if journal != nil {
-				record = func() error { return journal.save(bindings) }
-			}
+			s.pending = b
+			record := func() error { return s.record(bindings) }
 			if err = b.CreateGatewayPair(record); err != nil {
 				return nil, errors.Join(err, s.close())
 			}
-			r, err := b.OpenRecorded(genevePorts(c, i.Name), record)
+			r, err := b.OpenRecorded(ports, record)
 			if err != nil {
-				if journal == nil {
-					err = errors.Join(err, b.Remove())
-				}
 				return nil, errors.Join(err, s.close())
 			}
 			s.all = append(s.all, r)
+			s.pending = nil
 			if pool {
 				s.pools[i.Name] = r
 			} else {
 				s.links[i.Name] = r
-			}
-			if journal != nil {
-				continue
-			}
-			raw, err = json.Marshal(bindings)
-			if err == nil {
-				err = writeOutput(s.state, raw)
-			}
-			if err != nil {
-				_ = s.close()
-				return nil, err
 			}
 		}
 	}

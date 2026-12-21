@@ -50,10 +50,16 @@ func identify(b *uplink.Binding) (sharedIdentity, error) {
 	return sharedIdentity{b.Namespace, b.Main, b.Addresses[0]}, nil
 }
 
-func inspectOwners(names []string) ([]sharedIdentity, error) {
+func inspectOwners(names []string, cleanup bool) ([]sharedIdentity, error) {
 	var owners []sharedIdentity
 	for _, name := range names {
-		b, err := uplink.Inspect(name, nil)
+		var b *uplink.Binding
+		var err error
+		if cleanup {
+			b, err = uplink.InspectForCleanup(name)
+		} else {
+			b, err = uplink.Inspect(name, nil)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -137,7 +143,7 @@ func (j *sharedJournal) verify(c *Config) error {
 	if c != nil && (j.Name != c.Name || j.RuntimeDir != c.RuntimeDir || !slices.Equal(names, c.SharedInterfaces())) {
 		return errors.New("shared gateway deployment changed, prepare a new generation")
 	}
-	current, err := inspectOwners(names)
+	current, err := inspectOwners(names, c == nil)
 	if err != nil {
 		return err
 	}
@@ -167,7 +173,7 @@ func PrepareShared(c *Config, path string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	owners, err := inspectOwners(c.SharedInterfaces())
+	owners, err := inspectOwners(c.SharedInterfaces(), false)
 	if err != nil {
 		return err
 	}
@@ -193,16 +199,29 @@ func (j *sharedJournal) cleanup() error {
 	if err := j.verify(nil); err != nil {
 		return err
 	}
-	// Preflight all identities before touching the first binding.
 	for _, b := range j.Bindings {
 		if b == nil || !j.owns(b) {
 			return errors.New("shared gateway binding owner mismatch")
 		}
+		if b.Filter != 0 && b.FilterPriority == 0 {
+			return errors.New("missing gateway filter priority in deployment journal")
+		}
+	}
+	if err := cleanBindings(j.Bindings); err != nil {
+		return err
+	}
+	return j.save(nil)
+}
+
+// Preflight every identity before touching the first binding. Both the
+// deployment journal and standalone runtime records use this sequence.
+func cleanBindings(bindings []*uplink.Binding) error {
+	for _, b := range bindings {
 		if err := b.VerifyRecovery(); err != nil {
 			return err
 		}
 	}
-	for _, b := range j.Bindings {
+	for _, b := range bindings {
 		if b.Host.Index != 0 {
 			if err := b.Remove(); err != nil {
 				return err
@@ -212,7 +231,7 @@ func (j *sharedJournal) cleanup() error {
 			return err
 		}
 	}
-	return j.save(nil)
+	return nil
 }
 
 // RecoverShared uses only the retained journal. No policy files or runtime

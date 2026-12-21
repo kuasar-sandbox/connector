@@ -62,6 +62,16 @@ func namespace() (uint64, error) {
 }
 
 func Inspect(name string, fixed *net.IPNet) (*Binding, error) {
+	return inspect(name, fixed, true)
+}
+
+// InspectForCleanup checks identity without requiring a provider to bring
+// its device back up. Admission must continue to use Inspect.
+func InspectForCleanup(name string) (*Binding, error) {
+	return inspect(name, nil, false)
+}
+
+func inspect(name string, fixed *net.IPNet, requireUp bool) (*Binding, error) {
 	ns, err := namespace()
 	if err != nil {
 		return nil, err
@@ -71,7 +81,7 @@ func Inspect(name string, fixed *net.IPNet) (*Binding, error) {
 		return nil, fmt.Errorf("shared uplink %s: %w", name, err)
 	}
 	a := link.Attrs()
-	if a.Flags&net.FlagUp == 0 || len(a.HardwareAddr) != 6 || a.Flags&net.FlagLoopback != 0 {
+	if (requireUp && a.Flags&net.FlagUp == 0) || len(a.HardwareAddr) != 6 || a.Flags&net.FlagLoopback != 0 {
 		return nil, fmt.Errorf("shared uplink %s requires an UP Ethernet interface", name)
 	}
 	addresses, err := netlink.AddrList(link, netlink.FAMILY_V4)
@@ -95,6 +105,17 @@ func Inspect(name string, fixed *net.IPNet) (*Binding, error) {
 		return nil, fmt.Errorf("shared uplink %s lacks required IPv4 address (%v)", name, fixed)
 	}
 	return b, nil
+}
+
+// LinkState samples the borrowed device, never its private receiver.
+// An unconfirmed device is unavailable even if its old name is UP.
+func (b *Binding) LinkState() (up, carrier bool) {
+	main, err := b.Main.lookup()
+	if err != nil {
+		return false, false
+	}
+	a := main.Attrs()
+	return a.Flags&net.FlagUp != 0, a.RawFlags&unix.IFF_LOWER_UP != 0
 }
 
 func (b *Binding) MTU() (int, error) {
@@ -565,7 +586,9 @@ func (b *Binding) VerifyRecovery() error {
 	if b.Host.Index <= 0 || b.Private.Index <= 0 || b.Host.Index == b.Private.Index || b.Main.Index == b.Host.Index || b.Main.Index == b.Private.Index {
 		return errors.New("invalid recorded gateway indexes")
 	}
-	if b.Filter != 0 && (b.FilterPriority == 0 || b.FilterPriority > maxFilterPriority) {
+	// Standalone runtime records predate priority recording. The deployment
+	// journal additionally requires a nonzero priority for every filter.
+	if b.Filter != 0 && b.FilterPriority > maxFilterPriority {
 		return errors.New("invalid recorded gateway filter priority")
 	}
 	if _, err := b.cleanupFilter(); err != nil {
