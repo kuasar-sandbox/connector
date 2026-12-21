@@ -1,18 +1,52 @@
-From 02686b8f4fc549a97e5601bcb5614c56eb1affdb Mon Sep 17 00:00:00 2001
+From f23d42d3801b00345f4312dff896df21021bb3c9 Mon Sep 17 00:00:00 2001
 From: Chen Xiaohui <graych@gmail.com>
 Date: Mon, 21 Dec 2026 14:28:51 +0800
 Subject: [PATCH] nat44-ed: return path feedback and quoted GRE translation
 
 ---
- src/plugins/nat/nat44-ed/nat44_ed.c         | 70 ++++++++++++---------
- src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 37 ++++++++++-
- 2 files changed, 76 insertions(+), 31 deletions(-)
+ src/plugins/nat/nat44-ed/nat44_ed.c         | 92 ++++++++++++---------
+ src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 37 ++++++++-
+ 2 files changed, 87 insertions(+), 42 deletions(-)
 
 diff --git a/src/plugins/nat/nat44-ed/nat44_ed.c b/src/plugins/nat/nat44-ed/nat44_ed.c
-index b4f1796..de9ef47 100644
+index b4f1796..19c970e 100644
 --- a/src/plugins/nat/nat44-ed/nat44_ed.c
 +++ b/src/plugins/nat/nat44-ed/nat44_ed.c
-@@ -4017,6 +4017,18 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+@@ -3988,17 +3988,22 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+ 	}
+       else
+ 	{
+-	  ip_csum_t sum = ip_incremental_checksum (
+-	    0, icmp,
+-	    clib_net_to_host_u16 (ip->length) - ip4_header_bytes (ip));
+-	  sum = (u16) ~ip_csum_fold (sum);
+-	  if (sum != 0)
+-	    {
+-	      return NAT_ED_TRNSL_ERR_INVALID_CSUM;
+-	    }
+-
+-	  // errors are not fragmented
+-	  ip4_header_t *inner_ip = (ip4_header_t *) (echo + 1);
++          /* Reassembled errors may span several buffers. Check exactly the
++           * declared ICMP payload, including an odd last byte, in the chain. */
++          u32 ip_bytes = ip4_header_bytes (ip);
++          u32 packet_bytes = clib_net_to_host_u16 (ip->length);
++          ip4_header_t *inner_ip = (ip4_header_t *) (echo + 1);
++          if (packet_bytes < ip_bytes + 8 + sizeof (*inner_ip) ||
++              !it_fits (vm, b, inner_ip, sizeof (*inner_ip)))
++            return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
++          u32 icmp_bytes = packet_bytes - ip_bytes;
++          if (ip_calculate_l4_checksum (vm, b, 0, icmp_bytes, (u8 *) ip,
++                                        ip_bytes, 0) != 0)
++            return NAT_ED_TRNSL_ERR_INVALID_CSUM;
++          u32 inner_bytes = ip4_header_bytes (inner_ip);
++          if (inner_bytes < sizeof (*inner_ip) || icmp_bytes < 8 + inner_bytes + 8 ||
++              !it_fits (vm, b, inner_ip, inner_bytes + 8))
++            return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
+ 
+ 	  if (!ip4_header_checksum_is_valid (inner_ip))
+ 	    {
+@@ -4017,6 +4022,18 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
  
  	  switch (inner_proto)
  	    {
@@ -31,7 +65,7 @@ index b4f1796..de9ef47 100644
  	    case IP_PROTOCOL_UDP:
  	      udp = (udp_header_t *) (inner_ip + 1);
  	      if (!it_fits (vm, b, udp, sizeof (*udp)))
-@@ -4086,36 +4098,34 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+@@ -4086,36 +4103,29 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
                break;
              }
  	    case IP_PROTOCOL_ICMP:
@@ -69,10 +103,6 @@ index b4f1796..de9ef47 100644
 +                icmp46_header_t *inner_icmp = ip4_next_header (inner_ip);
 +                nat_icmp_echo_header_t *inner_echo =
 +                  (nat_icmp_echo_header_t *) (inner_icmp + 1);
-+                u32 outer_length = clib_net_to_host_u16 (ip->length);
-+                if (outer_length < (u32) ((u8 *) (inner_echo + 1) - (u8 *) ip) ||
-+                    !it_fits (vm, b, inner_echo, sizeof (*inner_echo)))
-+                  return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
 +                nat_6t_flow_ip4_translate (sm, b, inner_ip, f, inner_proto,
 +                                          1 /* is_icmp_inner_ip4 */, 0);
 +                if ((f->ops & NAT_FLOW_OP_ICMP_ID_REWRITE) &&
@@ -86,11 +116,10 @@ index b4f1796..de9ef47 100644
 +                    inner_echo->identifier = f->rewrite.icmp_id;
 +                    inner_icmp->checksum = ip_csum_fold (inner_sum);
 +                  }
-+                /* Cover the actual quote, including both changed checksums.
-+                 * The original datagram can be much longer than this error. */
++                /* Include the entire quote, even across buffer boundaries. */
 +                icmp->checksum = 0;
-+                icmp->checksum = ~ip_csum_fold (ip_incremental_checksum (
-+                  0, icmp, outer_length - ip4_header_bytes (ip)));
++                icmp->checksum = ip_calculate_l4_checksum (
++                  vm, b, 0, icmp_bytes, (u8 *) ip, ip_bytes, 0);
 +                break;
 +              }
  	    default:

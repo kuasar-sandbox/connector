@@ -615,7 +615,7 @@ except TimeoutError:print('timeout')'''
                     backend=observe('out','quote-echo')
                     result=wire('ga','request-echo',identifier)
                     external=int(backend.communicate(timeout=3)[0])
-                    check('ICMP 3/4 and 11 quote valid original Echo '+str(identifier),
+                    check('ICMP 3/4 and 11 quote valid original Echo including chained data '+str(identifier),
                           result=='ok' and 1<=external<=256 and (external==identifier)==(identifier==42),
                           [identifier,external])
             ping=run('ip','netns','exec',names['ga'],'ping','-c','1','-W','1','203.0.113.11',check=False)

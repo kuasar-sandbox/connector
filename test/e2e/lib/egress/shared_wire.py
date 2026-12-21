@@ -13,6 +13,8 @@ GRE = bytes.fromhex('0000655801020304')
 
 
 def checksum(data):
+    if len(data) % 2:
+        data = data + b'\0'
     n = sum(struct.unpack('!%dH' % (len(data)//2), data))
     while n > 65535:
         n = (n & 65535) + (n >> 16)
@@ -33,6 +35,14 @@ def error(kind, quote):
     return data
 
 
+def long_echo(identifier):
+    # Non-zero data on both sides of the VPP buffer boundaries, odd tail.
+    data = bytearray(struct.pack('!BBHHH', 8, 0, 0, identifier, 2))
+    data += bytes(range(251)) * 17
+    struct.pack_into('!H', data, 2, checksum(data))
+    return data
+
+
 def quote_echo():
     # Quote only the first 28 bytes of the actual translated IPv4 request.
     s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
@@ -45,7 +55,13 @@ def quote_echo():
     assert checksum(b[20:]) == 0
     for kind in (11, 3):
         s.sendto(error(kind, b[:28]), (PUBLIC, 0))
-    print(int.from_bytes(b[24:26], 'big'))
+    external = int.from_bytes(b[24:26], 'big')
+    # Quote a longer Echo on the same translated flow. The backend's
+    # 1500-byte link fragments this error before shared reassembly.
+    body = long_echo(external)
+    s.setsockopt(socket.IPPROTO_IP, 10, 0)  # IP_PMTUDISC_DONT
+    s.sendto(error(11, ipv4(PUBLIC, OUTSIDE, 1, len(body)) + body), (PUBLIC, 0))
+    print(external)
 
 
 def request_echo(identifier):
@@ -55,20 +71,22 @@ def request_echo(identifier):
     echo = bytearray(struct.pack('!BBHHH', 8, 0, 0, int(identifier), 1)) + bytes(1372)
     struct.pack_into('!H', echo, 2, checksum(echo))
     s.sendto(echo, (OUTSIDE, 0))
-    pending = {3, 11}
+    long_body = long_echo(int(identifier))
+    pending = {(3, 56), (11, 56), (11, 48 + len(long_body))}
     while pending:
-        b = s.recv(2048)
-        if b[20] not in pending:
+        b = s.recv(65535)
+        key = (b[20], len(b))
+        if key not in pending:
             continue
-        pending.remove(b[20])
-        assert len(b) == 56 and b[21] == (4 if b[20] == 3 else 0)
+        pending.remove(key)
+        assert b[21] == (4 if b[20] == 3 else 0)
         assert int.from_bytes(b[24:28], 'big') == (1200 if b[20] == 3 else 0)
         assert b[12:20] == socket.inet_aton(OUTSIDE) + socket.inet_aton(GUEST)
         assert b[40:48] == socket.inet_aton(GUEST) + socket.inet_aton(OUTSIDE)
-        assert b[37] == 1 and int.from_bytes(b[30:32], 'big') == 1400
-        assert checksum(b[:20]) == checksum(b[28:48]) == 0
-        assert checksum(b[20:]) == checksum(b[48:] + echo[8:]) == 0, b.hex()
-        assert b[48:] == echo[:8]
+        expected = echo if len(b) == 56 else long_body
+        assert b[37] == 1 and int.from_bytes(b[30:32], 'big') == 20 + len(expected)
+        assert checksum(b[:20]) == checksum(b[28:48]) == checksum(b[20:]) == 0
+        assert b[48:] == expected[:len(b)-48] and checksum(expected) == 0
     print('ok')
 
 
