@@ -124,25 +124,37 @@ func checkSharedTransit(meta *SwitchMetadata, count uint32, slots *MmappedSlots)
 	if err := b.Check(); err != nil {
 		return err
 	}
-	if b.NextHop == "" || slots == nil {
+	if slots == nil {
 		return nil
 	}
 	type path struct{ src, gw uint32 }
 	checked := map[path]error{}
 	var failures []string
 	for i := uint32(0); i < count; i++ {
-		if !IsSlotAllocated(slots.GetInnerIP(i)) {
+		slot := slots.GetSlot(i)
+		if atomic.LoadUint32(&slot.Flags)&PortFUp == 0 {
 			continue
 		}
-		slot := slots.GetSlot(i)
-		key := path{slot.TransitIp, slot.TransitGatewayIp}
+		ip := slots.GetInnerIP(i)
+		if !IsSlotAllocated(ip) {
+			continue
+		}
+		generation := atomic.LoadUint32(&slot.Generation)
+		key := path{atomic.LoadUint32(&slot.TransitIp), atomic.LoadUint32(&slot.TransitGatewayIp)}
 		if key.gw == 0 {
 			continue
 		}
 		if _, ok := checked[key]; !ok {
-			checked[key] = b.CheckNextHop(bpf.Uint32ToIP(key.src), bpf.Uint32ToIP(key.gw))
+			checked[key] = b.CheckRoute(bpf.Uint32ToIP(key.src), bpf.Uint32ToIP(key.gw), 0)
 		}
 		if err := checked[key]; err != nil {
+			// A detach or deferred publication may race the FIB lookup.
+			// Never report an obsolete path against the new attachment.
+			if slots.GetInnerIP(i) != ip || atomic.LoadUint32(&slot.Generation) != generation ||
+				atomic.LoadUint32(&slot.TransitIp) != key.src || atomic.LoadUint32(&slot.TransitGatewayIp) != key.gw ||
+				atomic.LoadUint32(&slot.Flags)&PortFUp == 0 {
+				continue
+			}
 			failures = append(failures, fmt.Sprintf("port %d: %v", i+1, err))
 		}
 	}

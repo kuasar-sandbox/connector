@@ -135,14 +135,14 @@ func (b *Binding) Resolve(gateway net.IP, required int) (net.IP, error) {
 			}
 			continue
 		}
-		if err := b.CheckNextHop(src, gateway); err != nil {
-			return nil, err
-		}
 		if r.MTU > 0 {
 			mtu = min(mtu, r.MTU)
 		}
 		if mtu < required {
 			return nil, fmt.Errorf("shared route to %s MTU %d requires at least %d", gateway, mtu, required)
+		}
+		if err := b.CheckRoute(src, gateway, required); err != nil {
+			return nil, err
 		}
 		return src, nil
 	}
@@ -178,8 +178,21 @@ func (b *Binding) Check() error {
 		}
 	}
 	if b.Host.Name != "" {
-		if _, err = b.Host.lookup(); err != nil {
+		host, err := b.Host.lookup()
+		if err != nil {
 			return err
+		}
+		if host.Attrs().Flags&net.FlagUp == 0 || host.Attrs().MTU < ReceiveMTU {
+			return fmt.Errorf("private uplink %s is down or below receive MTU %d", b.Host.Name, ReceiveMTU)
+		}
+		if b.LocalReceiver {
+			peer, err := b.Private.lookup()
+			if err != nil {
+				return err
+			}
+			if peer.Attrs().Flags&net.FlagUp == 0 {
+				return fmt.Errorf("private receiver %s is down", b.Private.Name)
+			}
 		}
 	}
 	if b.Tap.Name != "" {
@@ -356,8 +369,22 @@ func (b *Binding) Remove() error {
 	if len(errs) == 0 && b.Persistent {
 		deadline := time.Now().Add(3 * time.Second)
 		for {
-			if _, err := b.Tap.lookup(); err != nil {
-				break
+			// Check by original index as well as the release signal. This
+			// also handles guardians started before the signal was added.
+			var missing netlink.LinkNotFoundError
+			_, lookupErr := netlink.LinkByIndex(b.Tap.Index)
+			if lookupErr != nil && !errors.As(lookupErr, &missing) {
+				return fmt.Errorf("verify shared TAP release: %w", lookupErr)
+			}
+			if lookupErr != nil {
+				fd, err := b.guardianSignal()
+				if err == nil {
+					unix.Close(fd)
+					break
+				}
+				if !errors.Is(err, unix.EADDRINUSE) {
+					return fmt.Errorf("verify guardian release: %w", err)
+				}
 			}
 			if time.Now().After(deadline) {
 				return errors.New("timed out awaiting shared socket release")

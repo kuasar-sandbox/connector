@@ -90,6 +90,19 @@ def receive_gre(kind):
     print('ok')
 
 
+def capture_mac(dev, src, dst):
+    # The isolated router veth receives the actual forwarded Ethernet frame.
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x800))
+    s.bind((dev, 0))
+    s.settimeout(2)
+    print('ready', flush=True)
+    while True:
+        b = s.recv(65535)
+        if b[23] == 17 and b[26:34] == socket.inet_aton(src) + socket.inet_aton(dst):
+            print(b[:6].hex(':'))
+            return
+
+
 def capture(dev):
     s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
     s.bind((dev, 0))
@@ -198,7 +211,7 @@ def receive_fragment(dev, port, timeout=1.2):
 
 
 if __name__ == '__main__':
-    actions = {'receive-gre': receive_gre, 'quote-gre': quote_gre, 'capture': capture,
+    actions = {'receive-gre': receive_gre, 'quote-gre': quote_gre, 'capture': capture, 'capture-mac': capture_mac,
                'quote-echo': quote_echo, 'request-echo': request_echo,
                'replay': replay, 'delivered': delivered, 'inject': inject,
                'observe-ids': observe_ids, 'send-fragment': send_fragment,

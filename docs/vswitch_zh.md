@@ -531,8 +531,8 @@ provision(`ifindex != 0`)、已 attach(inner IP 为真实 IP,故 `ip` 字段总�
 在 Worker 上使用 `--transit-dev=eth0 --transit-dev-mode=shared`，或在配置文件中写 `transit_dev_mode: shared`。保留默认 `managed` 可继续使用专用设备、无 Transit 或本地 `egress link`。共享模式要求主口在调用方网络命名空间中已启用并配置 IPv4，交换机位于独立命名空间。启动、挂接、启用端口、查询状态和停止时都要使用主口所在的命名空间。
 
 - `transit_dev_addr` 省略或设为 `auto` 时，每次 Attach 和 SetPortUp 按实际 Gateway 选路。回程外层目的地址必须匹配该端口选用的源地址。静态值核对现有地址、前缀和下一跳。实际下一跳改变时，仅受影响的端口停止发送，`vswitch status` 会列出端口。路由恢复后即可继续转发。Linux 继续管理主口、邻居、地址、路由、MTU 和卸载设置。
-- `transit_dev_mtu` 只限制上限。共享模式创建的 TAP 和 veth 默认使用 1500 与链路预算中的较小值，也可用 `--mtu` 指定更小的值。1500 字节上联使用 Ether 封装时默认端口 MTU 为 1436，TLV 为 1428。目的路由 MTU 更小或携带额外 options 时，须提前调小端口。超出预算会拒绝发布。
-- 接收端独占 `geneve_port_base + slot_id` 或固定的 UDP 6081。为每个主口地址和端口预留 socket 和文件描述符，避免与同址 NAT 共用端口。启动期间还需为跨进程交接预留文件描述符。持有进程 `connector-uplink-guardian` 与交换机同寿命，服务管理器须保留它。持有者退出后端口可归还 Linux，旧 TC 规则失效。状态显示不可用时先排空并 stop，再重建交换机。升级或降级经过共享模式时也应先用创建版本 stop。
+- `transit_dev_mtu` 只限制上限。共享模式创建的 TAP 和 veth 默认使用 1500 与链路预算中的较小值，也可用 `--mtu` 指定更小的值。1500 字节上联使用 Ether 封装时默认端口 MTU 为 1436，TLV 为 1428。目的路由 MTU 更小或携带额外 options 时，须提前调小端口。Attach 和 SetPortUp 发布端口前，以私有入接口、所选源地址及完整封装长度检查转发设备和路由 MTU。检查使用仅通过 `BPF_PROG_TEST_RUN` 运行的 XDP 程序，不挂载到网卡。固定模式还要核对下一跳。只有已发布的端口参与路由健康检查。
+- 接收端独占 `geneve_port_base + slot_id` 或固定的 UDP 6081。为每个主口地址和端口预留 socket 和文件描述符，避免与同址 NAT 共用端口。启动期间还需为跨进程交接预留文件描述符，每台交换机另需一个描述符用于确认释放。即使 TAP 已改名，Stop 仍会等待 UDP 端口及分片归属释放。持有进程 `connector-uplink-guardian` 与交换机同寿命，服务管理器须保留它。持有者退出后端口可归还 Linux，旧 TC 规则失效。状态显示不可用时先排空并 stop，再重建交换机。升级或降级经过共享模式时也应先用创建版本 stop。
 - 需要 TC、BPF socket local storage、`redirect_neigh`、veth、`/dev/net/tun` 和私有 veth 的 IPv4 转发开关写权限。只在这个私有设备上启用转发以检查出站路由。跨命名空间优先使用 `redirect_peer`，内核明确缺少该 helper 时使用普通重定向。保留主口已有 TC 规则，未归属流量继续后续分类。已有规则若提前终止处理，须先协调优先级。
 - 同一网络命名空间、ifindex 和 IPv4 地址只允许一个独立的 Connector 实例负责分片重组，即使端口集合互不相交。每个地址需为未连接的抽象 Unix 套接字额外预留一个文件描述符。同一网关内 Geneve 和 Pool 仍可复用该地址。
 - 共享主 IP 的 UDP 分片经私有 TAP 重组后从原主口重新分类。每个上联最多 128 个并发数据报，载荷缓冲区约 8 MiB，超时两秒。重叠、越界和超限报文丢弃。

@@ -38,6 +38,22 @@ type handoff struct {
 	Ports   []uint16
 }
 
+// The name is private to this generation, even if the TAP is renamed.
+// Bind the completion signal after the inherited lease descriptors. A normal
+// exit releases it last. It never accepts connections or sends packets.
+func (b *Binding) guardianSignal() (int, error) {
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	name := fmt.Sprintf("@connector.guardian.v1.%d.%s", b.Tap.Index, b.Tap.Name)
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: name}); err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
 func runGuardian() error {
 	var h handoff
 	if err := json.NewDecoder(os.Stdin).Decode(&h); err != nil {
@@ -56,6 +72,11 @@ func runGuardian() error {
 	if request.Name() != h.Binding.Tap.Name {
 		return errors.New("unexpected reassembly TAP")
 	}
+	signal, err := h.Binding.guardianSignal()
+	if err != nil {
+		return err
+	}
+	defer unix.Close(signal)
 	tap := os.NewFile(3, "fragments")
 	defer tap.Close()
 	leases, err := ebpf.NewMapFromFD(4)
@@ -100,6 +121,13 @@ func runGuardian() error {
 		}
 		fd++
 	}
+	// Close UDP leases and fragment owners before the nonpersistent TAP,
+	// without relying on os.Exit to reclaim inherited raw descriptors.
+	defer func() {
+		for i := 5; i < fd; i++ {
+			_ = unix.Close(i)
+		}
+	}()
 	if _, err = os.Stdout.Write([]byte{1}); err != nil {
 		return err
 	}

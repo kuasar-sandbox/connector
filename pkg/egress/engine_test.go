@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 )
 
 func validConfig() Config {
@@ -396,5 +400,32 @@ func TestConfigurationScalesByResourcesInsteadOfFixedObjectCounts(t *testing.T) 
 	}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFragmentFailureOnlyDisablesItsOwnRelay(t *testing.T) {
+	makeRelay := func(name string) *uplink.Relay {
+		return &uplink.Relay{Binding: &uplink.Binding{Private: uplink.Device{Name: name}}}
+	}
+	a, b := makeRelay("cp-one"), makeRelay("cp-two")
+	shared := sharedGateways{all: []*uplink.Relay{a, b}}
+	failure := fragmentFailure{b, syscall.EIO}
+	runner := &recordingRunner{}
+	engine := &Engine{runner: runner}
+	failed := map[string]bool{}
+	for range 2 {
+		if err := shared.disable(context.Background(), engine, failed, failure.relay.Private.Name, failure.err, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	isolated := b.Check()
+	if len(failed) != 1 || !failed[b.Private.Name] || len(runner.commands) != 1 ||
+		runner.commands[0] != "set interface state host-cp-two down" ||
+		isolated == nil || !strings.Contains(isolated.Error(), "isolated") {
+		t.Fatalf("unexpected isolation: %v %v", failed, runner.commands)
+	}
+	runner.fail = "set interface state"
+	if err := shared.disable(context.Background(), engine, failed, a.Private.Name, syscall.EIO, io.Discard); err == nil || failed[a.Private.Name] {
+		t.Fatalf("unconfirmed isolation: %v %v", err, failed)
 	}
 }

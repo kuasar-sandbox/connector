@@ -249,12 +249,17 @@ func (s *sharedGateways) publish(c, native *Config) error {
 	return nil
 }
 
-func (s *sharedGateways) run(ctx context.Context) <-chan error {
-	failed := make(chan error, len(s.all))
+type fragmentFailure struct {
+	relay *uplink.Relay
+	err   error
+}
+
+func (s *sharedGateways) run(ctx context.Context) <-chan fragmentFailure {
+	failed := make(chan fragmentFailure, len(s.all))
 	for _, r := range s.all {
 		s.wg.Go(func() {
 			if err := r.Fragments(ctx); err != nil {
-				failed <- err
+				failed <- fragmentFailure{r, err}
 			}
 		})
 	}

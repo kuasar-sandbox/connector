@@ -299,26 +299,34 @@ int reinject(struct __sk_buff *skb)
     return bpf_redirect(config.main, BPF_F_INGRESS);
 }
 
-// Fixed next-hop diagnostics run this program only via BPF_PROG_TEST_RUN.
-// Lookup is in the calling netns, with the relay input and published Slot
-// addresses as in to_main. No frame is emitted or redirected.
-SEC("classifier")
-int transit_route(struct __sk_buff *skb)
+// Run only through BPF_PROG_TEST_RUN, never attached. The XDP variant
+// checks tot_len against the forwarding route MTU even on Linux 5.10,
+// where the TC helper only checks the size of the test skb.
+SEC("xdp")
+int transit_route(struct xdp_md *ctx)
 {
-    struct { __u32 index, src, dst; } query;
-    if (bpf_skb_load_bytes(skb, 14, &query, sizeof(query)))
+    struct route_query {
+        __u32 index, src, dst;
+        __u16 required;
+        __u8 family, pad;
+    } *query = (void *)(long)ctx->data;
+    if ((void *)(query + 1) > (void *)(long)ctx->data_end)
         return 0;
     struct bpf_fib_lookup fib = {
-        .family = 2, .ifindex = query.index, .l4_protocol = 17,
-        .ipv4_src = query.src, .ipv4_dst = query.dst,
+        .family = 2, .ifindex = query->index, .l4_protocol = 17,
+        .ipv4_src = query->src, .ipv4_dst = query->dst,
+        .tot_len = query->required,
     };
-    int result = bpf_fib_lookup(skb, &fib, sizeof(fib), 0);
-    if ((result != BPF_FIB_LKUP_RET_SUCCESS && result != BPF_FIB_LKUP_RET_NO_NEIGH)
-        || fib.family != 2)
+    int result = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+    if (result == BPF_FIB_LKUP_RET_FRAG_NEEDED)
+        return 2;
+    if ((result != BPF_FIB_LKUP_RET_SUCCESS && result != BPF_FIB_LKUP_RET_NO_NEIGH) ||
+        (fib.family != 2 && fib.family != 10))
         return 0;
-    query.index = fib.ifindex;
-    query.dst = fib.ipv4_dst;
-    return bpf_skb_store_bytes(skb, 14, &query, sizeof(query), 0) ? 0 : 1;
+    query->index = fib.ifindex;
+    query->family = fib.family;
+    query->dst = fib.ipv4_dst;
+    return 1;
 }
 
 // Require current ownership on the private send path too.
@@ -354,12 +362,18 @@ int to_main(struct __sk_buff *skb)
         fib.ifindex != config.main)
         return TC_ACT_SHOT;
     skb->mark = 0;
-    if (config.next_hop) {
-        if (fib.family != 2 || fib.ipv4_dst != config.next_hop)
+    // Keep the neighbour chosen by this exact forwarding lookup.
+    // Passing NULL would repeat the lookup as locally generated traffic.
+    struct bpf_redir_neigh nh = {.nh_family = fib.family};
+    if (fib.family == 2) {
+        if (config.next_hop && fib.ipv4_dst != config.next_hop)
             return TC_ACT_SHOT;
-        struct bpf_redir_neigh nh = {.nh_family = 2, .ipv4_nh = config.next_hop};
-        return bpf_redirect_neigh(config.main, &nh, sizeof(nh), 0);
+        nh.ipv4_nh = fib.ipv4_dst;
+    } else if (fib.family == 10 && !config.next_hop) {
+        __builtin_memcpy(nh.ipv6_nh, fib.ipv6_dst, sizeof(nh.ipv6_nh));
+    } else {
+        return TC_ACT_SHOT;
     }
-    return bpf_redirect_neigh(config.main, 0, 0, 0);
+    return bpf_redirect_neigh(config.main, &nh, sizeof(nh), 0);
 }
 char _license[] SEC("license") = "GPL";

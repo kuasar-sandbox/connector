@@ -339,18 +339,85 @@ except TimeoutError:print('timeout')'''
         second=output/'second.yaml'
         write_json(second,{'name':'second','runtime_dir':str(output/'other'),
                            'interfaces':[{'name':gateway}],
-                           'attachments':[dict(cfg['attachments'][0],geneve_ports=[52000])]})
+                           'attachments':[{'name':'independent','interface':gateway,
+                                           'peer':['198.18.1.0/24'],'locator':'port','geneve_ports':[52000]}]})
         ctl('egress','validate','--config',second)
         blocked=run('ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',second,check=False,timeout=5)
         check('disjoint independent reassembly owner fails before attachment',
               blocked.returncode!=0 and 'claim fragment reassembly' in blocked.stderr,blocked.stderr)
+    def worker_host():
+        links=json.loads(run('ip','-n',names['ow'],'-j','link').stdout)
+        host,=[l['ifname'] for l in links if l['ifname'].startswith('ch') and len(l['ifname'])==14]
+        return host
+    def reject_small_route(command,phase):
+        ip=['ip','-n',names['ow']]
+        route=['table','241','198.18.0.1/32','via','198.18.1.1','dev',transit,'onlink']
+        rule=['iif',worker_host(),'from','198.18.1.2/32','lookup','241']
+        run(*ip,'route','add',*route,'mtu','lock','1300')
+        run(*ip,'rule','add',*rule)
+        rejected=ctl(*command,check=False)
+        check(phase+' detects insufficient forwarding MTU on private iif',
+              rejected.returncode!=0 and 'insufficient MTU' in rejected.stderr,rejected.stderr)
+        run(*ip,'rule','del',*rule)
+        run(*ip,'route','del',*route)
+    def check_policy_mac(pool):
+        if pool:
+            owner,device,peer='eg',gateway,tag+'rg'
+            bindings=json.loads((runtime_dir/'shared.json').read_text())
+            host=next(b for b in bindings if b['Pool'])['Host']['Name']
+            src,dst,nh1,nh2='198.18.0.1','203.0.113.11','198.18.0.9','198.18.0.8'
+        else:
+            owner,device,peer='ow',transit,tag+'rs'
+            host=worker_host()
+            src,dst,nh1,nh2='198.18.1.2','198.18.0.1','198.18.1.9','198.18.1.8'
+        # Only the iif-specific neighbour is the real router. If redirect
+        # repeats the lookup in local-output context it selects the other MAC.
+        actual=json.loads(run('ip','-n',names['rt'],'-j','link','show',peer).stdout)[0]['address']
+        wrong='02:11:22:33:44:55'
+        assert wrong!=actual
+        ip=['ip','-n',names[owner]]
+        def neigh(addr,mac):
+            run(*ip,'neigh','replace',addr,'lladdr',mac,'nud','permanent','dev',device)
+        route=['table','241',dst+'/32','via',nh2,'dev',device,'onlink']
+        rule=['iif',host,'from',src+'/32','lookup','241']
+        # Keep the other direction's Geneve route on its working default.
+        main=[dst+'/32','via',nh1,'dev',device,'onlink']
+        neigh(nh2,actual)
+        neigh(nh1,wrong)
+        run(*ip,'route','add',*main)
+        run(*ip,'route','add',*route)
+        run(*ip,'rule','add',*rule)
+        observed=observe('rt','capture-mac',peer,src,dst)
+        result=call('ga','a1',31000,'203.0.113.11',data='policy-neighbour')
+        mac=observed.communicate(timeout=3)[0].strip()
+        run(*ip,'rule','del',*rule)
+        run(*ip,'route','del',*route)
+        run(*ip,'route','del',*main)
+        for address in (nh1,nh2):
+            run(*ip,'neigh','del',address,'dev',device)
+        check(('Pool' if pool else 'auto')+' uses the forwarding neighbour MAC',
+              result['ok'] and mac==actual,[result,mac,actual])
     def attach(who,port,generation):
-        ctl('vswitch','attach',switch,'--port='+str(port),'--to-netns='+names[who],
-            '--inner-ip=10.7.0.2','--generation='+str(generation),'--transit-gateway-ip=198.18.0.1','--transit-geneve-vni=7',
-            *(['--admin-down'] if args.shared and port==2 else []))
-        if args.shared and port==2:
+        deferred=args.shared and port==2
+        temporary=deferred and fixed and not args.shared_pool
+        target='198.18.0.7' if temporary else '198.18.0.1'
+        request=['vswitch','attach',switch,'--port='+str(port),'--to-netns='+names[who],
+                 '--inner-ip=10.7.0.2','--generation='+str(generation),'--transit-gateway-ip='+target,
+                 '--transit-geneve-vni=7']
+        if args.shared and not args.shared_pool and port==1:
+            reject_small_route(request,'Attach')
+        ctl(*request,*(['--admin-down'] if deferred else []))
+        if deferred:
+            if temporary:
+                ip=['ip','-n',names['ow'],'route']
+                run(*ip,'add',target+'/32','via','198.18.1.8','dev',transit,'onlink')
+                check('unpublished Slot cannot make the switch unready',
+                      ctl('vswitch','status',switch,'--ready',check=False).returncode==0)
+                run(*ip,'del',target+'/32')
             up=['vswitch','set-port-up',switch,'--port=2','--inner-ip=10.7.0.2','--transit-geneve-vni=7']
             check('deferred attachment rejects local gateway',ctl(*up,'--transit-gateway-ip=198.18.1.2',check=False).returncode!=0)
+            if not args.shared_pool:
+                reject_small_route(up+['--transit-gateway-ip=198.18.0.1'],'SetPortUp')
             ctl(*up,'--transit-gateway-ip=198.18.0.1')
         dev=switch+'-p'+str(port)
         run('ip','-n',names[who],'addr','add','10.7.0.2/24','dev',dev)
@@ -489,6 +556,8 @@ except TimeoutError:print('timeout')'''
             if a1.get('ok'):break
             time.sleep(.2)
         check('traffic automatically creates context and NAT UDP roundtrip',a1.get('ok') and a1['reply']['peer'][0]==('198.18.0.1' if args.shared_pool else '192.0.2.1'),a1)
+        if args.shared and not fixed and args.locator=='port' and not args.transit_offloads:
+            check_policy_mac(args.shared_pool)
         if args.shared and not args.shared_pool:
             if not fixed:
                 observed=observe('rt','capture',tag+'rg')
@@ -508,8 +577,7 @@ except TimeoutError:print('timeout')'''
             run('ip','-n',names['ow'],'route','del','198.18.0.1/32')
             check('next hop restoration recovers existing Slot',call('ga','a1',31000,'203.0.113.11')['ok'])
             if fixed:
-                links=json.loads(run('ip','-n',names['ow'],'-j','link').stdout)
-                host,=[link['ifname'] for link in links if link['ifname'].startswith('ch') and len(link['ifname'])==14]
+                host=worker_host()
                 run('ip','-n',names['ow'],'route','add','table','241','198.18.0.1/32','via','198.18.1.8','dev',transit,'onlink')
                 rule=['iif',host,'from','198.18.1.2/32','lookup','241']
                 run('ip','-n',names['ow'],'rule','add',*rule)
@@ -728,21 +796,29 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
             wait_status(lambda st:st['configuration_generation']==1)
             check('fresh Pool recovers after kill',call('ga','a1',31000,'203.0.113.11')['ok'])
             if args.workers==1 and not args.transit_offloads:
-                for role,field in [('Reinject','Tap'),('AfterPacket','Private'),('TapDown','Tap')]:
+                for role,field in [('Reinject','Tap'),('AfterPacket','Private'),('TapDown','Tap'),
+                                   ('HostDown','Host'),('HostMTU','Host')]:
+                    healthy=call('ga','y1',31100,'203.0.113.12')
+                    assert healthy['ok']
                     bindings=json.loads((runtime_dir/'shared.json').read_text())
                     pool=next(b for b in bindings if b['Pool'])
                     dev=pool[field]['Name']
                     ingress=['tc','filter','show','dev',dev,'ingress']
                     rules=run('ip','netns','exec',names['eg'],*ingress).stdout
-                    program=pool['Reinject' if role=='TapDown' else role]
+                    program=pool[{'Tap':'Reinject','Private':'AfterPacket','Host':'Outbound'}[field]]
                     assert 'id '+str(program)+' ' in rules, rules
-                    if role=='TapDown':
-                        run('ip','-n',names['eg'],'link','set',dev,'down')
+                    if role in ('TapDown','HostDown','HostMTU'):
+                        change=['mtu','1300'] if role=='HostMTU' else ['down']
+                        run('ip','-n',names['eg'],'link','set',dev,*change)
                         assert 'id '+str(program)+' ' in run('ip','netns','exec',names['eg'],*ingress).stdout
                     else:
                         run('ip','netns','exec',names['eg'],'tc','filter','del','dev',dev,'ingress','pref','1','protocol','ip','handle',str(program),'bpf')
                     bad=wait_status(lambda st:pool['Private']['Name'] in st['disabled_interfaces'])
-                    check('loss of '+role+' isolates only the Pool',len(bad['disabled_interfaces'])==1 and not call('ga','a1',31000,'203.0.113.11')['ok'])
+                    continuing=call('ga','y1',31100,'203.0.113.12')
+                    check('loss of '+role+' isolates only the Pool',
+                          len(bad['disabled_interfaces'])==1 and not call('ga','a1',31000,'203.0.113.11')['ok']
+                          and service.poll() is None and continuing['ok']
+                          and continuing['reply']['peer']==healthy['reply']['peer'],[bad,continuing])
                     receiver=observe('eg','receive-fragment',gateway,46000)
                     for part in (0,1):
                         wire('rt','send-fragment',46000,52005,part)
