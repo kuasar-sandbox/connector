@@ -335,7 +335,7 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 
 	// Move transit device back
 	if b := ctx.meta.Shared; b != nil {
-		if err := b.Remove(); err != nil {
+		if err := b.RemoveWorker(switchNs); err != nil {
 			return fmt.Errorf("remove shared transit: %w", err)
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -362,6 +363,10 @@ func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state
 			return fmt.Errorf("native dataplane stopped: %v", err)
 		case <-reloads:
 			candidate, e := LoadConfig(path)
+			// Compare the source configurations before materialization drops idle exits.
+			if e == nil && !slices.Equal(source.SharedInterfaces(), candidate.SharedInterfaces()) {
+				e = errors.New("changing shared interfaces requires restart")
+			}
 			var next *Config
 			if e == nil {
 				next, e = shared.materialize(candidate)

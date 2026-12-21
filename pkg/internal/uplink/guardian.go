@@ -224,6 +224,9 @@ func (r *Relay) Persist(ports []uint16) error {
 		_ = unix.Close(fd)
 	}
 	r.sockets = nil
+	// The guardian bound its generation-specific completion signal before
+	// acknowledging the handoff. Only new, acknowledged writers can rely on it.
+	r.GuardianConfirmed = true
 	r.release()
 	return nil
 }

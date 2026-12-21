@@ -613,13 +613,6 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	var shared *uplink.Binding
 	if cfg.TransitDevMode == "shared" {
 		shared, objects, err = prepareShared(cfg, switchNs)
-		if shared != nil {
-			defer func() {
-				if !cs.sharedCommitted {
-					_ = shared.Remove()
-				}
-			}()
-		}
 	} else {
 		objects, err = bpfLoadObjects()
 	}
@@ -666,7 +659,16 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 
 	// 7b. Initialize switch metadata in BPF map (JSON format)
-	if err := updateSwitchMetadataFn(objects.Maps.Metadata, cfg); err != nil {
+	if shared != nil {
+		// A stopped initializer must never look like a ready switch without
+		// Transit, even before the first Slot or private link exists.
+		meta := initialMetadata(cfg)
+		meta.Shared = shared
+		err = SaveMetadata(objects.Maps.Metadata, meta)
+	} else {
+		err = updateSwitchMetadataFn(objects.Maps.Metadata, cfg)
+	}
+	if err != nil {
 		cs.cleanup(cfg, switchNs, objects)
 		return nil, err
 	}
@@ -710,9 +712,8 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 		transitDevIP, err = activateShared(cfg, switchNs, objects, shared)
 		// Keep the original metadata pinned if activation rollback needs
 		// another Stop. Never discard the only proof of TC ownership.
-		cs.sharedCommitted = true
 		if err != nil {
-			if cleanupErr := shared.Remove(); cleanupErr != nil {
+			if cleanupErr := shared.RemoveWorker(switchNs); cleanupErr != nil {
 				objects.Close()
 				return nil, errors.Join(err, cleanupErr)
 			}
@@ -886,7 +887,6 @@ const (
 
 // cleanupState tracks created resources for rollback on error
 type cleanupState struct {
-	sharedCommitted bool
 	pinDirCreated   bool // Whether pin directory was created by mkdir
 	bpfLoaded       bool
 	mapsPinned      bool

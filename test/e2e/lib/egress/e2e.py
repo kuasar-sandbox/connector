@@ -306,6 +306,24 @@ except TimeoutError:print('timeout')'''
             result=call('ga','separate'+str(n),32600+n,'203.0.113.11')
             check('standalone exit '+str(n),result.get('ok') and result['reply']['peer'][0]==want,result)
         through(0,'192.0.2.1')
+        # An idle interface is still part of the set owned at startup.
+        extra=tag+'x2'
+        for present in (False,True):
+            if present:
+                run(*ip,'link','add',extra,'type','dummy')
+                run(*ip,'addr','add','198.18.5.1/24','dev',extra)
+                run(*ip,'link','set',extra,'up')
+            changed=copy.deepcopy(candidate)
+            changed['interfaces'].append({'name':extra})
+            generation=status()['configuration_generation']
+            write_json(cfgfile,changed)
+            service.send_signal(signal.SIGHUP)
+            state=wait_status(lambda st:bool(st['reload_error']) or st['configuration_generation']!=generation)
+            check('adding idle shared interface requires restart, present='+str(present),
+                  state['configuration_generation']==generation and 'requires restart' in state['reload_error']
+                  and set(state['shared_uplinks'])=={key},state)
+            through(0,'192.0.2.1')
+            check('unchanged interface set reloads',not reload_config(candidate)['reload_error'])
         for direction,carrier in [('down',False),('up',True)]:
             run('ip','-n',names['out'],'link','set',tag+'b0',direction)
             state=wait_status(lambda st:st['shared_uplinks'][key]['carrier']==carrier)['shared_uplinks'][key]
@@ -618,6 +636,14 @@ except TimeoutError:print('timeout')'''
         if args.shared and not fixed and args.locator=='port' and not args.transit_offloads:
             check_policy_mac(args.shared_pool)
         if args.shared and not args.shared_pool:
+            if args.locator=='port' and not fixed and not args.transit_offloads:
+                peer=['ip','-n',names['rt'],'link','set',tag+'rs']
+                run(*peer,'down')
+                check('lost transit carrier rejects readiness',
+                      ctl('vswitch','status',switch,'--ready',check=False).returncode!=0)
+                run(*peer,'up')
+                ctl('vswitch','status',switch,'--ready')
+                check('existing guest resumes when carrier returns',call('ga','a1',31000,'203.0.113.11')['ok'])
             if not fixed:
                 observed=observe('rt','capture',tag+'rg')
                 assert call('ga','a1',31000,'203.0.113.11',data='address-probe')['ok']

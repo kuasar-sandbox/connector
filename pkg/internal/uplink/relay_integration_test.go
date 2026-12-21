@@ -99,6 +99,7 @@ func TestLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ns.Close()
+	testWorkerIntent(t, ns)
 	testGuardianRelease(t, ns)
 	if err = b.CreatePair(ns); err != nil {
 		t.Fatal(err)
@@ -445,16 +446,71 @@ func testPool(t *testing.T) {
 
 // Keep the owner alive while its TAP is renamed. A lookup by old name
 // alone would let Stop return before either lease has been released.
+func testWorkerIntent(t *testing.T, ns *netns.NetNS) {
+	t.Helper()
+	b, err := Inspect("pub0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Activating = true
+	if _, err = b.PlanWorkerPair(ns); err != nil {
+		t.Fatal(err)
+	}
+	intent := *b
+	if err := intent.RemoveWorker(ns); err != nil {
+		t.Fatal(err)
+	}
+	var recorded Binding
+	if err := b.CreateWorkerPair(ns, func() error { recorded = *b; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Remove()
+	if recorded.Host.Index == 0 || recorded.Private.Index == 0 || recorded.Host.MAC != intent.Host.MAC || recorded.Private.MAC != intent.Private.MAC {
+		t.Fatal("missing worker pair record")
+	}
+	for _, change := range []func(*Binding){
+		func(p *Binding) { p.PeerNamespace++ },
+		func(p *Binding) { p.Host.MAC = "unknown" },
+		func(p *Binding) { p.Private.MAC = "unknown" },
+		func(p *Binding) { p.Private.Name = "missing" },
+		func(p *Binding) { p.Host.Name, p.Private.Name = "missing", "absent" },
+	} {
+		bad := intent
+		change(&bad)
+		if err := bad.RemoveWorker(ns); err == nil {
+			t.Fatal("cleanup accepted mismatched intent")
+		}
+		if _, err := b.Host.lookup(); err != nil {
+			t.Fatal("unverified pair removed", err)
+		}
+	}
+	// Simulate a crash after LinkAdd but before the kernel indexes were saved.
+	for _, snapshot := range []Binding{intent, intent, recorded} {
+		if err := snapshot.RemoveWorker(ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Host.confirmAbsent(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ns.Do(b.Private.confirmAbsent); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testGuardianRelease(t *testing.T, ns *netns.NetNS) {
 	t.Helper()
 	ports := []uint16{60102}
-	for round := range 3 {
+	for round := range 5 {
 		b, err := Inspect("pub0", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := b.CreatePair(ns); err != nil {
 			t.Fatal(err)
+		}
+		if round == 1 {
+			b.Peer = false // Exercise bpf_redirect even on kernels with redirect_peer.
 		}
 		r, err := b.Open(ports)
 		if err != nil {
@@ -463,6 +519,9 @@ func testGuardianRelease(t *testing.T, ns *netns.NetNS) {
 		b.Persistent = true
 		if err := r.Persist(ports); err != nil {
 			t.Fatal(err)
+		}
+		if round == 1 {
+			testFallbackReceiveMTU(t, ns, b)
 		}
 		if round == 0 {
 			if err := r.holder.Signal(unix.SIGSTOP); err != nil {
@@ -495,19 +554,15 @@ func testGuardianRelease(t *testing.T, ns *netns.NetNS) {
 		} else if err := b.Remove(); err != nil {
 			t.Fatal(err)
 		}
-		if round == 2 {
+		if round >= 2 {
 			// A different device can reuse the TAP's index before a repeated Stop.
-			dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "reuse-index", Index: b.Tap.Index}}
-			if err := netlink.LinkAdd(dummy); err != nil {
-				t.Fatal(err)
-			}
-			defer netlink.LinkDel(dummy)
+			replacement := replaceTap(t, b.Tap.Index, round-2)
 			for range 2 {
 				if err := b.Remove(); err != nil {
 					t.Fatal(err)
 				}
 				l, err := netlink.LinkByIndex(b.Tap.Index)
-				if err != nil || l.Attrs().Name != "reuse-index" {
+				if err != nil || device(l) != replacement {
 					t.Fatalf("replacement changed: %v, %v", l, err)
 				}
 			}
@@ -523,5 +578,64 @@ func testGuardianRelease(t *testing.T, ns *netns.NetNS) {
 			t.Fatal(err)
 		}
 		owners.Close()
+	}
+}
+
+func replaceTap(t *testing.T, index, kind int) Device {
+	t.Helper()
+	name := []string{"reuse-dummy", "reuse-tap", "reuse-tun"}[kind]
+	if kind == 0 {
+		dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Index: index}}
+		if err := netlink.LinkAdd(dummy); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = netlink.LinkDel(dummy) })
+	} else {
+		fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		if err := unix.IoctlSetPointerInt(fd, unix.TUNSETIFINDEX, index); err != nil {
+			t.Fatal(err)
+		}
+		req, err := unix.NewIfreq(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mode := uint16(unix.IFF_TAP)
+		if kind == 2 {
+			mode = unix.IFF_TUN
+		}
+		req.SetUint16(mode | unix.IFF_NO_PI)
+		if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l, err := netlink.LinkByIndex(index)
+	if err != nil || l.Attrs().Name != name {
+		t.Fatalf("failed to reuse index %d for %s: %v", index, name, err)
+	}
+	return device(l)
+}
+
+func testFallbackReceiveMTU(t *testing.T, ns *netns.NetNS, b *Binding) {
+	t.Helper()
+	for _, mtu := range []int{1300, ReceiveMTU} {
+		if err := ns.Do(func() error {
+			peer, err := b.Private.lookup()
+			if err != nil {
+				return err
+			}
+			return netlink.LinkSetMTU(peer, mtu)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Check(); err != nil {
+			t.Fatal(err)
+		}
+		if err := ns.Do(b.CheckTransitIngress); (err == nil) != (mtu == ReceiveMTU) {
+			t.Fatalf("unexpected private receiver health for MTU %d: %v", mtu, err)
+		}
 	}
 }

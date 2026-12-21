@@ -162,6 +162,10 @@ func LoadMetadata(metadataMap BPFMap) (*SwitchMetadata, error) {
 
 // UpdateSwitchMetadata writes metadata from Config to the BPF map (JSON format).
 func UpdateSwitchMetadata(metadataMap BPFMap, cfg *Config) error {
+	return SaveMetadata(metadataMap, initialMetadata(cfg))
+}
+
+func initialMetadata(cfg *Config) *SwitchMetadata {
 	meta := &SwitchMetadata{
 		SwitchNetNS: cfg.SwitchNetNS,
 		PortNetNS:   cfg.PortNetNS,
@@ -190,7 +194,7 @@ func UpdateSwitchMetadata(metadataMap BPFMap, cfg *Config) error {
 	for _, svc := range cfg.MgmtServices {
 		meta.MgmtServices = append(meta.MgmtServices, svc.String())
 	}
-	return SaveMetadata(metadataMap, meta)
+	return meta
 }
 
 // updateSwitchMetadataFields reads current metadata, applies the update function, and writes back.
