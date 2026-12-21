@@ -36,7 +36,7 @@ Use [link.json](../dist/egress/link.json), [switch.json](../dist/egress/switch.j
    ip netns add ports
    ```
 
-   `validate` prints `{"valid":true}` for a valid file set; it does not check physical reachability. `prepare` creates or verifies the owner/gateway namespaces and records pair ownership. The switch and port namespaces are separate prerequisites.
+   `validate` prints `{"valid":true}` for this dedicated gateway. A shared gateway also reports `shared_interfaces` in name order. This checks the configuration without testing network reachability. `prepare` creates or verifies the owner/gateway namespaces and records pair ownership. The switch and port namespaces are separate prerequisites.
 3. Have the external-network owner place `egress-uplink` in `egress-local`, set its configured MTU and bring it UP. Provide an on-link Pool next hop and return routing for every selected SNAT address. Do not assign VPP-owned addresses to Linux. This is site-specific network provisioning, not a requirement to run a Docker gateway or add a second host NAT layer.
 4. Start the gateway and the TAP switch, then inspect their state:
 
@@ -230,6 +230,22 @@ Losing or replacing one physical interface disables that interface pending contr
 Normal `link stop` returns the switch endpoint to its stable owner and keeps the pair. Explicit uninstall follows Detach and stopping both sides, then `egress link uninstall --config link.json`. Only owned resources are removed; borrowed namespaces and Pool interfaces are retained. A namespace still containing processes or other devices is retained for a retry. No sandbox-specific notification is sent to Egress during these operations.
 
 Use the file model and bundled examples above. The main file has no `exits`; Pools have no numeric `id`; attachments have no `area`, `port_base`, `encapsulation`, `generation_bits` or inner `gateway`. Strict validation rejects these fields.
+
+### Keeping shared gateway ownership across container replacement
+
+For each deployment generation, choose an absolute `$state` file in a private directory owned by the service user. Retain this directory outside the container and keep a handle to the gateway network namespace. Use a separate directory per instance. Run these commands in the original gateway namespace with the same Connector version.
+
+```bash
+connector-ctl egress shared prepare --config "$config" --state "$state"
+connector-ctl egress shared check --config "$config" --state "$state"
+connector-ctl egress serve --config "$config" --shared-state "$state"
+# After the service has exited
+connector-ctl egress shared cleanup --state "$state"
+```
+
+Preparation records the namespace, interface name, ifindex, MAC and IPv4 prefix. Each service start verifies these before reclaiming old bindings or attaching programs. Cleanup uses the recorded program and device identities and works without the old configuration or runtime directory. It keeps the original owners for the next restart. Retire the file only after successful cleanup of the generation. If identity changed or creation stopped before the pair was fully recorded, preserve the file and inspect the original devices. Never remove devices by name alone.
+
+Without `--shared-state` the service uses runtime-local ownership. Retain that runtime directory if the borrowed network namespace can outlive the service.
 
 ## Component delivery and node-infra
 

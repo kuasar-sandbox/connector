@@ -61,7 +61,13 @@ func attach(d Device, name string, p *ebpf.Program) (int, error) {
 	return 0, fmt.Errorf("attach ingress on %s: %w", d.Name, err)
 }
 
-func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
+func (b *Binding) Open(ports []uint16) (*Relay, error) {
+	return b.OpenRecorded(ports, nil)
+}
+
+// OpenRecorded lets a persistent gateway journal the exact program ID
+// before attaching anything to the borrowed interface.
+func (b *Binding) OpenRecorded(ports []uint16, record func() error) (r *Relay, err error) {
 	if err = b.Check(); err != nil {
 		return nil, err
 	}
@@ -151,6 +157,23 @@ func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
 	}
 	if !b.Pool {
 		if err = r.Reserve(ports); err != nil {
+			return nil, err
+		}
+	}
+	if record != nil {
+		info, e := r.objects.Programs[prog].Info()
+		if e != nil {
+			return nil, e
+		}
+		id, ok := info.ID()
+		if !ok {
+			return nil, errors.New("missing ingress program id")
+		}
+		if err = b.Check(); err != nil {
+			return nil, err
+		}
+		b.Filter = int(id)
+		if err = record(); err != nil {
 			return nil, err
 		}
 	}
@@ -276,6 +299,10 @@ func (r *Relay) release() {
 	r.owners.Close()
 	r.owners = nil
 }
+
+// Release closes owned FDs without changing link or filter ownership.
+// A journaled gateway verifies every binding before cleanup.
+func (r *Relay) Release() { r.release() }
 
 func (r *Relay) Close() error {
 	err := r.Remove()
