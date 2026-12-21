@@ -125,7 +125,9 @@ def main():
     ap.add_argument('--remote',action='store_true',help='Use externally owned routed transit instead of local managed pair')
     ap.add_argument('--shared', action='store_true', help='Borrow Linux uplinks on both sides')
     ap.add_argument('--shared-pool', action='store_true')
+    ap.add_argument('--transit-offloads', action='store_true', help='Keep the default veth offloads on the routed tunnel path')
     args=ap.parse_args()
+    if args.transit_offloads and not (args.shared or args.shared_pool):ap.error('--transit-offloads requires shared transit')
     if args.shared_pool:args.shared=True
     if args.shared: args.remote=True
     dedicated_gre=args.remote and not args.shared and args.locator=='port' and args.encap=='ether'
@@ -250,7 +252,8 @@ except TimeoutError:print('timeout')'''
                 if ns==names['eg']:run('ip','-n',ns,'link','set',dev,'up')
                 run('ip','-n',names['rt'],'link','set',peer,'mtu','9000','up')
                 run('ip','-n',names['rt'],'addr','add',address,'dev',peer)
-                for owner,device in [(ns,dev),(names['rt'],peer)]:run('ip','netns','exec',owner,'ethtool','-K',device,'tx','off','rx','off','gso','off','gro','off','tso','off')
+                if not args.transit_offloads:
+                    for owner,device in [(ns,dev),(names['rt'],peer)]:run('ip','netns','exec',owner,'ethtool','-K',device,'tx','off','rx','off','gso','off','gro','off','tso','off')
             if args.shared:
                 for ns,dev,addr,via in [('ow',transit,'198.18.1.2/32','198.18.1.1'),('eg',gateway,'198.18.0.1/32','198.18.0.2')]:
                     run('ip','-n',names[ns],'link','set',dev,'up')

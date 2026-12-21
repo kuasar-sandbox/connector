@@ -261,6 +261,11 @@ func (b *Binding) CreatePair(ns *netns.NetNS) (err error) {
 		return err
 	}
 	b.Host = device(host)
+	if b.LocalReceiver && !b.Pool {
+		if err = completeTunnelChecksums(b.Host.Name); err != nil {
+			return fmt.Errorf("prepare Geneve receiver %s: %w", b.Host.Name, err)
+		}
+	}
 	// fib_lookup checks IN_DEV_FORWARD on the lookup input, even for a
 	// simple egress check on Linux 5.10. Enable it only on our private veth.
 	if err = os.WriteFile("/proc/sys/net/ipv4/conf/"+b.Host.Name+"/forwarding", []byte("1"), 0600); err != nil {
