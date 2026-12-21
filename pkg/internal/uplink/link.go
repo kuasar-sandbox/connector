@@ -1,0 +1,347 @@
+package uplink
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"syscall"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/features"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+
+	"github.com/kuasar-sandbox/connector/pkg/netns"
+)
+
+const ReceiveMTU = 65535
+
+type Device struct {
+	Name  string
+	Index int
+	MAC   string
+}
+
+func device(link netlink.Link) Device {
+	a := link.Attrs()
+	return Device{a.Name, a.Index, a.HardwareAddr.String()}
+}
+
+type Binding struct {
+	Namespace           uint64
+	Main, Host, Private Device
+	Addresses           []netip.Prefix
+	Peer                bool
+	LocalReceiver       bool
+	Limit               int
+	PortMTU             int
+	Persistent          bool
+	NextHop             string
+	Filter              int
+	Outbound            int
+	Tap                 Device
+}
+
+func namespace() (uint64, error) {
+	var stat unix.Stat_t
+	err := unix.Stat("/proc/thread-self/ns/net", &stat)
+	return stat.Ino, err
+}
+
+func Inspect(name string, fixed *net.IPNet) (*Binding, error) {
+	ns, err := namespace()
+	if err != nil {
+		return nil, err
+	}
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return nil, fmt.Errorf("shared uplink %s: %w", name, err)
+	}
+	a := link.Attrs()
+	if a.Flags&net.FlagUp == 0 || len(a.HardwareAddr) != 6 || a.Flags&net.FlagLoopback != 0 {
+		return nil, fmt.Errorf("shared uplink %s requires an UP Ethernet interface", name)
+	}
+	addresses, err := netlink.AddrList(link, netlink.FAMILY_V4)
+	if err != nil {
+		return nil, err
+	}
+	b := &Binding{Namespace: ns, Main: device(link)}
+	for _, addr := range addresses {
+		if !addr.IP.IsGlobalUnicast() || addr.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) != 0 {
+			continue
+		}
+		p, err := netip.ParsePrefix(addr.IPNet.String())
+		if err != nil {
+			return nil, err
+		}
+		if fixed == nil || fixed.String() == p.String() {
+			b.Addresses = append(b.Addresses, p)
+		}
+	}
+	if len(b.Addresses) == 0 {
+		return nil, fmt.Errorf("shared uplink %s lacks required IPv4 address (%v)", name, fixed)
+	}
+	return b, nil
+}
+
+func (b *Binding) MTU() (int, error) {
+	main, err := b.Main.lookup()
+	if err != nil {
+		return 0, err
+	}
+	mtu := main.Attrs().MTU
+	if b.Limit > 0 {
+		mtu = min(mtu, b.Limit)
+	}
+	return mtu, nil
+}
+
+// Resolve checks both source selection and the policy route with that source.
+// A lookup constrained by OIF would hide routes to a different device.
+func (b *Binding) Resolve(gateway net.IP, required int) (net.IP, error) {
+	if err := b.Check(); err != nil {
+		return nil, err
+	}
+	var src net.IP
+	if len(b.Addresses) == 1 {
+		src = net.IP(b.Addresses[0].Addr().AsSlice())
+	}
+	mtu, err := b.MTU()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		routes, err := netlink.RouteGetWithOptions(gateway, &netlink.RouteGetOptions{SrcAddr: src})
+		if err != nil {
+			return nil, fmt.Errorf("lookup shared route to %s: %w", gateway, err)
+		}
+		if len(routes) != 1 || routes[0].Type != unix.RTN_UNICAST || routes[0].LinkIndex != b.Main.Index {
+			return nil, fmt.Errorf("gateway %s does not resolve uniquely via %s", gateway, b.Main.Name)
+		}
+		r := routes[0]
+		if src == nil {
+			src = r.Src.To4()
+			if src == nil || !slices.ContainsFunc(b.Addresses, func(p netip.Prefix) bool { return src.Equal(net.IP(p.Addr().AsSlice())) }) {
+				return nil, fmt.Errorf("gateway %s selects an unowned source %v", gateway, r.Src)
+			}
+			continue
+		}
+		if b.NextHop != "" && !r.Gw.Equal(net.ParseIP(b.NextHop)) {
+			return nil, fmt.Errorf("gateway %s uses next hop %v, expected %s", gateway, r.Gw, b.NextHop)
+		}
+		if r.MTU > 0 {
+			mtu = min(mtu, r.MTU)
+		}
+		if mtu < required {
+			return nil, fmt.Errorf("shared route to %s MTU %d requires at least %d", gateway, mtu, required)
+		}
+		return src, nil
+	}
+}
+
+var errReplaced = errors.New("device identity changed")
+
+func (d Device) lookup() (netlink.Link, error) {
+	l, err := netlink.LinkByName(d.Name)
+	if err != nil {
+		return nil, err
+	}
+	if device(l) != d {
+		return nil, fmt.Errorf("%s: %w", d.Name, errReplaced)
+	}
+	return l, nil
+}
+
+func (b *Binding) Check() error {
+	current, err := Inspect(b.Main.Name, nil)
+	if err != nil {
+		return err
+	}
+	if current.Namespace != b.Namespace || current.Main != b.Main {
+		return fmt.Errorf("shared uplink %s changed identity or namespace", b.Main.Name)
+	}
+	if b.LocalReceiver && len(current.Addresses) != 1 {
+		return fmt.Errorf("ambiguous shared gateway %s: %v", b.Main.Name, current.Addresses)
+	}
+	for _, p := range b.Addresses {
+		if !slices.Contains(current.Addresses, p) {
+			return fmt.Errorf("%s no longer owns %s", b.Main.Name, p)
+		}
+	}
+	if b.Host.Name != "" {
+		if _, err = b.Host.lookup(); err != nil {
+			return err
+		}
+	}
+	if b.Tap.Name != "" {
+		if _, err := b.Tap.lookup(); err != nil {
+			return fmt.Errorf("shared uplink lease holder unavailable: %w", err)
+		}
+	}
+	if b.Outbound != 0 {
+		f, err := findFilter(b.Host, b.Host.Name, b.Outbound)
+		if err != nil {
+			return err
+		}
+		if f == nil {
+			return errors.New("private uplink filter missing")
+		}
+	}
+	if b.Filter != 0 {
+		f, err := b.filter()
+		if err != nil {
+			return err
+		}
+		if f == nil {
+			return errors.New("shared uplink filter missing")
+		}
+	}
+	return nil
+}
+
+func PeerSupported() (bool, error) {
+	err := features.HaveProgramHelper(ebpf.SchedCLS, asm.FnRedirectPeer)
+	if errors.Is(err, ebpf.ErrNotSupported) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func nameSuffix() string { var n [6]byte; rand.Read(n[:]); return hex.EncodeToString(n[:]) }
+
+// CreatePair owns both ends, never the borrowed interface. A nil namespace
+// keeps the private receiver in the caller's namespace (VPP AF_PACKET).
+func (b *Binding) CreatePair(ns *netns.NetNS) (err error) {
+	if err = b.Check(); err != nil {
+		return err
+	}
+	if err = features.HaveProgramHelper(ebpf.SchedCLS, asm.FnRedirectNeigh); err != nil {
+		return fmt.Errorf("shared uplink needs redirect_neigh: %w", err)
+	}
+	b.LocalReceiver = ns == nil
+	suffix := nameSuffix()
+	attr := netlink.NewLinkAttrs()
+	attr.Name = "ch" + suffix
+	attr.MTU = ReceiveMTU
+	v := netlink.NewVeth(attr)
+	v.PeerName = "cp" + suffix
+	v.PeerMTU = ReceiveMTU
+	if ns != nil {
+		var stat syscall.Stat_t
+		if err = syscall.Fstat(int(ns.Handle()), &stat); err != nil {
+			return err
+		}
+		if stat.Ino == b.Namespace {
+			return errors.New("shared Transit requires a separate switch namespace")
+		}
+		b.Peer, err = PeerSupported()
+		if err != nil {
+			return err
+		}
+		v.PeerNamespace = netlink.NsFd(ns.Handle())
+	}
+	if err = netlink.LinkAdd(v); err != nil {
+		return fmt.Errorf("create private pair: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = netlink.LinkDel(v)
+		}
+	}()
+	host, err := netlink.LinkByName(attr.Name)
+	if err != nil {
+		return err
+	}
+	b.Host = device(host)
+	// fib_lookup checks IN_DEV_FORWARD on the lookup input, even for a
+	// simple egress check on Linux 5.10. Enable it only on our private veth.
+	if err = os.WriteFile("/proc/sys/net/ipv4/conf/"+b.Host.Name+"/forwarding", []byte("1"), 0600); err != nil {
+		return fmt.Errorf("private route lookup: %w", err)
+	}
+	if err = netlink.LinkSetUp(host); err != nil {
+		return err
+	}
+	up := func() error {
+		private, err := netlink.LinkByName(v.PeerName)
+		if err != nil {
+			return err
+		}
+		b.Private = device(private)
+		return netlink.LinkSetUp(private)
+	}
+	if ns != nil {
+		return ns.Do(up)
+	}
+	return up()
+}
+
+func (b *Binding) filter() (*netlink.BpfFilter, error) {
+	return findFilter(b.Main, b.Host.Name, b.Filter)
+}
+func findFilter(d Device, name string, id int) (*netlink.BpfFilter, error) {
+	l, err := d.lookup()
+	if err != nil {
+		return nil, err
+	}
+	list, err := netlink.FilterList(l, netlink.HANDLE_MIN_INGRESS)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range list {
+		if p, ok := f.(*netlink.BpfFilter); ok && p.Id == id && p.Name == name {
+			return p, nil
+		}
+	}
+	return nil, nil
+}
+
+func (b *Binding) Remove() error {
+	ns, err := namespace()
+	if err != nil {
+		return err
+	}
+	if ns != b.Namespace {
+		return fmt.Errorf("wrong namespace for %s", b.Main.Name)
+	}
+	var errs []error
+	if b.Filter != 0 {
+		f, err := b.filter()
+		if err == nil && f != nil {
+			err = netlink.FilterDel(f)
+		}
+		var missing netlink.LinkNotFoundError
+		if err != nil && !errors.As(err, &missing) && !errors.Is(err, errReplaced) {
+			errs = append(errs, err)
+		}
+	}
+	if b.Host.Name != "" {
+		l, err := b.Host.lookup()
+		if err == nil {
+			err = netlink.LinkDel(l)
+		}
+		var missing netlink.LinkNotFoundError
+		if err != nil && !errors.As(err, &missing) && !errors.Is(err, errReplaced) {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) == 0 && b.Persistent {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if _, err := b.Tap.lookup(); err != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return errors.New("timed out awaiting shared socket release")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return errors.Join(errs...)
+}

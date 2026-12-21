@@ -114,6 +114,7 @@ type StatusOutput struct {
 	GenerationBits uint8             `json:"generation_bits,omitempty"`
 	MgmtPlanes     []MgmtPlaneInfo   `json:"mgmt_planes,omitempty"`
 	MgmtServices   []MgmtServiceInfo `json:"mgmt_services,omitempty"`
+	TransitDevMode string            `json:"transit_dev_mode,omitempty"`
 	TransitDev     string            `json:"transit_dev,omitempty"`
 	TransitDevIP   string            `json:"transit_dev_ip,omitempty"`
 	Conditions     []Condition       `json:"conditions,omitempty"`

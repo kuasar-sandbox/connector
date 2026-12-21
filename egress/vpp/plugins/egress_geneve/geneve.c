@@ -60,6 +60,7 @@ typedef struct
 typedef struct
 {
   gp_profile_t profile;
+  uword *ports;
   u32 underlay_fib, mtu, inner_mtu;
   ip4_address_t next_hop;
 } gp_attachment_t;
@@ -90,12 +91,20 @@ typedef struct
 } gp_main_t;
 static gp_main_t gm;
 extern vlib_node_registration_t gp_input_node, gp_output_node;
-static u32 gp_discover (vlib_main_t *, const gp_key_t *, u32, const u8 *);
+static u32 gp_discover (vlib_main_t *, const gp_key_t *, u32, const u8 *, u16);
+
+static void
+gp_free_profiles (gp_attachment_t **profiles)
+{
+  gp_attachment_t *a;
+  vec_foreach (a, *profiles) clib_bitmap_free (a->ports);
+  vec_free (*profiles);
+}
 
 /* Configured source ranges are a filter, not an identity or a list of
  * provisioned peers. Lookup uses the packet's actual source address. */
 static gp_attachment_t *
-gp_match (u32 rx, u32 local, u32 peer)
+gp_match (u32 rx, u32 local, u32 peer, u16 port)
 {
   for (int bits = 32; bits >= 0; bits--)
     {
@@ -104,7 +113,8 @@ gp_match (u32 rx, u32 local, u32 peer)
       u32 mask = bits ? clib_host_to_net_u32 (~0U << (32 - bits)) : 0;
       gp_peer_key_t key = { rx, local, peer & mask, (u32)bits };
       uword *index = hash_get_mem (gm.by_peer, &key);
-      if (index)
+      /* A narrower source range may add ports to a broader one. */
+      if (index && clib_bitmap_get (gm.attachments[index[0]].ports, port))
         return &gm.attachments[index[0]];
     }
   return 0;
@@ -117,13 +127,10 @@ gp_admit_routed_peer (vlib_buffer_t *b, ip4_header_t *ip)
   if (ip->ip_version_and_header_length != 0x45 || ip->protocol != IP_PROTOCOL_UDP
       || b->current_length < sizeof (*ip) + sizeof (udp_header_t))
     return 0;
-  gp_attachment_t *a = gp_match (vnet_buffer (b)->sw_if_index[VLIB_RX], ip->dst_address.as_u32,
-                                 ip->src_address.as_u32);
-  if (!a)
-    return 0;
   udp_header_t *udp = (void *)(ip + 1);
-  u16 port = clib_net_to_host_u16 (udp->dst_port);
-  return a->profile.locator ? port == 6081 : port != 0;
+  return gp_match (vnet_buffer (b)->sw_if_index[VLIB_RX], ip->dst_address.as_u32,
+                   ip->src_address.as_u32, clib_net_to_host_u16 (udp->dst_port))
+         != 0;
 }
 
 /* A shared physical interface still has disjoint Geneve and SNAT addresses.
@@ -278,14 +285,14 @@ gp_input_one (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
   if (!peer_host || peer_host == ~0U || (peer_host >> 24) == 127 || (peer_host >> 28) == 14
       || key.peer_ip == key.local_ip)
     goto drop;
-  gp_attachment_t *attachment = gp_match (rx_if, key.local_ip, key.peer_ip);
+  u16 dport = clib_net_to_host_u16 (udp->dst_port);
+  gp_attachment_t *attachment = gp_match (rx_if, key.local_ip, key.peer_ip, dport);
   if (!attachment)
     {
       error = GP_ERR_NO_CONTEXT;
       goto drop;
     }
   gp_profile_t *profile = &attachment->profile;
-  u16 dport = clib_net_to_host_u16 (udp->dst_port);
   u8 has_locator = 0, has_critical = 0;
   for (u32 offset = 8; offset < 8 + optlen;)
     {
@@ -363,7 +370,7 @@ gp_input_one (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
        * packet is handed off intact, never used as a sandbox lease. */
       if (vm->thread_index)
         return GP_DISCOVER;
-      ci = gp_discover (vm, &key, rx_if, return_mac);
+      ci = gp_discover (vm, &key, rx_if, return_mac, dport);
       if (ci == ~0)
         {
           error = GP_ERR_NO_CONTEXT;
@@ -662,9 +669,9 @@ gp_destroy (vlib_main_t *vm, gp_context_t *c)
 /* Main-thread allocation; the worker barrier protects all vectors and hashes.
  * Every context holds the return marker learned from its original packet. */
 static u32
-gp_discover (vlib_main_t *vm, const gp_key_t *key, u32 rx, const u8 *mac)
+gp_discover (vlib_main_t *vm, const gp_key_t *key, u32 rx, const u8 *mac, u16 port)
 {
-  gp_attachment_t *matched = gp_match (rx, key->local_ip, key->peer_ip);
+  gp_attachment_t *matched = gp_match (rx, key->local_ip, key->peer_ip, port);
   if (!matched || !egress_policy_has_area (key->area))
     return ~0;
   gp_attachment_t a = *matched;
@@ -727,7 +734,7 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
   const char *op = cmd->path + 14;
   if (!strcmp (op, "abort"))
     {
-      vec_free (gm.pending);
+      gp_free_profiles (&gm.pending);
       gm.staging = 0;
       return 0;
     }
@@ -738,7 +745,7 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
                      &gm.timeouts[0], &gm.timeouts[1], &gm.timeouts[2], &gm.timeouts[3])
           || !idle || unformat_check_input (in) != UNFORMAT_END_OF_INPUT)
         return clib_error_return (0, "invalid inactivity timeout configuration");
-      vec_free (gm.pending);
+      gp_free_profiles (&gm.pending);
       gm.staging = 1;
       gm.pending_idle = idle;
       return 0;
@@ -749,7 +756,8 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
     {
       vlib_worker_thread_barrier_sync (vm);
       gp_attachment_t *candidate;
-      vec_foreach (candidate, gm.pending) if (egress_policy_vtep_conflict (candidate->profile.key.local))
+      vec_foreach (candidate,
+                   gm.pending) if (egress_policy_vtep_conflict (candidate->profile.key.local))
       {
         vlib_worker_thread_barrier_release (vm);
         return clib_error_return (0,
@@ -795,7 +803,7 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
       gp_context_t *c;
       pool_foreach (c, gm.contexts)
       {
-        a = gp_match (c->rx_if, c->key.local_ip, c->key.peer_ip);
+        a = gp_match (c->rx_if, c->key.local_ip, c->key.peer_ip, c->udp_dst);
         u32 hop = a ? (a->next_hop.as_u32 ? a->next_hop.as_u32 : c->key.peer_ip) : 0;
         if (!a || !egress_policy_has_area (c->key.area) || a->profile.locator != c->locator
             || hop != c->next_hop.as_u32
@@ -813,13 +821,13 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
           }
       }
       removed += egress_policy_flush_revoked ();
-      vec_free (old);
+      gp_free_profiles (&old);
       vlib_worker_thread_barrier_release (vm);
       vlib_cli_output (vm, "{\"committed\":true,\"terminated\":%u}", removed);
       return 0;
     }
   gp_attachment_t a = { 0 };
-  u32 underlay = ~0, tclass = 0, ttype = 0;
+  u32 underlay = ~0, tclass = 0, ttype = 0, first = 1, last = 65535;
   a.profile.key.rx = ~0;
   while (unformat_check_input (in) != UNFORMAT_END_OF_INPUT)
     {
@@ -843,6 +851,8 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
         ;
       else if (unformat (in, "tlv-type %u", &ttype))
         ;
+      else if (unformat (in, "ports %u %u", &first, &last))
+        ;
       else if (unformat (in, "locator port"))
         a.profile.locator = 0;
       else if (unformat (in, "locator vni"))
@@ -852,6 +862,11 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
       else
         return clib_error_return (0, "invalid attachment configuration");
     }
+  if (!first || last < first || last > 65535
+      || (a.profile.locator && (first != 1 || last != 65535)))
+    return clib_error_return (0, "invalid Geneve port range");
+  if (a.profile.locator)
+    first = last = 6081;
   a.underlay_fib = fib_table_find (FIB_PROTOCOL_IP4, underlay);
   u32 overhead = 50 + (a.profile.locator == 2 ? 8 : 0);
   if (a.profile.key.rx == ~0 || a.underlay_fib == ~0 || !a.profile.key.local
@@ -872,13 +887,18 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
     if ((prior->profile.key.peer & shared) != (a.profile.key.peer & shared))
       continue;
     gp_attachment_t x = *prior, y = a;
+    x.ports = y.ports = 0;
     x.profile.key.peer = y.profile.key.peer = 0;
     x.profile.key.prefix = y.profile.key.prefix = 0;
     if (clib_memcmp (&x, &y, sizeof (x)))
       return clib_error_return (0, "overlapping sources have conflicting ingress settings");
     if (prior->profile.key.prefix == a.profile.key.prefix)
-      return 0;
+      {
+        prior->ports = clib_bitmap_set_region (prior->ports, first, 1, last - first + 1);
+        return 0;
+      }
   }
+  a.ports = clib_bitmap_set_region (0, first, 1, last - first + 1);
   vec_add1 (gm.pending, a);
   return 0;
 }
@@ -927,11 +947,13 @@ gp_reaper (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
         egress_policy_flush_revoked ();
       if (any && ip4_reass_fib_retire_ready ())
         {
-          pool_foreach (c, gm.contexts) if (c->retired && !egress_policy_context_live (c->fib_index))
+          pool_foreach (c,
+                        gm.contexts) if (c->retired && !egress_policy_context_live (c->fib_index))
           {
             ip4_full_reass_purge_fib (c->fib_index);
             ip4_sv_reass_purge_fib (c->fib_index);
-            if (!egress_policy_context_retire (c->fib_index) && !nat44_ed_interface_bind (c->sw_if_index, 0))
+            if (!egress_policy_context_retire (c->fib_index)
+                && !nat44_ed_interface_bind (c->sw_if_index, 0))
               vec_add1 (expired, (u32)(c - gm.contexts));
           }
           vec_foreach (i, expired) gp_destroy (vm, pool_elt_at_index (gm.contexts, *i));

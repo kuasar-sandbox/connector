@@ -334,7 +334,12 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 	}
 
 	// Move transit device back
-	transitDevName := ctx.meta.TransitDevName()
+	if b := ctx.meta.Shared; b != nil {
+		if err := b.Remove(); err != nil {
+			return fmt.Errorf("remove shared transit: %w", err)
+		}
+	}
+	transitDevName := ctx.meta.TransitDev
 	if switchNs != nil && transitDevName != "" {
 		callerNs, err := netnsGetCurrent()
 		if err != nil {

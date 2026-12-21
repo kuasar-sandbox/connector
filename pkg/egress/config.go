@@ -34,19 +34,20 @@ type Config struct {
 }
 type Interface struct {
 	Name    string `json:"name"`
-	Address string `json:"address"`
-	MTU     uint32 `json:"mtu"`
+	Address string `json:"address,omitempty"`
+	MTU     uint32 `json:"mtu,omitempty"`
 }
 type Attachment struct {
-	Name      string    `json:"name"`
-	Interface string    `json:"interface"`
-	Peer      StringSet `json:"peer,omitempty"`
-	NextHop   string    `json:"next_hop,omitempty"`
-	Locator   string    `json:"locator,omitempty"`
-	TLVClass  uint32    `json:"tlv_class,omitempty"`
-	TLVType   uint32    `json:"tlv_type,omitempty"`
-	MTU       uint32    `json:"mtu,omitempty"`
-	InnerMTU  uint32    `json:"inner_mtu,omitempty"`
+	Name        string    `json:"name"`
+	Interface   string    `json:"interface"`
+	Peer        StringSet `json:"peer,omitempty"`
+	NextHop     string    `json:"next_hop,omitempty"`
+	Locator     string    `json:"locator,omitempty"`
+	GenevePorts portSet   `json:"geneve_ports,omitempty"`
+	TLVClass    uint32    `json:"tlv_class,omitempty"`
+	TLVType     uint32    `json:"tlv_type,omitempty"`
+	MTU         uint32    `json:"mtu,omitempty"`
+	InnerMTU    uint32    `json:"inner_mtu,omitempty"`
 }
 
 // Match is the normalized native rule; Area owns the public set syntax.
@@ -309,6 +310,10 @@ func (c *Config) Validate() error {
 		if _, ok := interfaces[i.Name]; ok {
 			return errors.New("duplicate interface")
 		}
+		if i.shared() {
+			interfaces[i.Name] = i
+			continue
+		}
 		p, e := netip.ParsePrefix(i.Address)
 		if e != nil || !p.Addr().Is4() {
 			return fmt.Errorf("invalid interface address %q", i.Address)
@@ -356,7 +361,10 @@ func (c *Config) Validate() error {
 		if !ok {
 			return errors.New("attachment references unknown interface")
 		}
-		addr := netip.MustParsePrefix(i.Address)
+		addr, _ := netip.ParsePrefix(i.Address)
+		if i.shared() && a.NextHop != "" {
+			return errors.New("shared attachment must omit next_hop")
+		}
 		// The outer destination demultiplexes Geneve from NAT return traffic.
 		// An interface may serve both roles when these addresses are distinct.
 		if _, conflict := snat[addr.Addr().String()]; conflict {
@@ -377,6 +385,14 @@ func (c *Config) Validate() error {
 		}
 		if a.Locator == "" {
 			a.Locator = "port"
+		}
+		if a.GenevePorts != nil {
+			if a.Locator != "port" || len(a.GenevePorts) == 0 {
+				return errors.New("geneve_ports requires a non-empty port locator set")
+			}
+			a.GenevePorts = a.GenevePorts.normalized()
+		} else if i.shared() && a.Locator == "port" {
+			return errors.New("shared port locator requires geneve_ports")
 		}
 		switch a.Locator {
 		case "port", "vni":
@@ -402,14 +418,18 @@ func (c *Config) Validate() error {
 		if a.Locator == "tlv" {
 			overhead += 8
 		}
-		if a.MTU > i.MTU || a.MTU < overhead+68 {
+		if (!i.shared() && a.MTU > i.MTU) || (a.MTU != 0 && (a.MTU < overhead+68 || a.MTU > 65535)) {
 			return errors.New("transit MTU cannot carry IPv4 plus Geneve")
 		}
 		if a.InnerMTU < 68 || a.InnerMTU > 65535-overhead {
 			return errors.New("invalid sandbox inner_mtu")
 		}
 		for _, prior := range c.Attachments[:n] {
-			priorIP := netip.MustParsePrefix(interfaces[prior.Interface].Address).Addr()
+			if prior.Interface != a.Interface && (i.shared() || interfaces[prior.Interface].shared()) {
+				continue
+			}
+			priorAddr, _ := netip.ParsePrefix(interfaces[prior.Interface].Address)
+			priorIP := priorAddr.Addr()
 			if priorIP != addr.Addr() || !sourcesOverlap(prior.Peer, a.Peer) {
 				continue
 			}
@@ -418,6 +438,7 @@ func (c *Config) Validate() error {
 			}
 			x, y := prior, *a
 			x.Name, y.Name, x.Peer, y.Peer = "", "", nil, nil
+			x.GenevePorts, y.GenevePorts = nil, nil
 			if !reflect.DeepEqual(x, y) {
 				return errors.New("overlapping peer ranges have conflicting ingress or locator settings")
 			}
@@ -444,6 +465,9 @@ func (c *Config) ValidateArea(a Area) error {
 		}
 		if iface == nil {
 			return errors.New("Pool references unknown interface")
+		}
+		if iface.shared() {
+			return errors.New("shared interface cannot be a dedicated Pool")
 		}
 		hop, err := ipv4(p.NextHop)
 		if err != nil {

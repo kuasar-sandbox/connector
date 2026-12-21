@@ -1,0 +1,232 @@
+package uplink
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+
+	"github.com/cilium/ebpf"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// Relay is owned by a single control-plane writer. No socket uses REUSEADDR,
+// REUSEPORT or BINDTODEVICE: those can permit a second matching bind.
+type Relay struct {
+	*Binding
+	objects *ebpf.Collection
+	tap     *os.File
+	sockets map[netip.AddrPort]int
+	holder  *os.Process
+}
+
+func attach(d Device, name string, p *ebpf.Program) (int, error) {
+	if _, err := d.lookup(); err != nil {
+		return 0, err
+	}
+	q := &netlink.GenericQdisc{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: d.Index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT}, QdiscType: "clsact"}
+	if err := netlink.QdiscAdd(q); err != nil && !errors.Is(err, unix.EEXIST) {
+		return 0, err
+	}
+	info, err := p.Info()
+	if err != nil {
+		return 0, err
+	}
+	id, ok := info.ID()
+	if !ok {
+		return 0, errors.New("missing BPF program id")
+	}
+	f := &netlink.BpfFilter{FilterAttrs: netlink.FilterAttrs{LinkIndex: d.Index, Parent: netlink.HANDLE_MIN_INGRESS, Priority: 1, Protocol: unix.ETH_P_IP, Handle: uint32(id)}, Fd: p.FD(), Name: name, DirectAction: true}
+	for ; f.Priority != 0; f.Priority++ {
+		err = netlink.FilterAdd(f)
+		if err == nil {
+			return int(id), nil
+		}
+		if !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.EINVAL) {
+			break
+		}
+		if f.Priority >= 256 {
+			break
+		}
+	}
+	return 0, fmt.Errorf("attach ingress on %s: %w", d.Name, err)
+}
+
+func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
+	if err = b.Check(); err != nil {
+		return nil, err
+	}
+	r = &Relay{Binding: b, sockets: make(map[netip.AddrPort]int)}
+	defer func(r *Relay) {
+		if err != nil {
+			r.release()
+		}
+	}(r)
+	attr := netlink.NewLinkAttrs()
+	attr.Name = "cf" + b.Host.Name[2:]
+	attr.MTU = ReceiveMTU
+	tap := &netlink.Tuntap{LinkAttrs: attr, Mode: netlink.TUNTAP_MODE_TAP, Flags: netlink.TUNTAP_DEFAULTS | netlink.TUNTAP_NO_PI, NonPersist: true, Queues: 1}
+	if err = netlink.LinkAdd(tap); err != nil {
+		return nil, fmt.Errorf("create reassembly TAP: %w", err)
+	}
+	r.tap = tap.Fds[0]
+	if err = netlink.LinkSetUp(tap); err != nil {
+		return nil, err
+	}
+	tapLink, err := netlink.LinkByName(attr.Name)
+	if err != nil {
+		return nil, err
+	}
+	if err = netlink.LinkSetMTU(tapLink, ReceiveMTU-14); err != nil {
+		return nil, err
+	}
+	b.Tap = device(tapLink)
+	spec, err := loadRelay()
+	if err != nil {
+		return nil, err
+	}
+	prog, unused := "from_main", "from_main_peer"
+	if b.Peer {
+		prog, unused = unused, prog
+	}
+	delete(spec.Programs, unused)
+	cfg := relayRelayConfig{Main: uint32(b.Main.Index), Host: uint32(b.Host.Index), Tap: uint32(tapLink.Attrs().Index)}
+	for i, s := range []string{b.Private.MAC, b.Host.MAC} {
+		mac, err := net.ParseMAC(s)
+		if err != nil {
+			return nil, err
+		}
+		copy(cfg.L2[i*6:], mac)
+	}
+	if err = spec.Variables["config"].Set(cfg); err != nil {
+		return nil, err
+	}
+	if r.objects, err = ebpf.NewCollection(spec); err != nil {
+		return nil, fmt.Errorf("load shared uplink programs: %w", err)
+	}
+	if _, err = attach(device(tapLink), b.Host.Name, r.objects.Programs["reinject"]); err != nil {
+		return nil, err
+	}
+	if b.Outbound, err = attach(b.Host, b.Host.Name, r.objects.Programs["to_main"]); err != nil {
+		return nil, err
+	}
+	if b.LocalReceiver {
+		if _, err = attach(b.Private, b.Host.Name, r.objects.Programs["after_packet"]); err != nil {
+			return nil, err
+		}
+	}
+	if err = r.Reserve(ports); err != nil {
+		return nil, err
+	}
+	if b.Filter, err = attach(b.Main, b.Host.Name, r.objects.Programs[prog]); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// Reserve acquires all additions before changing any live socket. On reload,
+// call Publish only after the native configuration has committed.
+func (r *Relay) Reserve(ports []uint16) (err error) {
+	if len(ports) == 0 || slices.Contains(ports, 0) {
+		return errors.New("empty or invalid shared Geneve port set")
+	}
+	if err = r.Check(); err != nil {
+		return err
+	}
+	var added []netip.AddrPort
+	defer func() {
+		if err != nil {
+			for _, ap := range added {
+				r.drop(ap)
+			}
+		}
+	}()
+	for _, p := range r.Addresses {
+		for _, port := range ports {
+			ap := netip.AddrPortFrom(p.Addr(), port)
+			if _, ok := r.sockets[ap]; ok {
+				continue
+			}
+			fd, e := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+			if e != nil {
+				return fmt.Errorf("reserve UDP %s on %s: %w", ap, r.Main.Name, e)
+			}
+			r.sockets[ap] = fd
+			added = append(added, ap)
+			if err = unix.Bind(fd, &unix.SockaddrInet4{Addr: ap.Addr().As4(), Port: int(port)}); err != nil {
+				return fmt.Errorf("exclusive UDP %s on %s: %w", ap, r.Main.Name, err)
+			}
+			if err = r.objects.Maps["leases"].Update(uint32(fd), uint32(0), ebpf.UpdateNoExist); err != nil {
+				return fmt.Errorf("register UDP %s: %w", ap, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Relay) drop(ap netip.AddrPort) {
+	fd := r.sockets[ap]
+	_ = r.objects.Maps["leases"].Delete(uint32(fd))
+	_ = unix.Close(fd)
+	delete(r.sockets, ap)
+}
+
+func (r *Relay) Publish(ports []uint16) error {
+	if len(ports) == 0 {
+		return errors.New("empty shared Geneve port set")
+	}
+	keep := make(map[uint16]bool, len(ports))
+	for _, port := range ports {
+		keep[port] = true
+	}
+	for _, p := range r.Addresses {
+		for port := range keep {
+			ap := netip.AddrPortFrom(p.Addr(), port)
+			fd, ok := r.sockets[ap]
+			if !ok {
+				return fmt.Errorf("no lease for UDP %s", ap)
+			}
+			if err := r.objects.Maps["leases"].Update(uint32(fd), uint32(1), ebpf.UpdateExist); err != nil {
+				return err
+			}
+		}
+		address := p.Addr().As4()
+		if err := r.objects.Maps["local_ips"].Put(address, binary.NativeEndian.Uint16(binary.BigEndian.AppendUint16(nil, ports[0]))); err != nil {
+			return err
+		}
+	}
+	for ap := range r.sockets {
+		if !keep[ap.Port()] {
+			r.drop(ap)
+		}
+	}
+	return nil
+}
+
+func (r *Relay) release() {
+	for ap := range r.sockets {
+		r.drop(ap)
+	}
+	if r.tap != nil {
+		r.tap.Close()
+	}
+	if r.objects != nil {
+		r.objects.Close()
+	}
+}
+
+func (r *Relay) Close() error {
+	err := r.Remove()
+	r.release()
+	return err
+}
+
+// Fragments runs the receive slow path for a foreground gateway.
+func (r *Relay) Fragments(ctx context.Context) error {
+	return fragments(r.tap, func() bool { return ctx.Err() == nil })
+}

@@ -72,6 +72,23 @@ Egress 是通过文件配置的 IPv4 Geneve 转发网关，提供有序 ACL、TC
 
 `peer` 可填写单个 IPv4 地址、CIDR 网段、包含首尾的 IP 范围，或它们的列表，例如 `["198.18.0.2", "203.0.113.0/24"]`；省略或空列表不额外限制来源，实际 peer 从外层源 IP 获取。`next_hop` 省略时对实际 peer 按直连回程处理，路由接入应指定同链路路由器。报文 VNI 直接选择已配置 Area，不按 attachment 重复登记 Area。同一入口和外层网关地址的来源范围重叠时，解码、MTU 和回程约定必须一致，否则整批拒绝。同一网关/来源范围不能指向不同回程设备；不同 peer 范围可以跨设备复用网关地址。远端 transit 与 Pool 可以共用接口，但 Geneve 网关地址必须与 SNAT 地址分离；本地专用 veth 保持独立。Geneve 接入字段和不透明回程 MAC 不提供密码学认证，underlay 资源归属必须防止发送方伪造。
 
+#### 共享 Geneve 入口
+
+在 Linux 已配置唯一 IPv4 地址的 UP 接口上，同时省略 `address` 和 `mtu`。共享入口省略 `next_hop`，回程走 Linux 路由和邻居。Pool 仍可使用其他专用接口。以下为网关配置片段。
+
+```yaml
+interfaces:
+  - name: eth0
+attachments:
+  - name: workers
+    interface: eth0
+    peer: 198.18.1.0/24
+    locator: port
+    geneve_ports: [61000, "61002-61005"]
+```
+
+`port` 在共享入口必须声明 `geneve_ports`，专用入口省略时接受全部非零端口。`vni` 与 `tlv` 固定使用 UDP 6081，须省略该字段。仅按实际来源合并匹配 attachment 的端口。收窄集合会撤销失去准入的连接，最后一个使用者退出后才归还端口。入站归属与端口独占、TC 及分片要求见[借用 Linux 主口](vswitch_zh.md#借用-linux-主口)。`egress validate` 离线检查声明，`serve` 启动时核对设备并独占端口。替换主口前先停止服务。
+
 ## 文件与 reload
 
 主配置和 Area 文件采用 YAML，同时接受其 JSON 子集。`areas` 可包含内联 Area 对象，`area_files` 列出每个包含一个 Area 对象的文件，其相对路径以主配置所在目录解析。两者组成一个完整校验集合。未知字段、重复成员、重复 Area、无效引用、尾随值均被拒绝。

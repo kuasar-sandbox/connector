@@ -72,6 +72,23 @@ Use externally owned transit devices instead of `egress link prepare/start`. Rou
 
 `peer` accepts an IPv4 address, CIDR, inclusive IP range, or a list of these, for example `["198.18.0.2", "203.0.113.0/24"]`; omission or an empty list adds no source filter. The actual peer always comes from the outer source IP. An omitted `next_hop` uses the actual peer as a directly reachable next hop; routed peers require an on-link router. Packet VNI selects a configured Area without per-attachment Area registration. Overlapping source ranges for the same ingress/gateway must agree on decoding, MTU and return routing or the complete candidate is rejected. The same gateway/source range cannot select different return devices; disjoint peer ranges may reuse a gateway address across devices. Remote transit and Pool exits may share an interface when their Geneve gateway and SNAT addresses are distinct; the local dedicated veth remains separate. Geneve access fields and the opaque return MAC are not cryptographic authentication; underlay ownership must prevent sender impersonation.
 
+#### Shared Geneve ingress
+
+On an UP Linux device with one existing IPv4 address, omit both `address` and `mtu`. Omit `next_hop` for shared attachments. Linux routes the return tunnel and resolves its neighbor. Pools can still use separate dedicated interfaces. Example gateway fragment follows.
+
+```yaml
+interfaces:
+  - name: eth0
+attachments:
+  - name: workers
+    interface: eth0
+    peer: 198.18.1.0/24
+    locator: port
+    geneve_ports: [61000, "61002-61005"]
+```
+
+Shared `port` attachments require `geneve_ports`. Dedicated attachments accept all nonzero ports when omitted. `vni` and `tlv` use UDP 6081 and reject the field. Only attachments matching the actual source contribute ports. Narrowing a set revokes affected contexts. The last use of a port must end before release. See [Borrowing a Linux uplink](vswitch.md#borrowing-a-linux-uplink) for exclusive binds, TC and fragmentation. `egress validate` checks the declarations offline. `serve` verifies device identity and acquires sockets. Stop the service before replacing the primary interface.
+
 ## Files and reload
 
 The main and Area files use YAML, including its JSON subset. `areas` may contain inline Area objects; `area_files` lists files containing one Area object each, resolved relative to the main file. Both sources form one validated set. Unknown fields, duplicate members, duplicate Areas, invalid references, and trailing values are rejected.

@@ -20,7 +20,7 @@ CGO_ENABLED=1 go test -tags=integration -count=1 -v \
     -exec 'sudo -n env REQUIRE_CONNECTOR_STATS=1' \
     -run 'TestNativeStatsReal|TestVerifyCurrentSwitchWithRealPinnedMaps' ./pkg/vswitch
 CGO_ENABLED=1 go test -tags=integration -count=1 -v \
-    -exec 'sudo -n env REQUIRE_CONNECTOR_BPF=1' ./pkg/internal/bpf
+    -exec 'sudo -n env REQUIRE_CONNECTOR_BPF=1' ./pkg/internal/bpf ./pkg/internal/uplink
 CGO_ENABLED=1 go test -tags=integration -count=1 -v \
     -exec 'sudo -n env REQUIRE_CONNECTOR_EGRESS=1' -run TestLocalLink ./pkg/egress
 CGO_ENABLED=0 go vet ./...

@@ -526,6 +526,16 @@ provision(`ifindex != 0`)、已 attach(inner IP 为真实 IP,故 `ip` 字段总�
 (`RecvFd`/`RecvFds`/`RecvFdsWithNetns`)与源码树示例 `examples/tapfd_receiver/`。
 普通 Unix 字节流 listener 并不等于实现了 SCM_RIGHTS 接收。
 
+### 借用 Linux 主口
+
+在 Worker 上使用 `--transit-dev=eth0 --transit-dev-mode=shared`，或在配置文件中写 `transit_dev_mode: shared`。保留默认 `managed` 可继续使用专用设备、无 Transit 或本地 `egress link`。共享模式要求主口在调用方网络命名空间中已启用并配置 IPv4，交换机位于独立命名空间。启动、挂接、启用端口、查询状态和停止时都要使用主口所在的命名空间。
+
+- `transit_dev_addr` 省略或设为 `auto` 时，每次 Attach 和 SetPortUp 按实际 Gateway 选路。静态值核对现有地址、前缀和下一跳。Linux 继续管理主口、邻居、地址、路由、MTU 和卸载设置。
+- `transit_dev_mtu` 只限制上限。共享模式创建的 TAP 和 veth 默认使用 1500 与链路预算中的较小值，也可用 `--mtu` 指定更小的值。1500 字节上联使用 Ether 封装时默认端口 MTU 为 1436，TLV 为 1428。目的路由 MTU 更小或携带额外 options 时，须提前调小端口。超出预算会拒绝发布。
+- 接收端独占 `geneve_port_base + slot_id` 或固定的 UDP 6081。为每个主口地址和端口预留 socket 和文件描述符，避免与同址 NAT 共用端口。启动期间还需为跨进程交接预留文件描述符。持有进程 `connector-uplink-guardian` 与交换机同寿命，服务管理器须保留它。持有者退出后端口可归还 Linux，旧 TC 规则失效。状态显示不可用时先排空并 stop，再重建交换机。升级或降级经过共享模式时也应先用创建版本 stop。
+- 需要 TC、BPF socket local storage、`redirect_neigh`、veth、`/dev/net/tun` 和私有 veth 的 IPv4 转发开关写权限。只在这个私有设备上启用转发以检查出站路由。跨命名空间优先使用 `redirect_peer`，内核明确缺少该 helper 时使用普通重定向。保留主口已有 TC 规则，未归属流量继续后续分类。已有规则若提前终止处理，须先协调优先级。
+- 共享主 IP 的 UDP 分片经私有 TAP 重组后从原主口重新分类。每个上联最多 128 个并发数据报，载荷缓冲区约 8 MiB，超时两秒。重叠、越界和超限报文丢弃。
+
 ### MTU 校验
 
 GENEVE 封装增加报文长度,必须保证
@@ -537,7 +547,7 @@ GENEVE 封装增加报文长度,必须保证
 | Ether-over-GENEVE | 上述 + 内层 ETH(14) = **64** |
 
 上述是实现采用的配置校验 budget。TLV 即使没有 opaque options 也至少多 8 bytes。
-**当前两阶段 provision 不把 --mtu 传给新建 TAP/veth 端口**:BPF SwitchConfig 无
+**managed 模式下两阶段 provision 不把 --mtu 传给新建 TAP/veth 端口**:BPF SwitchConfig 无
 MTU 字段,provision 以 kernel defaults 创建设备。请求值用于管理设备与初始 transit
 budget 检查;必须读取实际端口 MTU,不能假定 flag 已设置端口。`--transit-dev-mtu`:未指定——不改 transit
 MTU,启动时至少校验 fixed locator overhead;`auto`——自动设为
@@ -631,12 +641,12 @@ TC/设备管理仍需对应网络权限。
 |---|---|---|
 | L1 | inner_ip CAS 早于全部 transit/options 更新,不是数据面多字段原子事务;没有有界 1µs 窗口或无条件丢包保证。 | 复用前停止/关闭原 consumer,新 consumer 等 attach 成功再使用;失败后核对状态,协议处理暂态丢包。 |
 | L2 | detach 前外部销毁 sandbox netns,可能设备已消失但 slot 仍 Allocated。 | 确认旧 consumer 已退出并核对所有权/设备;按剩余状态使用明确的 detach --skip-device 或 forced stop。容量受 MAX_PORTS 限制。 |
-| L3 | 物理 transit 故障 | 仅在已有上游冗余时可依赖它;Connector 自身只有单 transit。启动要求 DOWN,防止接管活跃网卡。 |
+| L3 | 物理 transit 故障 | 仅在已有上游冗余时可依赖它;Connector 自身只有单 transit。managed 启动要求 DOWN,防止接管活跃网卡。 |
 | L4 | MAX_PORTS=4096 | 扩大容量需同步 BPF/Go 边界和固定 12-bit locator ABI,不只是修改一个常量。 |
 | L5 | 宽 extraction CIDR 引入非预期管理流量,slot 合计只容纳三个 CIDR。 | 使用 /32 等窄匹配并检查实际 slots。 |
 | L6 | mgmt-service target 不可达,特别是 loopback。 | 校验 VIP/extraction 与 target 唯一性,部署仍需路由/listener/loopback route_localnet。 |
 | L7 | 旧 switch 缺少发布 ABI,或当前 switch 缺少必需的 geneve_opts map | Attach/Detach 在修改状态前拒绝;经管理流程查询、停止并重建。无旧 attachment 回退、无在线 map/program 迁移。 |
-| L8 | --mtu 不传播到新 provision 的 TAP/veth 端口 | 检查实际设备 MTU 与完整 underlay budget([MTU 校验](#mtu-校验));初始检查或旧版帮助文字不证明端口值已生效。 |
+| L8 | managed 模式的 --mtu 不传播到新 provision 的 TAP/veth 端口 | 检查实际设备 MTU 与完整 underlay budget([MTU 校验](#mtu-校验));初始检查或旧版帮助文字不证明端口值已生效。 |
 
 ## 可靠性
 

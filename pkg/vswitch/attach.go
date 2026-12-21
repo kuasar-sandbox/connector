@@ -141,14 +141,13 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 		return nil, fmt.Errorf("write GENEVE options for port %d: %w", slotID+1, err)
 	}
 
-	// Fixed locator overhead was checked at switch start. Recheck every non-zero
-	// wire option budget (including the generated TLV locator) against the
-	// selected port's actual MTU before moving a device or delivering a tap FD.
-	if totalGeneveOptsLen != 0 {
-		if err := validateAttachMTUFn(s, slotID, portKind, int(totalGeneveOptsLen)); err != nil {
-			rollbackClaim()
-			return nil, err
-		}
+	source, err := s.transitSource(slotID, portKind, opts.TransitGatewayIP, int(totalGeneveOptsLen))
+	if err != nil {
+		rollbackClaim()
+		return nil, err
+	}
+	if s.meta != nil && s.meta.Shared != nil {
+		s.mmapSlots.UpdateSlotFields(slotID, func(item *SlotItem) { item.TransitIp = source })
 	}
 
 	// Move port device from port namespace to target sandbox namespace.

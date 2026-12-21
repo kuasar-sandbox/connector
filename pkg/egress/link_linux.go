@@ -326,7 +326,7 @@ func inspectLink(s *linkState) (LinkStatus, error) {
 		status.SwitchRunning = true
 		status.ActivePorts = sw.PortsUsed
 		status.SwitchConditions = sw.Conditions
-		if sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
+		if sw.TransitDevMode == "shared" || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
 			return status, errors.New("vSwitch configuration does not own this transit attachment")
 		}
 	} else if !vswitch.IsNotExist(err) {
@@ -463,7 +463,7 @@ func CheckLink(c LinkConfig) (LinkStatus, error) {
 	return inspectLink(s)
 }
 func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
-	if sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
+	if sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
 		return errors.New("switch config does not match managed link")
 	}
 	return nil
@@ -508,7 +508,7 @@ func StopLocalSwitch(c LinkConfig) error {
 		return err
 	}
 	if current, e := vswitch.Status(c.Switch); e == nil {
-		if current.SwitchNetNS != c.SwitchNS || current.TransitDev != c.Transit {
+		if current.TransitDevMode == "shared" || current.SwitchNetNS != c.SwitchNS || current.TransitDev != c.Transit {
 			return errors.New("vSwitch does not belong to managed attachment")
 		}
 	} else if !vswitch.IsNotExist(e) {
@@ -584,7 +584,7 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 		}
 	}
 	if current, statusErr := vswitch.Status(c.Switch); statusErr == nil {
-		if current.SwitchNetNS != c.SwitchNS || current.TransitDev != c.Transit {
+		if current.TransitDevMode == "shared" || current.SwitchNetNS != c.SwitchNS || current.TransitDev != c.Transit {
 			return nil, errors.New("vSwitch does not belong to managed attachment")
 		}
 	} else if !vswitch.IsNotExist(statusErr) {

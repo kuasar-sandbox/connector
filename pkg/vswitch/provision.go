@@ -265,7 +265,16 @@ func ProvisionPorts(switchName string, opts ProvisionOptions) (*ProvisionOutput,
 	// Pre-query transit info for slot writes
 	var transitIfindex int
 	var transitIP uint32
-	if meta.TransitDevName() != "" {
+	if b := meta.Shared; b != nil {
+		if err := b.Check(); err != nil {
+			return nil, err
+		}
+		idx, err := netlinkGetLinkIndexInNs(switchNs, b.Private.Name)
+		if err != nil || idx != b.Private.Index {
+			return nil, fmt.Errorf("shared Transit endpoint %s missing or replaced", b.Private.Name)
+		}
+		transitIfindex = idx
+	} else if meta.TransitDevName() != "" {
 		var err error
 		transitIfindex, err = netlinkGetLinkIndexInNs(switchNs, meta.TransitDevName())
 		if err != nil {
@@ -330,6 +339,18 @@ func ProvisionPorts(switchName string, opts ProvisionOptions) (*ProvisionOutput,
 			return nil, fmt.Errorf("slot %d: %w", slotID, err)
 		}
 
+		if b := meta.Shared; b != nil {
+			name := TapDeviceName(switchName, slotID)
+			if opts.Mode == PortKindVeth {
+				name = PeerDeviceName(switchName, slotID)
+				if err = netlinkSetMTUInNs(portNs, fmt.Sprintf("%s-p%d", switchName, slotID+1), b.PortMTU); err != nil {
+					return nil, fmt.Errorf("shared port MTU: %w", err)
+				}
+			}
+			if err = netlinkSetMTUInNs(switchNs, name, b.PortMTU); err != nil {
+				return nil, fmt.Errorf("shared port MTU: %w", err)
+			}
+		}
 		// ── Unified tail: update slot and reverse index in correct order ──
 
 		// Step 1: Delete stale reverse entry (avoid old mapping lingering)

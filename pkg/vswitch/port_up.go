@@ -57,12 +57,9 @@ func (s *switchContext) SetPortUp(opts PortUpOptions) error {
 	if err != nil {
 		return err
 	}
-	// Match Attach's wire-option MTU rules; no new netns dependency for an
-	// option-free configuration. The switch-side peer remains in switch-netns.
-	if wireLen != 0 {
-		if err := validateAttachMTUFn(s, id, SlotPortKind(slot), int(wireLen)); err != nil {
-			return err
-		}
+	source, err := s.transitSource(id, SlotPortKind(slot), opts.TransitGatewayIP, int(wireLen))
+	if err != nil {
+		return err
 	}
 	if s.mmapSlots.GetInnerIP(id) != current {
 		return fmt.Errorf("port %d was taken over during set-port-up", opts.Port)
@@ -76,6 +73,9 @@ func (s *switchContext) SetPortUp(opts PortUpOptions) error {
 		return fmt.Errorf("port %d was taken over during set-port-up", opts.Port)
 	}
 	s.mmapSlots.UpdateSlotFields(id, func(item *SlotItem) {
+		if s.meta != nil && s.meta.Shared != nil {
+			item.TransitIp = source
+		}
 		item.GeneveOptsLen = value.Len
 		item.TransitGatewayIp = bpf.IPToUint32(opts.TransitGatewayIP)
 		item.TransitGeneveVni = opts.TransitGeneveVNI

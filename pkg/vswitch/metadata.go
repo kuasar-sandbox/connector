@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/cilium/ebpf"
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 )
@@ -16,6 +17,7 @@ type SwitchMetadata struct {
 	Version           int               `json:"version,omitempty"`
 	SwitchNetNS       string            `json:"switch_netns"`
 	PortNetNS         string            `json:"port_netns"`
+	Shared            *uplink.Binding   `json:"-"`
 	TransitDev        string            `json:"transit_dev,omitempty"`
 	TransitDevAddr    string            `json:"transit_dev_addr,omitempty"`
 	TransitDevNexthop string            `json:"transit_dev_nexthop,omitempty"`
@@ -39,7 +41,26 @@ func (m *SwitchMetadata) SwitchNetnsName() string { return m.SwitchNetNS }
 func (m *SwitchMetadata) PortNetnsName() string { return m.PortNetNS }
 
 // TransitDevName returns the transit device name.
-func (m *SwitchMetadata) TransitDevName() string { return m.TransitDev }
+func (m *SwitchMetadata) TransitDevName() string {
+	if m.Shared != nil {
+		return m.Shared.Main.Name
+	}
+	return m.TransitDev
+}
+
+func (m *SwitchMetadata) transitMode() string {
+	if m.Shared != nil {
+		return "shared"
+	}
+	return ""
+}
+
+// The old reader expects a string in transit_dev. An object makes it reject
+// shared switches before it can treat a borrowed interface as movable.
+type sharedMetadata struct {
+	*SwitchMetadata
+	Binding *uplink.Binding `json:"transit_dev"`
+}
 
 // TransitDevAddrStr returns the transit device address (CIDR format, e.g. "192.168.1.2/24").
 func (m *SwitchMetadata) TransitDevAddrStr() string { return m.TransitDevAddr }
@@ -80,7 +101,11 @@ func (m *SwitchMetadata) MgmtServiceInfos() []MgmtServiceInfo {
 
 // SaveMetadata serializes metadata as JSON and writes it to the BPF metadata map.
 func SaveMetadata(metadataMap BPFMap, meta *SwitchMetadata) error {
-	data, err := json.Marshal(meta)
+	var value any = meta
+	if meta.Shared != nil {
+		value = sharedMetadata{meta, meta.Shared}
+	}
+	data, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
@@ -113,7 +138,12 @@ func LoadMetadata(metadataMap BPFMap) (*SwitchMetadata, error) {
 	}
 	var meta SwitchMetadata
 	if err := json.Unmarshal(trimmed, &meta); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
+		shared := sharedMetadata{SwitchMetadata: &SwitchMetadata{}}
+		if json.Unmarshal(trimmed, &shared) != nil || shared.Binding == nil || shared.Binding.Main.Name == "" || shared.Binding.Host.Name == "" || shared.Binding.Filter == 0 {
+			return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
+		}
+		meta = *shared.SwitchMetadata
+		meta.Shared = shared.Binding
 	}
 	return &meta, nil
 }
@@ -124,6 +154,9 @@ func UpdateSwitchMetadata(metadataMap BPFMap, cfg *Config) error {
 		SwitchNetNS: cfg.SwitchNetNS,
 		PortNetNS:   cfg.PortNetNS,
 		TransitDev:  cfg.TransitDev,
+	}
+	if cfg.TransitDevMode == "shared" {
+		meta.TransitDev = ""
 	}
 	if cfg.TransitAddr != nil {
 		meta.TransitDevAddr = cfg.TransitAddr.String()

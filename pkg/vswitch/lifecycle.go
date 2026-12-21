@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuasar-sandbox/connector/pkg/dhcp"
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
 )
@@ -86,6 +87,10 @@ func validateTransitDeviceEarly(cfg *Config) error {
 		return nil
 	}
 
+	if cfg.TransitDevMode == "shared" {
+		_, err := uplink.Inspect(cfg.TransitDev, cfg.TransitAddr)
+		return err
+	}
 	// Safety check: ensure transit device is DOWN
 	isDown, err := netlinkIsLinkDown(cfg.TransitDev)
 	if err != nil {
@@ -326,7 +331,7 @@ func createMgmtPlanes(cfg *Config, switchNs *netns.NetNS, objects *bpf.Objects, 
 // Port veths that don't exist yet (e.g., in StartReserved) use the kernel
 // default MTU that ProvisionPorts will assign.
 func validateMTUSlowPath(cfg *Config, switchNs *netns.NetNS) error {
-	if cfg.MTU != 0 || cfg.TransitDev == "" {
+	if cfg.TransitDevMode == "shared" || cfg.MTU != 0 || cfg.TransitDev == "" {
 		return nil
 	}
 
@@ -507,6 +512,9 @@ func buildStartOutput(cfg *Config, mgmtPlanes []MgmtPlaneInfo, transitDevIP stri
 	if cfg.TransitDev != "" {
 		output.TransitType = "overlay-geneve"
 		output.TransitDev = cfg.TransitDev
+		if cfg.TransitDevMode == "shared" {
+			output.TransitDevMode = "shared"
+		}
 		output.TransitDevIP = transitDevIP
 		output.GeneveLocator = cfg.GeneveLocator.String()
 		output.GenevePort = geneveWirePort(cfg.GeneveLocator, uint32(cfg.GenevePortBase), 0)
@@ -597,7 +605,20 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 
 	// 5. Load BPF objects
-	objects, err := bpfLoadObjects()
+	var objects *bpf.Objects
+	var shared *uplink.Binding
+	if cfg.TransitDevMode == "shared" {
+		shared, objects, err = prepareShared(cfg, switchNs)
+		if shared != nil {
+			defer func() {
+				if !cs.sharedCommitted {
+					_ = shared.Remove()
+				}
+			}()
+		}
+	} else {
+		objects, err = bpfLoadObjects()
+	}
 	if err != nil {
 		cs.cleanup(cfg, switchNs, nil)
 		return nil, fmt.Errorf("failed to load BPF objects: %w", err)
@@ -680,7 +701,13 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 
 	// 11. Configure transit device (MTU validation + device move)
-	transitDevIP, err := configureTransitDevice(cfg, switchNs, objects, cs)
+	var transitDevIP string
+	if shared != nil {
+		transitDevIP, err = activateShared(cfg, switchNs, objects, shared)
+		cs.sharedCommitted = err == nil
+	} else {
+		transitDevIP, err = configureTransitDevice(cfg, switchNs, objects, cs)
+	}
 	if err != nil {
 		cs.cleanup(cfg, switchNs, objects)
 		return nil, err
@@ -722,6 +749,7 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 		FloatingIPBase: bpf.Uint32ToIP(cfg.FloatingIpBase).String(),
 		MgmtPlanes:     meta.MgmtPlaneInfos(),
 		MgmtServices:   meta.MgmtServiceInfos(),
+		TransitDevMode: meta.transitMode(),
 		TransitDev:     meta.TransitDevName(),
 		TransitDevIP:   meta.TransitDevAddrStr(),
 	}
@@ -770,6 +798,17 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 	}
 
 	// Transit/Geneve fields (transit_dev from metadata, wire contract from config)
+	if (requested.TransitDevMode == "shared") != (existingMeta.Shared != nil) {
+		mismatches = append(mismatches, "transit_dev_mode")
+	}
+	if b := existingMeta.Shared; b != nil {
+		if err := b.Check(); err != nil {
+			return fmt.Errorf("shared transit unavailable, stop and recreate switch: %w", err)
+		}
+		if (requested.MTU > 0 && b.PortMTU != requested.MTU) || b.Limit != requested.TransitDevMTU || existingMeta.TransitDevAddr != transitAddress(requested) || b.NextHop != transitNextHop(requested) {
+			mismatches = append(mismatches, "shared transit address or MTU")
+		}
+	}
 	existingTransitDev := existingMeta.TransitDevName()
 	if requested.TransitDev != existingTransitDev {
 		mismatches = append(mismatches, fmt.Sprintf("transit_dev: requested %s, existing %s", requested.TransitDev, existingTransitDev))
@@ -828,6 +867,7 @@ const (
 
 // cleanupState tracks created resources for rollback on error
 type cleanupState struct {
+	sharedCommitted bool
 	pinDirCreated   bool // Whether pin directory was created by mkdir
 	bpfLoaded       bool
 	mapsPinned      bool
@@ -927,6 +967,7 @@ type StartOutput struct {
 	MgmtPlanes       []MgmtPlaneInfo   `json:"mgmt_planes,omitempty"`
 	MgmtServices     []MgmtServiceInfo `json:"mgmt_services,omitempty"`
 	TransitType      string            `json:"transit_type"`
+	TransitDevMode   string            `json:"transit_dev_mode,omitempty"`
 	TransitDev       string            `json:"transit_dev,omitempty"`
 	TransitDevIP     string            `json:"transit_dev_ip,omitempty"`
 	GeneveLocator    string            `json:"geneve_locator,omitempty"`
