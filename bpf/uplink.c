@@ -338,7 +338,7 @@ static __always_inline void count_drop(struct ipv4 *ip, int mtu)
     __u32 key = 0;
     if (mtu) {
         struct mtu_path path = {ip->src, ip->dst, ip->tos, ip->protocol, 0};
-        __u32 seen = 1;
+        __u32 seen = bpf_ntohs(ip->len);
         bpf_map_update_elem(&mtu_paths, &path, &seen, BPF_ANY);
     } else {
         __u32 *active = bpf_map_lookup_elem(&publishing, &key);

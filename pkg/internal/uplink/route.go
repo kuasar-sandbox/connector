@@ -116,8 +116,8 @@ func (r *Relay) feedbackMTU(p relayMtuPath, ceiling int) (int, error) {
 }
 
 // ForwardMTU is bounded by the failed-path cache, even under continuous
-// eviction. Always compare with the static ceiling so another destination
-// cannot mask a still-live exception. Remove entries only after iteration.
+// eviction. Probe at least the original failing length, even during a
+// temporary link MTU reduction. Remove entries only after iteration.
 func (r *Relay) ForwardMTU(ceiling int) (int, error) {
 	m := r.objects.Maps["mtu_paths"]
 	var current any
@@ -131,11 +131,18 @@ func (r *Relay) ForwardMTU(ceiling int) (int, error) {
 			return 0, err
 		}
 		current = &key
-		actual, err := r.feedbackMTU(key, ceiling)
+		var length uint32
+		if err := m.Lookup(&key, &length); errors.Is(err, ebpf.ErrKeyNotExist) {
+			continue
+		} else if err != nil {
+			return 0, err
+		}
+		probe := max(ceiling, int(length))
+		actual, err := r.feedbackMTU(key, probe)
 		if err != nil {
 			return 0, fmt.Errorf("recheck forwarding MTU: %w", err)
 		}
-		if actual == ceiling {
+		if actual == probe {
 			stale = append(stale, key)
 		}
 		mtu = min(mtu, actual)

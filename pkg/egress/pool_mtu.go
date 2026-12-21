@@ -58,10 +58,12 @@ func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[st
 			err = dumpErr
 		}
 		if err == nil {
-			mtu, err = lowerBound(mtu, r.Main.Index, routes)
+			// An unrelated route may have a smaller limit. It cannot
+			// establish that a destination exception has expired.
+			mtu, err = r.ForwardMTU(mtu)
 		}
 		if err == nil {
-			mtu, err = r.ForwardMTU(mtu)
+			mtu, err = lowerBound(mtu, r.Main.Index, routes)
 		}
 		// Reserve room for the largest accepted Ethernet + TLV header.
 		if err == nil && !r.Pool && mtu < 68+58 {

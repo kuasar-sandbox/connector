@@ -797,9 +797,20 @@ except ConnectionRefusedError:print("unreachable")''')
                 sample=call('gb','dnat',31300,'198.18.1.1',port=53,data='M'*1339)
                 state=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300)['shared_uplinks'][poolkey]
                 check('destination MTU rejection is counted independently',not sample['ok'] and state['mtu_egress_drops']>baseline and state['reload_egress_drops']==0,state)
+                # A temporary ceiling from another policy table must not
+                # evict the destination exception before it expires.
+                other_path=['table','241','203.0.113.99/32','via','198.18.0.2','dev',gateway,'onlink','mtu',1200]
+                run('ip','-n',names['eg'],'route','add',*other_path)
+                wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1200)
+                run('ip','-n',names['eg'],'route','del',*other_path[:3])
+                restored=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']!=1200)['shared_uplinks'][poolkey]
+                cached=run('ip','-n',names['eg'],'route','get','203.0.113.11').stdout
+                check('removing unrelated lower MTU retains destination exception',
+                      'mtu 1300' in cached and restored['uplink_mtu']==1300,[cached,restored])
                 probe_mtu([1300,120])
                 probe_mtu([1300,'10.7.0.2','198.18.1.1',31300,53],True)
-                wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)
+                expired=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)['shared_uplinks'][poolkey]
+                check('no second drop before PMTU expiry',expired['mtu_egress_drops']==state['mtu_egress_drops'],expired)
                 probe_mtu([1400])
                 run('ip','netns','exec',names['eg'],'sysctl','-qw','net.ipv4.nexthop_compat_mode=0')
                 ip=['ip','-n',names['eg']]
