@@ -161,3 +161,90 @@ func TestLocalLinkRetainedCurrentOwner(t *testing.T) {
 		t.Fatal("borrowed owner was removed", err)
 	}
 }
+
+func TestLocalLinkInterruptedInstall(t *testing.T) {
+	for _, step := range []string{"owner", "partial", "planned", "foreign", "unmarked", "wrong-mac", "bad-plan", "unknown-peer"} {
+		t.Run(step, func(t *testing.T) {
+			c := testLink(t, "i")
+			borrowedNamespaces(t, c)
+			if _, err := PrepareLink(c); err != nil {
+				t.Fatal(err)
+			}
+			s, err := readLinkState(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Installed = false
+			if step == "owner" {
+				if err := removePair(s); err != nil {
+					t.Fatal(err)
+				}
+				s.Gateway = namespaceRecord{}
+			} else {
+				if step == "planned" || step == "unmarked" || step == "wrong-mac" || step == "bad-plan" {
+					if err := inNamespace(c.OwnerNS, func() error {
+						dev, err := netlink.LinkByName(c.Transit)
+						if err != nil {
+							return err
+						}
+						if step != "unmarked" {
+							s.PendingMAC = dev.Attrs().HardwareAddr
+						}
+						if step == "wrong-mac" {
+							s.PendingMAC[1] ^= 1
+						}
+						if step == "bad-plan" {
+							s.PendingMAC = s.PendingMAC[:2]
+						}
+						return netlink.LinkSetAlias(dev, "")
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if step == "unknown-peer" {
+					s.Gateway = namespaceRecord{}
+				}
+				alias := ""
+				if step == "foreign" {
+					alias = "foreign"
+				}
+				if err := inNamespace(c.GatewayNS, func() error {
+					peer, e := netlink.LinkByName(c.Gateway)
+					if e != nil {
+						return e
+					}
+					return netlink.LinkSetAlias(peer, alias)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writeLinkState(s); err != nil {
+				t.Fatal(err)
+			}
+			status, err := CheckLink(c)
+			if step != "owner" && step != "partial" && step != "planned" {
+				if err == nil || UninstallLink(c) == nil {
+					t.Fatal("accepted mismatched peer")
+				}
+				if dev, err := findLink(c.OwnerNS, c.Transit); err != nil || dev == nil {
+					t.Fatal("removed original endpoint")
+				}
+				return
+			}
+			if err != nil || !status.RecoveryRequired || status.PairValid {
+				t.Fatalf("partial status %+v: %v", status, err)
+			}
+			for range 2 {
+				if err := UninstallLink(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if status, err := PrepareLink(c); err != nil || !status.PairValid {
+				t.Fatalf("prepare after recovery: %+v %v", status, err)
+			}
+			if err := UninstallLink(c); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
