@@ -159,7 +159,7 @@ func (e *Engine) Setup(ctx context.Context) error {
 			}
 		}
 	}
-	return e.configure(ctx, e.config)
+	return e.configure(ctx, e.config, nil)
 }
 func (e *Engine) interfaceTable(name string) int {
 	for n, i := range e.config.Interfaces {
@@ -268,7 +268,7 @@ func (e *Engine) candidatePoolIDs(c Config) map[poolKey]uint32 {
 }
 
 // configure prepares the entire file set before one native publication point.
-func (e *Engine) configure(ctx context.Context, c Config) (err error) {
+func (e *Engine) configure(ctx context.Context, c Config, beforeCommit func() error) (err error) {
 	if err = c.Validate(); err != nil {
 		return err
 	}
@@ -322,6 +322,12 @@ func (e *Engine) configure(ctx context.Context, c Config) (err error) {
 	var ack struct {
 		Committed  bool   `json:"committed"`
 		Terminated uint64 `json:"terminated"`
+	}
+	// Only this command releases the native publication barrier.
+	if beforeCommit != nil {
+		if err = beforeCommit(); err != nil {
+			return err
+		}
 	}
 	if err = e.object(ctx, "egress-geneve commit", &ack); err != nil {
 		return e.uncertain("configuration publication", err)
@@ -398,6 +404,10 @@ func (e *Engine) Failure() error {
 // to runtime resources are detected before any native command; support for
 // re-provisioning those resources is tracked separately from policy reload.
 func (e *Engine) Reload(ctx context.Context, c Config) error {
+	return e.reload(ctx, c, nil)
+}
+
+func (e *Engine) reload(ctx context.Context, c Config, beforeCommit func() error) error {
 	c, err := snapshotConfig(c)
 	if err != nil {
 		return err
@@ -425,7 +435,7 @@ func (e *Engine) Reload(ctx context.Context, c Config) error {
 	if !reflect.DeepEqual(oldResources, newResources) {
 		return errors.New("runtime resource change requires restart; configuration retained")
 	}
-	if err := e.configure(ctx, c); err != nil {
+	if err := e.configure(ctx, c, beforeCommit); err != nil {
 		return err
 	}
 	e.config = c

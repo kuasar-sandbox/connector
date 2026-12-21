@@ -381,8 +381,8 @@ func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state
 				e = checkInterfaces(*next, false)
 			}
 			if e == nil {
-				err = uplink.CommitReload(shared.all, func() (bool, error) {
-					e = engine.Reload(ctx, *next)
+				err = uplink.CommitReload(shared.all, func(begin func() error) (bool, error) {
+					e = engine.reload(ctx, *next, begin)
 					if e != nil {
 						return false, nil
 					}

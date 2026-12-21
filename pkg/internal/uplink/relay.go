@@ -323,19 +323,27 @@ func (r *Relay) Fragments(ctx context.Context) error {
 	return r.fragments.run(r.tap, func() bool { return ctx.Err() == nil })
 }
 
-// CommitReload distinguishes rejected private sends while the native
-// configuration and TC leases are being switched. Normal fragment drains
-// and traffic handed to the Linux stack are outside this window.
-func CommitReload(relays []*Relay, apply func() (bool, error)) error {
+// CommitReload keeps the fragment barrier across staging, but only
+// measures sends from begin (immediately before native commit) through
+// TC publication. A rejected preflight never calls begin.
+func CommitReload(relays []*Relay, apply func(begin func() error) (bool, error)) error {
 	return CommitFragments(relays, func() (committed bool, err error) {
-		for _, r := range relays {
-			m := r.objects.Maps["publishing"]
-			if err = m.Put(uint32(0), uint32(1)); err != nil {
-				return false, err
+		var marked int
+		defer func() {
+			for _, r := range relays[:marked] {
+				err = errors.Join(err, r.objects.Maps["publishing"].Put(uint32(0), uint32(0)))
 			}
-			defer func() { err = errors.Join(err, m.Put(uint32(0), uint32(0))) }()
+		}()
+		begin := func() error {
+			for i, r := range relays {
+				if err := r.objects.Maps["publishing"].Put(uint32(0), uint32(1)); err != nil {
+					return err
+				}
+				marked = i + 1
+			}
+			return nil
 		}
-		return apply()
+		return apply(begin)
 	})
 }
 

@@ -429,3 +429,30 @@ func TestFragmentFailureOnlyDisablesItsOwnRelay(t *testing.T) {
 		t.Fatalf("unconfirmed isolation: %v %v", err, failed)
 	}
 }
+
+func TestReloadWindowExcludesValidationAndStaging(t *testing.T) {
+	r := &recordingRunner{}
+	e, err := NewEngine(validConfig(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begins := 0
+	before := func() error { begins++; r.commands = append(r.commands, "begin counting"); return nil }
+	c := validConfig()
+	c.Workers = []uint32{1}
+	if err := e.reload(context.Background(), c, before); err == nil || begins != 0 {
+		t.Fatalf("resource validation: %v count=%d", err, begins)
+	}
+	r.fail = "egress-policy route"
+	if err := e.reload(context.Background(), validConfig(), before); err == nil || begins != 0 {
+		t.Fatalf("staging: %v count=%d", err, begins)
+	}
+	r.fail = ""
+	if err := e.reload(context.Background(), validConfig(), before); err != nil {
+		t.Fatal(err)
+	}
+	n := len(r.commands)
+	if begins != 1 || n < 2 || r.commands[n-2] != "begin counting" || r.commands[n-1] != "egress-geneve commit" {
+		t.Fatalf("wrong commit window %v", r.commands)
+	}
+}

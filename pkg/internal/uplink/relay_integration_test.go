@@ -678,8 +678,19 @@ func testReloadDrops(t *testing.T, r *Relay) {
 		}
 	}
 	read(0)
+	if err := CommitReload([]*Relay{r}, func(_ func() error) (bool, error) {
+		// Staging rejected before the publication command.
+		read(0)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read(0)
 	for n, commit := range []bool{false, true} {
-		if err := CommitReload([]*Relay{r}, func() (bool, error) {
+		if err := CommitReload([]*Relay{r}, func(begin func() error) (bool, error) {
+			if err := begin(); err != nil {
+				return false, err
+			}
 			if _, err := conn.Write([]byte("reload")); err != nil {
 				return false, err
 			}
