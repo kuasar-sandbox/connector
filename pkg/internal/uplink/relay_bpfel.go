@@ -88,6 +88,7 @@ type relayProgramSpecs struct {
 	FromMainPeer *ebpf.ProgramSpec `ebpf:"from_main_peer"`
 	Reinject     *ebpf.ProgramSpec `ebpf:"reinject"`
 	ToMain       *ebpf.ProgramSpec `ebpf:"to_main"`
+	TransitRoute *ebpf.ProgramSpec `ebpf:"transit_route"`
 }
 
 // relayMapSpecs contains maps before they are loaded into the kernel.
@@ -161,6 +162,7 @@ type relayPrograms struct {
 	FromMainPeer *ebpf.Program `ebpf:"from_main_peer"`
 	Reinject     *ebpf.Program `ebpf:"reinject"`
 	ToMain       *ebpf.Program `ebpf:"to_main"`
+	TransitRoute *ebpf.Program `ebpf:"transit_route"`
 }
 
 func (p *relayPrograms) Close() error {
@@ -170,6 +172,7 @@ func (p *relayPrograms) Close() error {
 		p.FromMainPeer,
 		p.Reinject,
 		p.ToMain,
+		p.TransitRoute,
 	)
 }
 

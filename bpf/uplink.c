@@ -299,6 +299,28 @@ int reinject(struct __sk_buff *skb)
     return bpf_redirect(config.main, BPF_F_INGRESS);
 }
 
+// Fixed next-hop diagnostics run this program only via BPF_PROG_TEST_RUN.
+// Lookup is in the calling netns, with the relay input and published Slot
+// addresses as in to_main. No frame is emitted or redirected.
+SEC("classifier")
+int transit_route(struct __sk_buff *skb)
+{
+    struct { __u32 index, src, dst; } query;
+    if (bpf_skb_load_bytes(skb, 14, &query, sizeof(query)))
+        return 0;
+    struct bpf_fib_lookup fib = {
+        .family = 2, .ifindex = query.index, .l4_protocol = 17,
+        .ipv4_src = query.src, .ipv4_dst = query.dst,
+    };
+    int result = bpf_fib_lookup(skb, &fib, sizeof(fib), 0);
+    if ((result != BPF_FIB_LKUP_RET_SUCCESS && result != BPF_FIB_LKUP_RET_NO_NEIGH)
+        || fib.family != 2)
+        return 0;
+    query.index = fib.ifindex;
+    query.dst = fib.ipv4_dst;
+    return bpf_skb_store_bytes(skb, 14, &query, sizeof(query), 0) ? 0 : 1;
+}
+
 // Require current ownership on the private send path too.
 SEC("classifier")
 int to_main(struct __sk_buff *skb)

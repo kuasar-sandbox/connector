@@ -24,6 +24,7 @@ type Relay struct {
 	objects  *ebpf.Collection
 	tap      *os.File
 	sockets  map[netip.AddrPort]int
+	owners   FragmentOwners
 	holder   *os.Process
 	isolated bool
 }
@@ -70,6 +71,13 @@ func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
 			r.release()
 		}
 	}(r)
+	// Gateways hold one claim for all cooperating roles on the same uplink.
+	if !b.LocalReceiver {
+		r.owners, err = b.ClaimFragments()
+		if err != nil {
+			return nil, err
+		}
+	}
 	attr := netlink.NewLinkAttrs()
 	attr.Name = "cf" + b.Host.Name[2:]
 	attr.MTU = ReceiveMTU
@@ -98,6 +106,7 @@ func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
 		prog, unused = unused, prog
 	}
 	delete(spec.Programs, unused)
+	delete(spec.Programs, "transit_route")
 	cfg := relayRelayConfig{Main: uint32(b.Main.Index), Host: uint32(b.Host.Index), Tap: uint32(tapLink.Attrs().Index)}
 	if b.LocalReceiver {
 		if len(b.Addresses) != 1 {
@@ -264,6 +273,8 @@ func (r *Relay) release() {
 	if r.objects != nil {
 		r.objects.Close()
 	}
+	r.owners.Close()
+	r.owners = nil
 }
 
 func (r *Relay) Close() error {

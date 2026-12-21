@@ -1,12 +1,12 @@
-From 05233ef78ab736b651f3ae64f344a01dde9dbfc2 Mon Sep 17 00:00:00 2001
+From d0906edf975229d5ab2a352da628009257ed9d4f Mon Sep 17 00:00:00 2001
 From: Chen Xiaohui <graych@gmail.com>
 Date: Mon, 21 Dec 2026 14:28:51 +0800
 Subject: [PATCH] nat44-ed: return path feedback and quoted GRE translation
 
 ---
- src/plugins/nat/nat44-ed/nat44_ed.c         | 12 +++++++++++
- src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 22 ++++++++++++++++++++-
- 2 files changed, 33 insertions(+), 1 deletion(-)
+ src/plugins/nat/nat44-ed/nat44_ed.c         | 12 +++++++
+ src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 37 ++++++++++++++++++++-
+ 2 files changed, 48 insertions(+), 1 deletion(-)
 
 diff --git a/src/plugins/nat/nat44-ed/nat44_ed.c b/src/plugins/nat/nat44-ed/nat44_ed.c
 index b4f1796..9f2668b 100644
@@ -32,22 +32,37 @@ index b4f1796..9f2668b 100644
  	      udp = (udp_header_t *) (inner_ip + 1);
  	      if (!it_fits (vm, b, udp, sizeof (*udp)))
 diff --git a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h b/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
-index 765f8f6..aa70dd7 100644
+index 765f8f6..529b4ca 100644
 --- a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
 +++ b/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
-@@ -34,7 +34,10 @@ nat44_ed_policy_guard (vlib_buffer_t *b, ip4_header_t *ip, u64 cookie,
+@@ -34,7 +34,25 @@ nat44_ed_policy_guard (vlib_buffer_t *b, ip4_header_t *ip, u64 cookie,
    if (mtu && clib_net_to_host_u16 (ip->length) > mtu &&
        (clib_net_to_host_u16 (ip->flags_and_fragment_offset) & 0x4000))
      {
 -      vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
 +      /* A managed return arrives in a lookup-only FIB. Send feedback
 +       * through the immutable forward path, before translating the quote. */
-+      vnet_buffer (b)->sw_if_index[VLIB_TX] =
-+        out2in && cookie != NAT44_ED_POLICY_NONE ? route_fib : ~0;
++      if (out2in && cookie != NAT44_ED_POLICY_NONE)
++        {
++          /* The feedback itself leaves through the Pool. Limit only the
++           * error node's copy of the quote, before it adds IPv4 and ICMP
++           * headers and computes the checksums. Do not change the quoted
++           * datagram's IP length or tuple. This buffer is consumed by
++           * ip4-icmp-error, never forwarded as the original datagram. */
++          int outside = nat44_ed_policy_hooks.path_mtu (
++            cookie, expected_path, inside_fib, route_fib, translated_dst, forward_dst, 0);
++          int quote = clib_min (576, outside) - (int) sizeof (ip4_header_t) - 8;
++          if (quote < (int) ip4_header_bytes (ip) + 8)
++            return -1;
++          b->current_length = clib_min ((int) b->current_length, quote);
++          vnet_buffer (b)->sw_if_index[VLIB_TX] = route_fib;
++        }
++      else
++        vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
        b->flags &= ~VNET_BUFFER_F_IS_NATED;
        icmp4_error_set_vnet_buffer (
          b, ICMP4_destination_unreachable,
-@@ -176,12 +179,29 @@ nat_get_icmp_session_lookup_values (vlib_buffer_t *b, ip4_header_t *ip0,
+@@ -176,12 +194,29 @@ nat_get_icmp_session_lookup_values (vlib_buffer_t *b, ip4_header_t *ip0,
    else
      {
        inner_ip0 = (ip4_header_t *) (echo0 + 1);

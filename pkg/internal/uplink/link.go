@@ -135,8 +135,8 @@ func (b *Binding) Resolve(gateway net.IP, required int) (net.IP, error) {
 			}
 			continue
 		}
-		if b.NextHop != "" && !r.Gw.Equal(net.ParseIP(b.NextHop)) {
-			return nil, fmt.Errorf("gateway %s uses next hop %v, expected %s", gateway, r.Gw, b.NextHop)
+		if err := b.CheckNextHop(src, gateway); err != nil {
+			return nil, err
 		}
 		if r.MTU > 0 {
 			mtu = min(mtu, r.MTU)
@@ -183,8 +183,12 @@ func (b *Binding) Check() error {
 		}
 	}
 	if b.Tap.Name != "" {
-		if _, err := b.Tap.lookup(); err != nil {
+		tap, err := b.Tap.lookup()
+		if err != nil {
 			return fmt.Errorf("shared uplink lease holder unavailable: %w", err)
+		}
+		if tap.Attrs().Flags&net.FlagUp == 0 {
+			return fmt.Errorf("shared reassembly TAP %s is down", b.Tap.Name)
 		}
 	}
 	for _, filter := range []struct {

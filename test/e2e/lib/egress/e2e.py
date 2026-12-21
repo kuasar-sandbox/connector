@@ -91,6 +91,10 @@ if df:
  else:
   assert b[20:22]==bytes([3,4]) and b[12:20]==socket.inet_aton(dst)+socket.inet_aton(src)
   assert b[37]==17 and int.from_bytes(b[30:32],'big')==size
+  if size==550:assert len(b)<=560
+  for data in (b[:20],b[20:]):
+   padded=data+bytes(len(data)%2)
+   assert sum(x[0] for x in struct.iter_unpack('!H',padded))%65535==0
   print(json.dumps([int.from_bytes(b[26:28],'big'),socket.inet_ntoa(b[40:44]),
                     socket.inet_ntoa(b[44:48]),*struct.unpack('!HH',b[48:52])]))
 '''
@@ -292,8 +296,8 @@ except TimeoutError:print('timeout')'''
         wire('rt','send-fragment',port,52000,1)
         private_packet(port,52101,'tail')
         # End the receive wait before re-acquiring the exact same port.
-        output=app.communicate(timeout=2)[0].strip()
-        check('cross-generation fragments not delivered to application',output=='no',output)
+        delivered=app.communicate(timeout=2)[0].strip()
+        check('cross-generation fragments not delivered to application',delivered=='no',delivered)
         reload_config(cfg)
         private_packet(port,52101,'tail')
         elapsed=time.monotonic()-start
@@ -319,6 +323,27 @@ except TimeoutError:print('timeout')'''
         wire('rt','send-fragment',46000,52002,1)
         check('rejected SIGHUP retains original reassembly and main interface',app.communicate(timeout=3)[0].strip()=='yes')
         reload_config(cfg)
+        # Exercise a failure inside CommitFragments after successful reservation.
+        app=observe('eg','receive-fragment',gateway,46000)
+        wire('rt','send-fragment',46000,52003,0)
+        before=status()['configuration_generation']
+        write_json(cfgfile,dict(cfg,workers=[]))
+        service.send_signal(signal.SIGHUP)
+        rejected=wait_status(lambda st:'runtime resource change requires restart' in st['reload_error'])
+        wire('rt','send-fragment',46000,52003,1)
+        check('failed Engine reload retains original generation and reassembly',
+              rejected['configuration_generation']==before and app.communicate(timeout=3)[0].strip()=='yes')
+        reload_config(cfg)
+        # A second unrelated runtime cannot safely accumulate even disjoint
+        # ports' first fragments ahead of this gateway's classifier.
+        second=output/'second.yaml'
+        write_json(second,{'name':'second','runtime_dir':str(output/'other'),
+                           'interfaces':[{'name':gateway}],
+                           'attachments':[dict(cfg['attachments'][0],geneve_ports=[52000])]})
+        ctl('egress','validate','--config',second)
+        blocked=run('ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',second,check=False,timeout=5)
+        check('disjoint independent reassembly owner fails before attachment',
+              blocked.returncode!=0 and 'claim fragment reassembly' in blocked.stderr,blocked.stderr)
     def attach(who,port,generation):
         ctl('vswitch','attach',switch,'--port='+str(port),'--to-netns='+names[who],
             '--inner-ip=10.7.0.2','--generation='+str(generation),'--transit-gateway-ip=198.18.0.1','--transit-geneve-vni=7',
@@ -427,7 +452,14 @@ except TimeoutError:print('timeout')'''
         if args.shared:
             expected={51000,51001} if args.locator=='port' else {6081}
             if args.shared_pool:expected.update(range(40000,40004));expected.update(range(42000,42004))
-            check('only leased Geneve and Pool sockets', {int(row.split()[4].split(':')[-1]) for row in listeners.splitlines() if not row.startswith('u_dgr')}==expected and all('@connector.egress.198.18.0.1.47' in row for row in listeners.splitlines() if row.startswith('u_dgr')),listeners)
+            index=ready['shared_uplinks'][gateway]['ifindex']
+            locks=[('u_str','UNCONN',f'@connector.fragments.v1.{index}.198.18.0.1')]
+            if args.shared_pool:locks.append(('u_dgr','UNCONN','@connector.egress.198.18.0.1.47'))
+            rows=[row.split() for row in listeners.splitlines()]
+            actual=[(r[0],r[1],r[4]) for r in rows if r[0].startswith('u_')]
+            check('only unconnected ownership sockets and leased Geneve and Pool ports',
+                  sorted(actual)==sorted(locks) and
+                  {int(r[4].split(':')[-1]) for r in rows if not r[0].startswith('u_')}==expected,listeners)
             listeners=''
         check('no TCP UDP or Unix management listener',not listeners.strip(),listeners)
         shm=list(Path('/dev/shm').glob('connector-egress-'+str(service.pid)+'*'))
@@ -475,6 +507,20 @@ except TimeoutError:print('timeout')'''
                   drift['ok']!=fixed and (('port 1:' in diag and 'port 2:' in diag and '198.18.1.8' in diag) if fixed else 'uses next hop' not in diag),[drift,diag])
             run('ip','-n',names['ow'],'route','del','198.18.0.1/32')
             check('next hop restoration recovers existing Slot',call('ga','a1',31000,'203.0.113.11')['ok'])
+            if fixed:
+                links=json.loads(run('ip','-n',names['ow'],'-j','link').stdout)
+                host,=[link['ifname'] for link in links if link['ifname'].startswith('ch') and len(link['ifname'])==14]
+                run('ip','-n',names['ow'],'route','add','table','241','198.18.0.1/32','via','198.18.1.8','dev',transit,'onlink')
+                rule=['iif',host,'from','198.18.1.2/32','lookup','241']
+                run('ip','-n',names['ow'],'rule','add',*rule)
+                diag=ctl('vswitch','status',switch).stdout
+                check('forwarding iif rule changes only the actual fixed next hop',
+                      'port 1:' in diag and 'port 2:' in diag and '198.18.1.8' in diag and
+                      not call('ga','a1',31000,'203.0.113.11')['ok'],diag)
+                run('ip','-n',names['ow'],'rule','del',*rule)
+                check('removing iif rule restores the fixed route',
+                      'uses next hop' not in ctl('vswitch','status',switch).stdout and
+                      call('ga','a1',31000,'203.0.113.11')['ok'])
         a2=call('ga','a2',31001,'203.0.113.11')
         check('second mapping consumes final Pool quota',a2.get('ok'),a2)
         full=call('ga','a3',31002,'203.0.113.11')
@@ -509,8 +555,10 @@ try:s.recv(10)
 except ConnectionRefusedError:print("unreachable")''')
             check('ICMP error translates embedded original tuple',refused.stdout.strip()=='unreachable')
             if args.locator=='port' and args.encap=='ether':
-                def return_mtu(size,mtu,fragments):
-                    peer=a1['reply']['peer']
+                def return_mtu(size,mtu,fragments,session='a1',source=31000):
+                    peer=call('ga',session,source,'203.0.113.11')['reply']['peer']
+                    if session=='a1':
+                        check('established return mapping retained',peer==a1['reply']['peer'],peer)
                     if mtu is not None:
                         raw=run('ip','netns','exec',names['out'],'python3','-c',REPLY,peer[1],size,1)
                         feedback=json.loads(raw.stdout)
@@ -523,7 +571,7 @@ except ConnectionRefusedError:print("unreachable")''')
                     wire=json.loads(observer.communicate(timeout=3)[0])
                     check('Geneve carries inner fragments within route budget',wire==fragments,wire)
                     # Drain the raw test datagram before the next JSON echo.
-                    check('same connection recovers after PMTU feedback',call('ga','a1',31000,'203.0.113.11')['reply']['peer']==peer)
+                    check('same connection recovers after PMTU feedback',call('ga',session,source,'203.0.113.11')['reply']['peer']==peer)
                 return_mtu(1480,1450,[[1444,1494,8192],[56,106,178]])
                 worker_route=['198.18.1.2/32','via','198.18.0.2','dev',gateway,'onlink','mtu','lock','1300']
                 run('ip','-n',names['eg'],'route','add',*worker_route)
@@ -533,6 +581,27 @@ except ConnectionRefusedError:print("unreachable")''')
                 run('ip','-n',names['eg'],'route','del',worker_route[0])
                 wait_status(lambda st:st['shared_uplinks'][gateway]['uplink_mtu']==1500)
                 return_mtu(1400,None,[[1400,1450,0]])
+                if args.workers==1 and not args.transit_offloads:
+                    def link_mtu(value):
+                        run('ip','-n',names['eg'],'link','set',gateway,'mtu',value)
+                        wait_status(lambda st:st['shared_uplinks'][gateway]['uplink_mtu']==value)
+                    link_mtu(1300)
+                    reload_config(cfg)
+                    # Enter through the same physical uplink before encapsulation.
+                    return_mtu(1280,1250,[[1244,1294,8192],[56,106,153]])
+                    link_mtu(1500)
+                    return_mtu(1400,None,[[1400,1450,0]])
+                    return_mtu(1400,None,[[1400,1450,0]],'borrow0',32000)
+                    capped=copy.deepcopy(cfg)
+                    capped['attachments'][0]['mtu']=1300
+                    reload_config(capped)
+                    return_mtu(1400,1250,[[1244,1294,8192],[176,226,153]])
+                    reload_config(cfg)
+                    run('ip','-n',names['eg'],'route','add',*worker_route[:-1],560)
+                    wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==560)
+                    return_mtu(550,510,[[508,558,8192],[62,112,61]])
+                    run('ip','-n',names['eg'],'route','del',worker_route[0])
+                    wait_status(lambda st:st['shared_uplinks'][gateway]['uplink_mtu']==1500)
             for kind in (3,11):
                 sink=observe('ga','receive-gre',kind)
                 wire('out','quote-gre',kind)
@@ -651,14 +720,19 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
             wait_status(lambda st:st['configuration_generation']==1)
             check('fresh Pool recovers after kill',call('ga','a1',31000,'203.0.113.11')['ok'])
             if args.workers==1 and not args.transit_offloads:
-                for role,field in [('Reinject','Tap'),('AfterPacket','Private')]:
+                for role,field in [('Reinject','Tap'),('AfterPacket','Private'),('TapDown','Tap')]:
                     bindings=json.loads((runtime_dir/'shared.json').read_text())
                     pool=next(b for b in bindings if b['Pool'])
                     dev=pool[field]['Name']
                     ingress=['tc','filter','show','dev',dev,'ingress']
                     rules=run('ip','netns','exec',names['eg'],*ingress).stdout
-                    assert 'id '+str(pool[role])+' ' in rules, rules
-                    run('ip','netns','exec',names['eg'],'tc','filter','del','dev',dev,'ingress','pref','1','protocol','ip','handle',str(pool[role]),'bpf')
+                    program=pool['Reinject' if role=='TapDown' else role]
+                    assert 'id '+str(program)+' ' in rules, rules
+                    if role=='TapDown':
+                        run('ip','-n',names['eg'],'link','set',dev,'down')
+                        assert 'id '+str(program)+' ' in run('ip','netns','exec',names['eg'],*ingress).stdout
+                    else:
+                        run('ip','netns','exec',names['eg'],'tc','filter','del','dev',dev,'ingress','pref','1','protocol','ip','handle',str(program),'bpf')
                     bad=wait_status(lambda st:pool['Private']['Name'] in st['disabled_interfaces'])
                     check('loss of '+role+' isolates only the Pool',len(bad['disabled_interfaces'])==1 and not call('ga','a1',31000,'203.0.113.11')['ok'])
                     receiver=observe('eg','receive-fragment',gateway,46000)

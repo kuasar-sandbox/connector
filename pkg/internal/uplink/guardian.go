@@ -92,6 +92,14 @@ func runGuardian() error {
 			fd++
 		}
 	}
+	for _, p := range h.Binding.Addresses {
+		sa, e := unix.Getsockname(fd)
+		owner, ok := sa.(*unix.SockaddrUnix)
+		if e != nil || !ok || owner.Name != fragmentOwnerName(h.Binding.Main.Index, p.Addr()) {
+			return errors.New("unexpected fragment owner socket")
+		}
+		fd++
+	}
 	if _, err = os.Stdout.Write([]byte{1}); err != nil {
 		return err
 	}
@@ -153,6 +161,13 @@ func (r *Relay) Persist(ports []uint16) error {
 			}
 			cmd.ExtraFiles = append(cmd.ExtraFiles, f)
 		}
+	}
+	for _, owner := range r.owners {
+		f, err = dup(int(owner.Fd()))
+		if err != nil {
+			return err
+		}
+		cmd.ExtraFiles = append(cmd.ExtraFiles, f)
 	}
 	ready, w, err := os.Pipe()
 	if err != nil {

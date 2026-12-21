@@ -127,20 +127,22 @@ func checkSharedTransit(meta *SwitchMetadata, count uint32, slots *MmappedSlots)
 	if b.NextHop == "" || slots == nil {
 		return nil
 	}
-	checked := map[uint32]error{}
+	type path struct{ src, gw uint32 }
+	checked := map[path]error{}
 	var failures []string
 	for i := uint32(0); i < count; i++ {
 		if !IsSlotAllocated(slots.GetInnerIP(i)) {
 			continue
 		}
-		gw := slots.GetSlot(i).TransitGatewayIp
-		if gw == 0 {
+		slot := slots.GetSlot(i)
+		key := path{slot.TransitIp, slot.TransitGatewayIp}
+		if key.gw == 0 {
 			continue
 		}
-		if _, ok := checked[gw]; !ok {
-			_, checked[gw] = b.Resolve(bpf.Uint32ToIP(gw), 0)
+		if _, ok := checked[key]; !ok {
+			checked[key] = b.CheckNextHop(bpf.Uint32ToIP(key.src), bpf.Uint32ToIP(key.gw))
 		}
-		if err := checked[gw]; err != nil {
+		if err := checked[key]; err != nil {
 			failures = append(failures, fmt.Sprintf("port %d: %v", i+1, err))
 		}
 	}
