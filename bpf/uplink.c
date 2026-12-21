@@ -241,7 +241,11 @@ int to_main(struct __sk_buff *skb)
     struct bpf_fib_lookup fib = {
         .family = 2, .ifindex = config.host, .l4_protocol = ip.protocol,
         .ipv4_src = ip.src, .ipv4_dst = ip.dst, .tos = ip.tos,
-        .tot_len = bpf_ntohs(ip.len),
+        // A Geneve skb may represent many segments. Ask the kernel for
+        // skb-aware forwarding checks instead of treating the full GSO
+        // buffer as one IPv4 datagram. Keep explicit route MTU checks
+        // for individual packets, including all VPP Pool traffic.
+        .tot_len = !config.pool && skb->gso_size ? 0 : bpf_ntohs(ip.len),
     };
     int result = bpf_fib_lookup(skb, &fib, sizeof(fib), 0);
     if ((result != BPF_FIB_LKUP_RET_SUCCESS && result != BPF_FIB_LKUP_RET_NO_NEIGH) ||

@@ -171,6 +171,7 @@ func TestLease(t *testing.T) {
 			recv(sock, 4096)
 		}
 	}
+	testSegmentedSend(t, b, ns)
 	if err := r.holder.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +205,55 @@ func TestLease(t *testing.T) {
 	}
 	if b.Check() == nil {
 		t.Fatal("missing lease owner not detected")
+	}
+}
+
+// One large skb crosses the private device. The outer NIC has a 1500 B
+// MTU and must send all four 1024 B UDP segments to the remote endpoint.
+func testSegmentedSend(t *testing.T, b *Binding, ns *netns.NetNS) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"addr", "add", "198.18.0.1/24", "dev", b.Private.Name},
+		{"neigh", "replace", "198.18.0.2", "dev", b.Private.Name, "lladdr", b.Host.MAC, "nud", "permanent"},
+	} {
+		if out, err := exec.Command("ip", append([]string{"-n", "sw"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("sw setup: %v: %s", err, out)
+		}
+	}
+	remoteNS, err := netns.GetByName("remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteNS.Close()
+	var rx *net.UDPConn
+	dst := &net.UDPAddr{IP: net.ParseIP("198.18.0.2"), Port: 60100}
+	if err := remoteNS.Do(func() error {
+		var err error
+		rx, err = net.ListenUDP("udp4", dst)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	if err := ns.Do(func() error {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		if err := unix.SetsockoptInt(fd, unix.SOL_UDP, unix.UDP_SEGMENT, 1024); err != nil {
+			return err
+		}
+		return unix.Sendto(fd, make([]byte, 4096), 0, &unix.SockaddrInet4{Addr: [4]byte(dst.IP.To4()), Port: dst.Port})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rx.SetReadDeadline(time.Now().Add(time.Second))
+	var buf [4096]byte
+	for i := range 4 {
+		if n, err := rx.Read(buf[:]); err != nil || n != 1024 {
+			t.Fatalf("GSO segment %d: %d bytes: %v", i, n, err)
+		}
 	}
 }
 
