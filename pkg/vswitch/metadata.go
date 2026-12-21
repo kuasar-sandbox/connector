@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 
 	"github.com/cilium/ebpf"
 	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
@@ -17,6 +18,7 @@ type SwitchMetadata struct {
 	Version           int               `json:"version,omitempty"`
 	SwitchNetNS       string            `json:"switch_netns"`
 	PortNetNS         string            `json:"port_netns"`
+	LinkOwner         net.HardwareAddr  `json:"link_owner,omitempty"`
 	Shared            *uplink.Binding   `json:"-"`
 	TransitDev        string            `json:"transit_dev,omitempty"`
 	TransitDevAddr    string            `json:"transit_dev_addr,omitempty"`

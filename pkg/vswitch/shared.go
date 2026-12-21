@@ -132,6 +132,12 @@ func (s *switchContext) transitSource(id uint32, kind PortKind, gateway net.IP, 
 		return 0, err
 	}
 	defer ns.Close()
+	if err := s.meta.Shared.CheckWorkerNamespaces(ns); err != nil {
+		return 0, err
+	}
+	if err := ns.Do(s.meta.Shared.CheckTransitIngress); err != nil {
+		return 0, err
+	}
 	name := PeerDeviceName(s.name, id)
 	if kind == PortKindTap {
 		name = TapDeviceName(s.name, id)

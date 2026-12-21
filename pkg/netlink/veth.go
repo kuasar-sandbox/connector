@@ -247,6 +247,7 @@ type VethSpec struct {
 	MTU         int              // MTU for both ends (default 0)
 	PeerNsFd    int              // Peer namespace fd (0 for same namespace)
 	PeerMACAddr net.HardwareAddr // Peer MAC address (nil for default)
+	MACAddr     net.HardwareAddr // Optional address for the local end
 	Group       uint32           // Link group for batch deletion (default 0)
 }
 
@@ -258,6 +259,7 @@ func CreateVethPairs(specs []VethSpec) error {
 	for _, spec := range specs {
 		la := netlink.NewLinkAttrs()
 		la.Name = spec.Name
+		la.HardwareAddr = spec.MACAddr
 		if spec.MTU > 0 {
 			la.MTU = spec.MTU
 		}

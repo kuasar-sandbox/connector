@@ -3,10 +3,12 @@ package netlink
 import (
 	"errors"
 	"fmt"
+	"net"
 	"syscall"
 
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -236,6 +238,26 @@ func CreateDummyLink(name string) error {
 		LinkAttrs: netlink.LinkAttrs{Name: name},
 		Mode:      netlink.TUNTAP_MODE_TAP,
 	})
+}
+
+// CreateOwnedAnchor sets the generation marker at creation. A fallback
+// TAP stays nonpersistent until the marker is installed, so process exit
+// cannot leave an unmarked persistent device behind.
+func CreateOwnedAnchor(name string, mac net.HardwareAddr) error {
+	err := netlinkLinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, HardwareAddr: mac}})
+	if !errors.Is(err, syscall.EOPNOTSUPP) {
+		return err
+	}
+	tap := &netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: name}, Mode: netlink.TUNTAP_MODE_TAP, Flags: netlink.TUNTAP_DEFAULTS, NonPersist: true, Queues: 1}
+	if err := netlinkLinkAdd(tap); err != nil {
+		return err
+	}
+	fd := tap.Fds[0]
+	defer fd.Close()
+	if err := netlink.LinkSetHardwareAddr(tap, mac); err != nil {
+		return err
+	}
+	return unix.IoctlSetInt(int(fd.Fd()), unix.TUNSETPERSIST, 1)
 }
 
 // deleteLinkByName deletes a network device by name.

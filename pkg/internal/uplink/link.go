@@ -587,6 +587,38 @@ func (b *Binding) workerNamespace(ns *netns.NetNS) bool {
 	return ns != nil && syscall.Fstat(int(ns.Handle()), &stat) == nil && stat.Ino == b.PeerNamespace
 }
 
+// CheckWorkerNamespaces validates the caller and the exact handle used for
+// namespace-local indexes. A missing named namespace has no local deletes.
+func (b *Binding) CheckWorkerNamespaces(ns *netns.NetNS) error {
+	owner, err := namespace()
+	if err != nil {
+		return err
+	}
+	if owner != b.Namespace {
+		return errors.New("shared Transit owner namespace changed")
+	}
+	if ns == nil {
+		return nil
+	}
+	if b.PeerNamespace != 0 {
+		if !b.workerNamespace(ns) {
+			return errors.New("shared Transit switch namespace changed")
+		}
+		return nil
+	}
+	// Pre-inode records still identify the private end of the original veth.
+	return ns.Do(func() error {
+		peer, err := b.Private.lookup()
+		if err != nil {
+			return fmt.Errorf("verify legacy shared Transit namespace: %w", err)
+		}
+		if peer.Type() != "veth" || peer.Attrs().ParentIndex != b.Host.Index {
+			return errors.New("legacy shared Transit peer changed")
+		}
+		return nil
+	})
+}
+
 // RemoveWorker recovers the narrow gap between LinkAdd and the metadata
 // update. Keep the pins for a retry if the original pair cannot be verified.
 func (b *Binding) RemoveWorker(ns *netns.NetNS) error {
