@@ -93,6 +93,45 @@ func (c *Config) UnmarshalJSON(raw []byte) error {
 	return decodeJSON(raw, (*sourceConfig)(c))
 }
 
+func (i Interface) shared() bool { return i.Address == "" && i.MTU == 0 }
+
+func (i *Interface) UnmarshalJSON(raw []byte) error {
+	type plain Interface
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if err := decodeJSON(raw, (*plain)(i)); err != nil {
+		return err
+	}
+	for key := range fields {
+		if (strings.EqualFold(key, "address") || strings.EqualFold(key, "mtu")) && (i.Address == "" || i.MTU == 0) {
+			return errors.New("interface address and mtu must be supplied together or both omitted")
+		}
+	}
+	return nil
+}
+
+func (a *Attachment) UnmarshalJSON(raw []byte) error {
+	type plain Attachment
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if err := decodeJSON(raw, (*plain)(a)); err != nil {
+		return err
+	}
+	for key := range fields {
+		if strings.EqualFold(key, "next_hop") && a.NextHop == "" {
+			return errors.New("next_hop must be omitted or a non-empty address")
+		}
+		if strings.EqualFold(key, "geneve_ports") && len(a.GenevePorts) == 0 {
+			return errors.New("empty geneve_ports")
+		}
+	}
+	return nil
+}
+
 // StringSet is written as one string or a list, without parallel field names.
 type StringSet []string
 

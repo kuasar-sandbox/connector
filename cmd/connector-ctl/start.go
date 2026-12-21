@@ -56,6 +56,7 @@ var (
 	startGenerationBits   uint8
 	startMgmtExtracts     []string
 	startMgmtServices     []string
+	startTransitDevMode   string
 	startTransitDev       string
 	startTransitDevAddr   string
 	startTransitDevMTU    string
@@ -79,8 +80,9 @@ func init() {
 	startCmd.Flags().Uint8Var(&startGenerationBits, "generation-bits", 0, "Attachment generation bits in FloatingIP identity (0-20)")
 	startCmd.Flags().StringArrayVar(&startMgmtExtracts, "mgmt-extract", nil, "Management plane extraction CIDRs (format: <netns>:<dev>:<cidr1>,<cidr2>,...; CIDRs are traffic matches, not interface addresses; leave <netns> empty, e.g. ':mgmt0:1.2.3.4', to keep the peer in the caller/host netns)")
 	startCmd.Flags().StringArrayVar(&startMgmtServices, "mgmt-service", nil, "Management service VIP<->target translation (format: <VIP>:<vport>:<targetIP>:<targetPort>; repeatable). VIP must fall within a --mgmt-extract route. Translates both TCP and UDP. Each (targetIP,targetPort) must be unique. Loopback targets require route_localnet=1 on the mgmt dev.")
+	startCmd.Flags().StringVar(&startTransitDevMode, "transit-dev-mode", "managed", "Transit ownership (managed or shared)")
 	startCmd.Flags().StringVar(&startTransitDev, "transit-dev", "", "Transit device name")
-	startCmd.Flags().StringVar(&startTransitDevAddr, "transit-dev-addr", "", "Transit device address (format: <ip>/<prefix>:<nexthop> or 'auto' for DHCP)")
+	startCmd.Flags().StringVar(&startTransitDevAddr, "transit-dev-addr", "", "Transit device address (format: <ip>/<prefix>:<nexthop> or 'auto' for DHCP / shared route lookup)")
 	startCmd.Flags().StringVar(&startTransitDevMTU, "transit-dev-mtu", "", "Transit device MTU ('auto' or specific value, default: no change)")
 	startCmd.Flags().StringVar(&startGeneveLocator, "geneve-locator", "port", "GENEVE slot locator (port, vni, or tlv)")
 	startCmd.Flags().Uint16Var(&startGenevePortBase, "geneve-port-base", 50000, "GENEVE UDP port base")
@@ -171,6 +173,7 @@ func buildConfig(args []string) (*vswitch.Config, error) {
 		}
 
 		// Parse transit device config
+		cfg.TransitDevMode = startTransitDevMode
 		if startTransitDev != "" {
 			cfg.TransitDev = startTransitDev
 

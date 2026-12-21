@@ -207,15 +207,16 @@ func ParseTransitDevAddr(s string) (*net.IPNet, net.IP, error) {
 
 // Config holds the switch configuration.
 type Config struct {
-	Name              string            // Switch name
-	SwitchNetNS       string            // Switch namespace name
-	PortNetNS         string            // Ports namespace name
-	NumPorts          uint32            // Number of ports
-	MACAddr           net.HardwareAddr  // Virtual MAC address
-	FloatingIPBase    net.IP            // Floating IP base address
-	GenerationBits    uint8             // FloatingIP generation bits above the fixed 12-bit slot id
-	MgmtExtracts      []*MgmtExtract    // Management plane extraction CIDR matches
-	MgmtServices      []*MgmtService    // Management service VIP<->target translations (require MgmtExtracts)
+	Name              string           // Switch name
+	SwitchNetNS       string           // Switch namespace name
+	PortNetNS         string           // Ports namespace name
+	NumPorts          uint32           // Number of ports
+	MACAddr           net.HardwareAddr // Virtual MAC address
+	FloatingIPBase    net.IP           // Floating IP base address
+	GenerationBits    uint8            // FloatingIP generation bits above the fixed 12-bit slot id
+	MgmtExtracts      []*MgmtExtract   // Management plane extraction CIDR matches
+	MgmtServices      []*MgmtService   // Management service VIP<->target translations (require MgmtExtracts)
+	TransitDevMode    string
 	TransitDev        string            // Transit device name
 	TransitAddr       *net.IPNet        // Transit device address (nil if auto)
 	TransitNexthop    net.IP            // Transit nexthop (nil if auto)
@@ -271,6 +272,21 @@ func (c *Config) ValidateReserved() error {
 // validateBase runs the checks that apply to every start path.
 func (c *Config) validateBase() error {
 	c.applyGeneveDefaults()
+	switch c.TransitDevMode {
+	case "", "managed":
+	case "shared":
+		if c.TransitDev == "" {
+			return fmt.Errorf("shared transit_dev_mode requires transit_dev")
+		}
+		if c.TransitDevMTU < 0 || c.TransitDevMTU > 65535 {
+			return fmt.Errorf("invalid shared transit_dev_mtu")
+		}
+		if c.TransitAddr != nil && (c.TransitAddr.IP.To4() == nil || c.TransitNexthop.To4() == nil) {
+			return fmt.Errorf("shared transit_dev_addr needs IPv4 address and next hop")
+		}
+	default:
+		return fmt.Errorf("invalid transit_dev_mode %q", c.TransitDevMode)
+	}
 	if c.Name == "" {
 		return fmt.Errorf("switch name is required")
 	}
@@ -433,6 +449,7 @@ type FileConfig struct {
 	GenerationBits   uint8             `json:"generation_bits,omitempty"`
 	MgmtExtracts     []string          `json:"mgmt_extracts,omitempty"`
 	MgmtServices     []string          `json:"mgmt_services,omitempty"`
+	TransitDevMode   string            `json:"transit_dev_mode,omitempty"`
 	TransitDev       string            `json:"transit_dev,omitempty"`
 	TransitDevAddr   string            `json:"transit_dev_addr,omitempty"`
 	TransitDevMTU    string            `json:"transit_dev_mtu,omitempty"`
@@ -470,6 +487,7 @@ func (fc *FileConfig) ToConfig() (*Config, error) {
 		GeneveEncapEth:   fc.GeneveEncapEth,
 		MTU:              fc.MTU,
 		TransitDev:       fc.TransitDev,
+		TransitDevMode:   fc.TransitDevMode,
 	}
 	cfg.applyGeneveDefaults()
 

@@ -45,6 +45,11 @@ static __always_inline void *published_value(void *value, __u64 up)
     return value;
 }
 
+// Only a borrowed uplink needs a private veth hop. Bytes 1..12 are
+// destination and source MACs, fixed before this program is loaded.
+const volatile __u8 shared_transit[13];
+static long (*bpf_redirect_peer)(__u32, __u64) = (void *)155;
+
 // Map definitions
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -699,6 +704,17 @@ int tc_ingress_nx(struct __sk_buff *skb)
     }
 
     update_stats_transit_tx(slot_id, generation, pkt_len);
+
+    if (shared_transit[0]) {
+        __u8 l2[12];
+#pragma unroll
+        for (int i = 0; i < 12; i++)
+            l2[i] = shared_transit[1 + i];
+        if (bpf_skb_store_bytes(skb, 0, l2, sizeof(l2), 0))
+            return TC_ACT_SHOT;
+        skb->mark = 0;
+        return bpf_redirect_peer(transit_ifindex, 0);
+    }
 
     // Use bpf_redirect_neigh to handle L2 neighbor resolution automatically.
     // If transit_nexthop is set, provide explicit nexthop to avoid FIB lookup

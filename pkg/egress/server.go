@@ -161,13 +161,6 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err = checkInterfaces(*c, true); err != nil {
-		return err
-	}
-	identities, err := interfaceIdentities(*c)
-	if err != nil {
-		return err
-	}
 	if err = privateDirectory(c.RuntimeDir); err != nil {
 		return err
 	}
@@ -180,6 +173,24 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		return fmt.Errorf("gateway already running: %w", err)
 	}
 	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	source := c
+	shared, err := sharedSetup(source)
+	if err != nil {
+		return err
+	}
+	defer shared.close()
+	c, err = shared.materialize(source)
+	if err != nil {
+		return err
+	}
+	if err = checkInterfaces(*c, true); err != nil {
+		return err
+	}
+	identities, err := interfaceIdentities(*c)
+	if err != nil {
+		return err
+	}
+
 	conf := filepath.Join(c.RuntimeDir, "startup.conf")
 	if err = writeOutput(conf, []byte(startup(*c))); err != nil {
 		return err
@@ -241,8 +252,18 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		}
 		engine.interfaceMACs[name] = mac.String()
 	}
+	engine.neighbors = map[string]string{}
+	for _, r := range shared.links {
+		engine.neighbors[r.Private.Name] = r.Host.MAC
+	}
 	if err = engine.Setup(ctx); err != nil {
 		return fmt.Errorf("configure Egress: %w", err)
+	}
+	fragCtx, stopFragments := context.WithCancel(ctx)
+	fragErr := shared.run(fragCtx)
+	defer func() { stopFragments(); shared.wg.Wait() }()
+	if err = shared.publish(source); err != nil {
+		return err
 	}
 	_ = writeOutput(filepath.Join(c.RuntimeDir, "pid"), []byte(strconv.Itoa(os.Getpid())+"\n"))
 	generation := uint64(1)
@@ -259,6 +280,13 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		snapshot["configuration_generation"] = generation
 		snapshot["reload_error"] = lastError
 		snapshot["interfaces"] = InterfaceStatus(*c)
+		if len(shared.links) > 0 {
+			state := map[string]any{}
+			for name, r := range shared.links {
+				state[name] = map[string]any{"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
+			}
+			snapshot["shared_uplinks"] = state
+		}
 		snapshot["disabled_interfaces"] = failedInterfaces
 		raw, e := json.Marshal(snapshot)
 		if e == nil {
@@ -276,11 +304,20 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case err = <-fragErr:
+			return fmt.Errorf("shared reassembly: %w", err)
 		case err = <-finished:
 			stopped = true
 			return fmt.Errorf("native dataplane stopped: %v", err)
 		case <-reloads:
-			next, e := LoadConfig(path)
+			candidate, e := LoadConfig(path)
+			var next *Config
+			if e == nil {
+				next, e = shared.materialize(candidate)
+			}
+			if e == nil {
+				e = shared.reserve(candidate)
+			}
 			if e == nil {
 				e = checkInterfaces(*next, false)
 			}
@@ -288,9 +325,16 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				e = engine.Reload(ctx, *next)
 			}
 			if e != nil {
+				if rollback := shared.publish(source); rollback != nil {
+					return fmt.Errorf("restore shared leases: %w", rollback)
+				}
 				lastError = e.Error()
 				fmt.Fprintf(log, "Egress reload rejected; current configuration retained: %v\n", e)
 			} else {
+				if err = shared.publish(candidate); err != nil {
+					return fmt.Errorf("publish shared leases: %w", err)
+				}
+				source = candidate
 				c = next
 				generation++
 				lastError = ""
@@ -303,6 +347,11 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		case <-tick.C:
 			if err = engine.Failure(); err != nil {
 				return err
+			}
+			for _, r := range shared.links {
+				if err = r.Check(); err != nil {
+					return fmt.Errorf("shared uplink lost: %w", err)
+				}
 			}
 			for _, iface := range c.Interfaces {
 				single := *c
@@ -349,7 +398,12 @@ func writeOutput(path string, data []byte) error {
 func InterfaceStatus(c Config) []map[string]any {
 	result := []map[string]any{}
 	for _, i := range c.Interfaces {
-		state := map[string]any{"interface": i.Name, "dataplane_address": netip.MustParsePrefix(i.Address).Addr().String()}
+		state := map[string]any{"interface": i.Name}
+		if !i.shared() {
+			state["dataplane_address"] = netip.MustParsePrefix(i.Address).Addr().String()
+		} else {
+			state["shared"] = true
+		}
 		link, err := netlink.LinkByName(i.Name)
 		if err != nil {
 			state["error"] = err.Error()

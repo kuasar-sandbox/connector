@@ -89,7 +89,9 @@ def main():
     ap.add_argument('--workers',type=int,default=min(2,len(os.sched_getaffinity(0))-1))
     ap.add_argument('--legacy',action='store_true')
     ap.add_argument('--remote',action='store_true',help='Use externally owned routed transit instead of local managed pair')
+    ap.add_argument('--shared', action='store_true', help='Borrow Linux uplinks on both sides')
     args=ap.parse_args()
+    if args.shared: args.remote=True
     output=Path(args.output).resolve();output.mkdir(parents=True,exist_ok=True)
     tag='e'+str(os.getpid())
     names={n:tag+n for n in ['ow','eg','sw','pn','ga','gb','out','rt']}
@@ -105,7 +107,10 @@ def main():
         commands.append({'argv':list(map(str,cmd)),'rc':p.returncode,'stdout':p.stdout,'stderr':p.stderr})
         if check and p.returncode:raise RuntimeError(commands[-1])
         return p
-    def ctl(*cmd,**kw):return run(args.ctl,*cmd,**kw)
+    def ctl(*cmd,**kw):
+        if args.shared and cmd[0]=='vswitch':
+            return run('nsenter','--net=/run/netns/'+names['ow'],args.ctl,*cmd,**kw)
+        return run(args.ctl,*cmd,**kw)
     def start_switch():
         if args.remote:return run('nsenter','--net=/run/netns/'+names['ow'],args.ctl,'vswitch','start','--config',swfile,'--mode=veth')
         return ctl('egress','link','start','--config',link_file,'--switch-config',swfile,'--mode=veth')
@@ -170,7 +175,12 @@ def main():
         return json.loads(line)
     def attach(who,port,generation):
         ctl('vswitch','attach',switch,'--port='+str(port),'--to-netns='+names[who],
-            '--inner-ip=10.7.0.2','--generation='+str(generation),'--transit-gateway-ip=198.18.0.1','--transit-geneve-vni=7')
+            '--inner-ip=10.7.0.2','--generation='+str(generation),'--transit-gateway-ip=198.18.0.1','--transit-geneve-vni=7',
+            *(['--admin-down'] if args.shared and port==2 else []))
+        if args.shared and port==2:
+            up=['vswitch','set-port-up',switch,'--port=2','--inner-ip=10.7.0.2','--transit-geneve-vni=7']
+            check('deferred attachment rejects local gateway',ctl(*up,'--transit-gateway-ip=198.18.1.2',check=False).returncode!=0)
+            ctl(*up,'--transit-gateway-ip=198.18.0.1')
         dev=switch+'-p'+str(port)
         run('ip','-n',names[who],'addr','add','10.7.0.2/24','dev',dev)
         run('ip','-n',names[who],'link','set',dev,'up')
@@ -193,6 +203,11 @@ def main():
                 run('ip','-n',names['rt'],'link','set',peer,'mtu','9000','up')
                 run('ip','-n',names['rt'],'addr','add',address,'dev',peer)
                 for owner,device in [(ns,dev),(names['rt'],peer)]:run('ip','netns','exec',owner,'ethtool','-K',device,'tx','off','rx','off','gso','off','gro','off','tso','off')
+            if args.shared:
+                for ns,dev,addr,via in [('ow',transit,'198.18.1.2/32','198.18.1.1'),('eg',gateway,'198.18.0.1/32','198.18.0.2')]:
+                    run('ip','-n',names[ns],'link','set',dev,'up')
+                    run('ip','-n',names[ns],'addr','add',addr,'dev',dev)
+                    run('ip','-n',names[ns],'route','add','default','via',via,'dev',dev,'onlink')
             run('ip','netns','exec',names['rt'],'sysctl','-qw','net.ipv4.ip_forward=1')
         else:
             first=json.loads(ctl('egress','link','prepare','--config',link_file).stdout)
@@ -232,6 +247,10 @@ def main():
             if args.locator=='vni':del cfg['attachments'][0]['peer']
             else:cfg['attachments'][0]['peer']=['198.18.1.0/24']
             cfg['attachments'][0]['next_hop']='198.18.0.2'
+        if args.shared:
+            cfg['interfaces'][0]={'name':gateway}
+            del cfg['attachments'][0]['next_hop']
+            if args.locator=='port':cfg['attachments'][0]['geneve_ports']='51000-51001'
         cpus=sorted(os.sched_getaffinity(0))
         if len(cpus)<args.workers+1:raise RuntimeError('not enough CPUs for requested workers')
         cfg['main_core']=cpus[0];cfg['workers']=cpus[1:args.workers+1]
@@ -244,6 +263,10 @@ def main():
         check_static_native('startup')
         check('no management socket is created',not any(p.is_socket() for p in runtime_dir.iterdir()))
         listeners=run('ip','netns','exec',names['eg'],'ss','-H','-lntup').stdout+run('ip','netns','exec',names['eg'],'ss','-H','-lx').stdout
+        if args.shared:
+            expected={51000,51001} if args.locator=='port' else {6081}
+            check('only leased Geneve sockets', {int(row.split()[4].split(':')[-1]) for row in listeners.splitlines()}==expected,listeners)
+            listeners=''
         check('no TCP UDP or Unix management listener',not listeners.strip(),listeners)
         shm=list(Path('/dev/shm').glob('connector-egress-'+str(service.pid)+'*'))
         check('no named shared-memory API transport',not shm,[str(p) for p in shm])
@@ -254,10 +277,11 @@ def main():
         if args.locator=='port':swcfg['geneve_port_base']=51000
         if args.locator=='tlv':swcfg['geneve_tlv_locator']='0102:81'
         if args.remote:swcfg['transit_dev_addr']='198.18.1.2/24:198.18.1.1'
+        if args.shared:swcfg.update(transit_dev_mode='shared',transit_dev_addr='auto')
         swfile=output/'switch.json';swfile.write_text(json.dumps(swcfg))
         start_switch()
         state=switch_state()
-        check('stable owner handed transit to switch',state['switch_endpoint']==names['sw'] and state['pair_valid'],state)
+        check('transit remains in expected namespace',state['switch_endpoint']==names['ow' if args.shared else 'sw'] and state['pair_valid'],state)
         attach('ga',1,1 if bits else 0);attach('gb',2,2 if bits else 0)
         for attempt in range(5):
             a1=call('ga','a1',31000,'203.0.113.11')
@@ -272,6 +296,23 @@ def main():
         check('other sandbox has independent quota',other.get('ok'),other)
         another=call('ga','y1',31100,'203.0.113.12')
         check('LPM selects independent second Pool',another.get('ok') and another['reply']['peer'][0]=='198.19.0.1',another)
+        if args.shared and args.locator=='port':
+            scoped=copy.deepcopy(cfg)
+            first=scoped['attachments'][0]
+            first['geneve_ports']=51000
+            scoped['attachments'].append(dict(first,name='second',peer='198.18.1.3',geneve_ports=51001))
+            reload_config(scoped)
+            check('different source cannot grant port to worker',not call('gb','b1',31000,'203.0.113.11')['ok'])
+            check('unaffected mapping survives port narrowing',call('ga','a1',31000,'203.0.113.11')['reply']['peer']==a1['reply']['peer'])
+            narrow=copy.deepcopy(scoped)
+            narrow['attachments'].pop()
+            reload_config(narrow)
+            run('ip','netns','exec',names['eg'],'python3','-c',"import socket;s=socket.socket(2,2);s.bind(('198.18.0.1',51001))")
+            check('retired Geneve port returned to Linux',True)
+            scoped['attachments'][1]['peer']='198.18.1.2'
+            reload_config(scoped)
+            check('overlapping prefixes grant their union',call('gb','b1',31000,'203.0.113.11')['ok'] and call('ga','a1',31000,'203.0.113.11')['ok'])
+            reload_config(cfg)
         run('ip','-n',names['out'],'link','set',tag+'b0','down')
         check('failed Pool does not fall back',not call('ga','a1',31000,'203.0.113.11')['ok'])
         check('independent Pool survives other exit failure',call('ga','y1',31100,'203.0.113.12')['ok'])
@@ -302,7 +343,9 @@ def main():
         check('ACL revocation terminates existing mapping',not revoked['ok'],revoked)
         unaffected=call('ga','y1',31100,'203.0.113.12')
         check('unaffected Pool connection survives update',unaffected.get('ok'),unaffected)
-        service.terminate();service.wait(timeout=5)
+        if args.shared: service.kill()
+        else: service.terminate()
+        service.wait(timeout=5)
         check('stopped Egress has no uncontrolled fallback',not call('ga','y1',31100,'203.0.113.12')['ok'])
         service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile)],'gateway-restart.log')
         wait_status(lambda st: st['configuration_generation']==1)

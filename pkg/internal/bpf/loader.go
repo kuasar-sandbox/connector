@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 )
@@ -71,11 +72,28 @@ func (o *Objects) Close() error {
 
 // LoadObjects loads the eBPF programs and maps from the embedded bytecode.
 func LoadObjects() (*Objects, error) {
+	return LoadTransitObjects([13]byte{}, false)
+}
+
+// LoadTransitObjects specializes the private veth hop before verification.
+// The fallback object contains no reference to the optional peer helper.
+func LoadTransitObjects(l2 [13]byte, peer bool) (*Objects, error) {
 	spec, err := loadVswitch()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load BPF spec: %w", err)
 	}
 
+	if err = spec.Variables["shared_transit"].Set(l2); err != nil {
+		return nil, err
+	}
+	if !peer {
+		ins := spec.Programs["tc_ingress_nx"].Instructions
+		for i := range ins {
+			if ins[i].IsBuiltinCall() && ins[i].Constant == int64(asm.FnRedirectPeer) {
+				ins[i].Constant = int64(asm.FnRedirect)
+			}
+		}
+	}
 	var objs vswitchObjects
 	if err := spec.LoadAndAssign(&objs, nil); err != nil {
 		return nil, fmt.Errorf("failed to load BPF objects: %w", err)

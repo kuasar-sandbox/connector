@@ -177,6 +177,7 @@ Most query and one-shot commands emit JSON; `serve` stays resident and reports h
 | `--mode` | No | Automatic provision mode: `tap` (default) or `veth`. With `--reserved`, it validates the intended startup mode but does not persist a mode override for a future provision invocation. |
 | `--mgmt-extract` | No | Repeatable `<netns>:<dev>:<cidr1>,<cidr2>,...`, within the per-slot extraction limit ([Boundaries](vswitch.md#boundaries)). CIDRs do not configure interface addresses. Empty namespace (`:<dev>:<cidrs>`) leaves the management peer in the caller/host namespace. |
 | `--mgmt-service` | No | Repeatable `<VIP>:<vport>:<targetIP>:<targetPort>`. VIP must match extraction; target IP/port must be globally unique. Applies to TCP and UDP ([Packet paths](vswitch.md#packet-paths)). A loopback target needs `route_localnet=1` on the management device. |
+| `--transit-dev-mode` | No | The rows below describe the `managed` default. For `shared` leave the uplink UP and follow [Borrowing a Linux uplink](vswitch.md#borrowing-a-linux-uplink). |
 | `--transit-dev` | No | Uplink moved from the start caller's namespace into the switch. It must be **DOWN** to avoid taking over an active interface. Stop moves it into the stop caller's namespace. |
 | `--transit-dev-addr` | No | `<ip>/<prefix>:<nexthop>` or `auto` for DHCP ([DHCP gateway inference](vswitch.md#dhcp-gateway-inference)). |
 | `--transit-dev-mtu` | No | `auto` or an explicit MTU; default leaves it unchanged and validates ([MTU validation](vswitch.md#mtu-validation)). |

@@ -43,6 +43,7 @@ func (s *switchContext) Status() (*StatusOutput, error) {
 		GenerationBits: cfg.GenerationBits,
 		MgmtPlanes:     meta.MgmtPlaneInfos(),
 		MgmtServices:   meta.MgmtServiceInfos(),
+		TransitDevMode: meta.transitMode(),
 		TransitDev:     meta.TransitDevName(),
 		TransitDevIP:   meta.TransitDevAddrStr(),
 	}
@@ -127,6 +128,9 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	// By reading slots first, a non-Reserved slot guarantees its device already exists.
 	portsToCheck, mgmtIfindexes, transitIfindexes := buildPortsToCheck(cfg.N_ports, mmapSlots)
 	hasMgmt := len(mgmtIfindexes) > 0
+	if meta.Shared != nil {
+		transitIfindexes[meta.Shared.Private.Index] = struct{}{}
+	}
 	hasTransit := len(transitIfindexes) > 0
 
 	var reservedCount uint32
@@ -159,6 +163,11 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 		return nil, fmt.Errorf("check devices in switch namespace: %w", err)
 	}
 
+	if meta.Shared != nil {
+		if err := meta.Shared.Check(); err != nil {
+			transitCond = Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: "SharedTransitUnavailable", Message: err.Error()}
+		}
+	}
 	var conditions []Condition
 	allReady := true
 

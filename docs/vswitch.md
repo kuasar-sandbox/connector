@@ -412,6 +412,16 @@ If requested through TAPFD_WANT_NETNS, append the switch namespace descriptor af
 
 **Consumers:** third parties can implement [Descriptor handoff wire protocol (normative)](tapfd.md#descriptor-handoff-wire-protocol-normative). The repository supplies [pkg/tapfd](../pkg/tapfd) with RecvFd, RecvFds and RecvFdsWithNetns, and [examples/tapfd_receiver](../examples/tapfd_receiver). A generic Unix byte-stream listener alone does not implement descriptor reception.
 
+### Borrowing a Linux uplink
+
+Select `--transit-dev=eth0 --transit-dev-mode=shared` on a Worker or set `transit_dev_mode: shared` in its file. Keep the default `managed` for dedicated devices, switches without Transit and local `egress link` pairs. Start with an UP Ethernet device already assigned IPv4 in the caller's network namespace and use a separate switch namespace. Run start, attach, set-port-up, status and stop from the uplink namespace.
+
+- Omit `transit_dev_addr` or use `auto` to select the source by Gateway at Attach and SetPortUp. A static value constrains the existing address, prefix and next hop. Linux retains the interface, neighbors, routes, addresses, MTU and offloads.
+- `transit_dev_mtu` caps the uplink budget. Shared TAP and veth ports default to the smaller of 1500 and the available budget. An explicit `--mtu` can lower the port MTU. A 1500-byte Ethernet uplink gives 1436 bytes with Ether encapsulation, or 1428 with TLV. Allow extra room for a smaller route MTU or opaque options. Publication fails if the route cannot carry the frame.
+- Reserve UDP `geneve_port_base + slot_id` or fixed 6081 per uplink address. Budget file descriptors for these sockets and their startup handoff. Exclude these ports from any other same-address NAT. Keep `connector-uplink-guardian` alive for the switch lifetime, including service manager restarts. Losing the owner invalidates the TC leases. Drain, stop and recreate an unhealthy switch. Stop shared switches with the creating version before switching to an older binary.
+- Requirements include TC, BPF socket local storage, `redirect_neigh`, veth, `/dev/net/tun` and permission to enable IPv4 forwarding on the private veth for route checks. Cross-namespace forwarding uses `redirect_peer` when available and ordinary redirect on kernels without it. Existing TC filters stay in place and unowned traffic continues classification. Coordinate priorities with any earlier terminating filters.
+- A private TAP reassembles UDP fragments for shared local IPs and reinjects them on the original device. Each uplink bounds reassembly to 128 datagrams, about 8 MiB of payload and two seconds. Overlaps, invalid bounds and excess datagrams are dropped.
+
 ### MTU validation
 
 The implementation uses the following encapsulation budget:
@@ -423,9 +433,9 @@ The implementation uses the following encapsulation budget:
 | IP-over-GENEVE | ETH(14) + IPv4(20) + UDP(8) + GENEVE(8) = **50 bytes**. |
 | Ether-over-GENEVE | The above plus inner Ethernet(14) = **64 bytes**. |
 
-These are the implementation's configured MTU budgets. TLV always adds at least eight option bytes, even with no opaque options. **Current two-phase provisioning does not carry the requested `--mtu` into new TAP/veth port devices**: the BPF SwitchConfig has no MTU field and provision creates ports with kernel defaults. The requested value is used for management-device setup and initial transit-budget checks. Inspect actual port MTUs rather than assuming the flag configured them.
+These are the implementation's configured MTU budgets. TLV always adds at least eight option bytes, even with no opaque options. **In managed mode, two-phase provisioning does not carry the requested `--mtu` into new TAP/veth port devices**: the BPF SwitchConfig has no MTU field and provision creates ports with kernel defaults. The requested value is used for management-device setup and initial transit-budget checks. Inspect actual port MTUs rather than assuming the flag configured them.
 
-`--transit-dev-mtu` has three paths:
+In managed mode `--transit-dev-mtu` has three paths:
 
 - Omitted: leave transit MTU unchanged and validate fixed-locator overhead.
 - `auto`: set `port_mtu + base_overhead + 64`, reserving the full permitted options budget so later valid Attach options do not require changing the active uplink.
@@ -504,12 +514,12 @@ Linux 5.8+ separates some BPF privileges into CAP_BPF, but this does not replace
 |---|---|---|
 | L1 | CAS owns inner_ip before all retained transit fields/options are updated. The complete attachment is not one atomic data-plane transaction; no bounded 1 µs window or unconditional packet-drop guarantee is established. | Stop/close the prior consumer before slot reuse; wait for successful attachment before exposing the new consumer. Treat errors as requiring state inspection, and allow protocol retry for transient loss. |
 | L2 | External destruction of a sandbox namespace before detach can leave an allocated slot after its device disappears. | Confirm the old consumer is gone and reconcile ownership/device state; deliberate detach --skip-device or forced stop can recover depending on the remaining state. Capacity remains bounded by MAX_PORTS. |
-| L3 | Physical transit failure. | Upstream redundancy can help only where configured; Connector itself has one transit device. Startup requires DOWN to avoid taking over an active interface. |
+| L3 | Physical transit failure. | Upstream redundancy can help only where configured; Connector itself has one transit device. Managed startup requires DOWN to avoid taking over an active interface. |
 | L4 | MAX_PORTS=4096. | Increasing capacity requires synchronized BPF/Go bounds and the fixed 12-bit locator ABI, not merely editing one constant. |
 | L5 | Broad extraction CIDRs admit unintended management traffic; the slot stores only three CIDRs total. | Prefer narrow routes such as /32 and inspect the actual programmed slots. |
 | L6 | Unreachable management-service target, especially loopback. | Validate VIP/extraction and target uniqueness; deployment still supplies routing/listeners and route_localnet for loopback. |
 | L7 | Legacy switch lacks the publication ABI, or a current switch is missing its required geneve_opts map. | Attach/Detach reject it before mutation; inspect and retire/recreate through management. No old attachment fallback or online map/program migration. |
-| L8 | Requested --mtu is not propagated into newly provisioned TAP/veth ports. | Check actual device MTUs and the full underlay budget ([MTU validation](#mtu-validation)); initial startup validation and CLI help from older versions are not proof of the port value. |
+| L8 | In managed mode, requested --mtu is not propagated into newly provisioned TAP/veth ports. | Check actual device MTUs and the full underlay budget ([MTU validation](#mtu-validation)); initial startup validation and CLI help from older versions are not proof of the port value. |
 
 ## Reliability
 

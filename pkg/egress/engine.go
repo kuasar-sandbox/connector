@@ -41,9 +41,15 @@ type Engine struct {
 	failed        error
 	poolIDs       map[poolKey]uint32
 	interfaceMACs map[string]string
+	neighbors     map[string]string
 }
 
 func NewEngine(c Config, r Runner) (*Engine, error) {
+	for _, i := range c.Interfaces {
+		if i.shared() {
+			return nil, fmt.Errorf("shared interface %s needs runtime admission by Serve", i.Name)
+		}
+	}
 	// Own the mutable configuration; caller slices must not race policy updates.
 	raw, err := json.Marshal(c)
 	if err != nil {
@@ -123,6 +129,11 @@ func (e *Engine) Setup(ctx context.Context) error {
 	for _, i := range e.config.Interfaces {
 		if err := e.empty(ctx, fmt.Sprintf("set interface ip address host-%s %s", i.Name, i.Address)); err != nil {
 			return err
+		}
+		if mac := e.neighbors[i.Name]; mac != "" {
+			if err := e.empty(ctx, fmt.Sprintf("set ip neighbor host-%s %s %s static", i.Name, privateHop(i), mac)); err != nil {
+				return err
+			}
 		}
 	}
 	if err := e.empty(ctx, "egress-packet-reassembly"); err != nil {
@@ -277,8 +288,16 @@ func (e *Engine) configure(ctx context.Context, c Config) (err error) {
 		for _, source := range sources {
 			command := fmt.Sprintf("egress-geneve profile underlay host-%s underlay-table %d local %s peer %s next-hop %s locator %s mtu %d inner-mtu %d tlv-class %d tlv-type %d",
 				i.Name, e.interfaceTable(i.Name), netip.MustParsePrefix(i.Address).Addr(), source, hop, a.Locator, a.MTU, a.InnerMTU, a.TLVClass, a.TLVType)
-			if err = e.empty(ctx, command); err != nil {
-				return err
+			if len(a.GenevePorts) == 0 {
+				if err = e.empty(ctx, command); err != nil {
+					return err
+				}
+			} else {
+				for _, span := range a.GenevePorts {
+					if err = e.empty(ctx, fmt.Sprintf("%s ports %d %d", command, span.first, span.last)); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}

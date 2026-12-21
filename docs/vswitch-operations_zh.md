@@ -190,6 +190,7 @@ ip netns del sw_ns
 | `--mode` | – | 自动 provision 的端口类型:`tap`(默认)或 `veth`;配合 `--reserved` 时仅作参数校验提示,不持久化 |
 | `--mgmt-extract` | – | 管理平面提取匹配 `<netns>:<dev>:<cidr1>,<cidr2>,...`,可重复(每 slot 最多 3 条路由);CIDR 不会被配置为接口地址;`<netns>` 留空(`:<dev>:<cidrs>`)则 mgmt veth peer 留在调用方/主机 netns |
 | `--mgmt-service` | – | 管理服务地址转换 `<VIP>:<vport>:<targetIP>:<targetPort>`,可重复;VIP 须落在某条 `--mgmt-extract` 路由内,`(targetIP,targetPort)` 须全局唯一,TCP/UDP 均转换([数据包流向](vswitch_zh.md#数据包流向));loopback target 需 mgmt 设备 `route_localnet=1` |
+| `--transit-dev-mode` | – | 默认 `managed` 使用下述专用口规则。`shared` 要求主口保持 UP，地址、MTU 与生命周期见[借用 Linux 主口](vswitch_zh.md#借用-linux-主口)。 |
 | `--transit-dev` | – | 外部上行设备,start 时从调用 netns 移入 switch netns;必须处于 **DOWN**(防止接管在用网卡) |
 | `--transit-dev-addr` | – | `<ip>/<prefix>:<nexthop>` 或 `auto`(DHCP,[DHCP 网关推算](vswitch_zh.md#dhcp-网关推算)) |
 | `--transit-dev-mtu` | – | `auto` 或具体数值;默认不修改,仅校验([MTU 校验](vswitch_zh.md#mtu-校验)) |

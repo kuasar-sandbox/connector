@@ -186,6 +186,7 @@ type vswitchMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type vswitchVariableSpecs struct {
+	SharedTransit *ebpf.VariableSpec `ebpf:"shared_transit"`
 }
 
 // vswitchObjects contains all objects after they have been loaded into the kernel.
@@ -235,6 +236,7 @@ func (m *vswitchMaps) Close() error {
 //
 // It can be passed to loadVswitchObjects or ebpf.CollectionSpec.LoadAndAssign.
 type vswitchVariables struct {
+	SharedTransit *ebpf.Variable `ebpf:"shared_transit"`
 }
 
 // vswitchPrograms contains all programs after they have been loaded into the kernel.
