@@ -542,6 +542,14 @@ except TimeoutError:print('timeout')'''
             reload_area(area)
             dnat=call('gb','dnat',31300,'198.18.1.1',port=53)
             check('DNAT restores original tuple',dnat.get('ok') and dnat['peer']==['198.18.1.1',53] and dnat['reply']['peer'][0]=='198.18.0.1',dnat)
+            if args.workers==1 and not args.transit_offloads:
+                for identifier in (42,4242):
+                    backend=observe('out','quote-echo')
+                    result=wire('ga','request-echo',identifier)
+                    external=int(backend.communicate(timeout=3)[0])
+                    check('ICMP 3/4 and 11 quote valid original Echo '+str(identifier),
+                          result=='ok' and 1<=external<=256 and (external==identifier)==(identifier==42),
+                          [identifier,external])
             ping=run('ip','netns','exec',names['ga'],'ping','-c','1','-W','1','203.0.113.11',check=False)
             check('Echo uses a separate identifier lease',ping.returncode==0,ping.stdout)
             check('portless mapping accepted',gre('ga')=='ok')

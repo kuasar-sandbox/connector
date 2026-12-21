@@ -1,15 +1,15 @@
-From d0906edf975229d5ab2a352da628009257ed9d4f Mon Sep 17 00:00:00 2001
+From 02686b8f4fc549a97e5601bcb5614c56eb1affdb Mon Sep 17 00:00:00 2001
 From: Chen Xiaohui <graych@gmail.com>
 Date: Mon, 21 Dec 2026 14:28:51 +0800
 Subject: [PATCH] nat44-ed: return path feedback and quoted GRE translation
 
 ---
- src/plugins/nat/nat44-ed/nat44_ed.c         | 12 +++++++
- src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 37 ++++++++++++++++++++-
- 2 files changed, 48 insertions(+), 1 deletion(-)
+ src/plugins/nat/nat44-ed/nat44_ed.c         | 70 ++++++++++++---------
+ src/plugins/nat/nat44-ed/nat44_ed_inlines.h | 37 ++++++++++-
+ 2 files changed, 76 insertions(+), 31 deletions(-)
 
 diff --git a/src/plugins/nat/nat44-ed/nat44_ed.c b/src/plugins/nat/nat44-ed/nat44_ed.c
-index b4f1796..9f2668b 100644
+index b4f1796..de9ef47 100644
 --- a/src/plugins/nat/nat44-ed/nat44_ed.c
 +++ b/src/plugins/nat/nat44-ed/nat44_ed.c
 @@ -4017,6 +4017,18 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
@@ -31,6 +31,71 @@ index b4f1796..9f2668b 100644
  	    case IP_PROTOCOL_UDP:
  	      udp = (udp_header_t *) (inner_ip + 1);
  	      if (!it_fits (vm, b, udp, sizeof (*udp)))
+@@ -4086,36 +4098,34 @@ nat_6t_flow_icmp_translate (vlib_main_t *vm, snat_main_t *sm, vlib_buffer_t *b,
+               break;
+             }
+ 	    case IP_PROTOCOL_ICMP:
+-	      nat_6t_flow_ip4_translate (sm, b, inner_ip, f, inner_proto,
+-					 1 /* is_icmp_inner_ip4 */,
+-					 0 /* skip_saddr_rewrite */);
+-	      if (f->ops & NAT_FLOW_OP_ICMP_ID_REWRITE)
+-		{
+-		  icmp46_header_t *inner_icmp = ip4_next_header (inner_ip);
+-		  if (!it_fits (vm, b, inner_icmp, sizeof (*inner_icmp)))
+-		    {
+-		      return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
+-		    }
+-		  nat_icmp_echo_header_t *inner_echo =
+-		    (nat_icmp_echo_header_t *) (inner_icmp + 1);
+-		  if (f->rewrite.icmp_id != inner_echo->identifier)
+-		    {
+-		      ip_csum_t sum = icmp->checksum;
+-		      sum = ip_csum_update (sum, inner_echo->identifier,
+-					    f->rewrite.icmp_id,
+-					    nat_icmp_echo_header_t,
+-					    identifier /* changed member */);
+-		      icmp->checksum = ip_csum_fold (sum);
+-		      ip_csum_t inner_sum = inner_icmp->checksum;
+-		      inner_sum = ip_csum_update (
+-			sum, inner_echo->identifier, f->rewrite.icmp_id,
+-			nat_icmp_echo_header_t,
+-			identifier /* changed member */);
+-		      inner_icmp->checksum = ip_csum_fold (inner_sum);
+-		      inner_echo->identifier = f->rewrite.icmp_id;
+-		    }
+-		}
+-	      break;
++              {
++                icmp46_header_t *inner_icmp = ip4_next_header (inner_ip);
++                nat_icmp_echo_header_t *inner_echo =
++                  (nat_icmp_echo_header_t *) (inner_icmp + 1);
++                u32 outer_length = clib_net_to_host_u16 (ip->length);
++                if (outer_length < (u32) ((u8 *) (inner_echo + 1) - (u8 *) ip) ||
++                    !it_fits (vm, b, inner_echo, sizeof (*inner_echo)))
++                  return NAT_ED_TRNSL_ERR_PACKET_TRUNCATED;
++                nat_6t_flow_ip4_translate (sm, b, inner_ip, f, inner_proto,
++                                          1 /* is_icmp_inner_ip4 */, 0);
++                if ((f->ops & NAT_FLOW_OP_ICMP_ID_REWRITE) &&
++                    f->rewrite.icmp_id != inner_echo->identifier)
++                  {
++                    /* Only the Echo header may have been quoted. Update
++                     * its original checksum without reading missing data. */
++                    ip_csum_t inner_sum = ip_csum_update (
++                      inner_icmp->checksum, inner_echo->identifier,
++                      f->rewrite.icmp_id, nat_icmp_echo_header_t, identifier);
++                    inner_echo->identifier = f->rewrite.icmp_id;
++                    inner_icmp->checksum = ip_csum_fold (inner_sum);
++                  }
++                /* Cover the actual quote, including both changed checksums.
++                 * The original datagram can be much longer than this error. */
++                icmp->checksum = 0;
++                icmp->checksum = ~ip_csum_fold (ip_incremental_checksum (
++                  0, icmp, outer_length - ip4_header_bytes (ip)));
++                break;
++              }
+ 	    default:
+ 	      clib_warning ("unexpected NAT protocol value `%d'", inner_proto);
+ 	      return NAT_ED_TRNSL_ERR_TRANSLATION_FAILED;
 diff --git a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h b/src/plugins/nat/nat44-ed/nat44_ed_inlines.h
 index 765f8f6..529b4ca 100644
 --- a/src/plugins/nat/nat44-ed/nat44_ed_inlines.h

@@ -33,6 +33,45 @@ def error(kind, quote):
     return data
 
 
+def quote_echo():
+    # Quote only the first 28 bytes of the actual translated IPv4 request.
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    s.bind((OUTSIDE, 0))
+    s.settimeout(2)
+    print('ready', flush=True)
+    b = s.recv(2048)
+    assert len(b) == 1400 and b[20:22] == bytes([8, 0])
+    assert b[12:20] == socket.inet_aton(PUBLIC) + socket.inet_aton(OUTSIDE)
+    assert checksum(b[20:]) == 0
+    for kind in (11, 3):
+        s.sendto(error(kind, b[:28]), (PUBLIC, 0))
+    print(int.from_bytes(b[24:26], 'big'))
+
+
+def request_echo(identifier):
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    s.settimeout(2)
+    s.setsockopt(socket.IPPROTO_IP, 10, 3)
+    echo = bytearray(struct.pack('!BBHHH', 8, 0, 0, int(identifier), 1)) + bytes(1372)
+    struct.pack_into('!H', echo, 2, checksum(echo))
+    s.sendto(echo, (OUTSIDE, 0))
+    pending = {3, 11}
+    while pending:
+        b = s.recv(2048)
+        if b[20] not in pending:
+            continue
+        pending.remove(b[20])
+        assert len(b) == 56 and b[21] == (4 if b[20] == 3 else 0)
+        assert int.from_bytes(b[24:28], 'big') == (1200 if b[20] == 3 else 0)
+        assert b[12:20] == socket.inet_aton(OUTSIDE) + socket.inet_aton(GUEST)
+        assert b[40:48] == socket.inet_aton(GUEST) + socket.inet_aton(OUTSIDE)
+        assert b[37] == 1 and int.from_bytes(b[30:32], 'big') == 1400
+        assert checksum(b[:20]) == checksum(b[28:48]) == 0
+        assert checksum(b[20:]) == checksum(b[48:] + echo[8:]) == 0, b.hex()
+        assert b[48:] == echo[:8]
+    print('ok')
+
+
 def quote_gre(kind):
     s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
     s.bind((OUTSIDE, 0))
@@ -160,6 +199,7 @@ def receive_fragment(dev, port, timeout=1.2):
 
 if __name__ == '__main__':
     actions = {'receive-gre': receive_gre, 'quote-gre': quote_gre, 'capture': capture,
+               'quote-echo': quote_echo, 'request-echo': request_echo,
                'replay': replay, 'delivered': delivered, 'inject': inject,
                'observe-ids': observe_ids, 'send-fragment': send_fragment,
                'receive-fragment': receive_fragment}
