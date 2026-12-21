@@ -283,6 +283,13 @@ except TimeoutError:print('timeout')'''
     def packets(proc):
         return json.loads(proc.communicate('end\n',timeout=2)[0])
     def fragment_handoff():
+        for n,(order,values,want) in enumerate([((0,1),(0xa2,3),'163'),((1,0),(0xa2,3),'163'),
+                                                ((0,1),(0xa0,2),'no'),((1,0),(0xa0,2),'no')]):
+            app=observe('eg','receive-fragment',gateway,46000,1,'tos')
+            for part in order:
+                wire('rt','send-fragment',46000,52010+n,part,values[part])
+            result=app.communicate(timeout=3)[0].strip()
+            check('ordinary UDP fragment IP_RECVTOS '+str(n),result==want,result)
         port=42003
         changed=copy.deepcopy(cfg)
         changed['interfaces'][0]['snat_ports']=['40000-40003','42000-42002']

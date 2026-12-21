@@ -3,6 +3,7 @@ package uplink
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -30,11 +31,13 @@ type datagram struct {
 	covered          [128]uint64
 	first            []byte
 	bytes, end, last int
+	ecnMask          byte
 }
 
 type fragmentTable struct {
 	pending                           map[fragmentKey]*datagram
-	Invalid, Full, Expired, Delivered uint64
+	Invalid, Full, Expired, Discarded uint64
+	Assembled, Delivered, WriteFailed uint64
 }
 
 func (t *fragmentTable) expire(now time.Time) {
@@ -106,6 +109,12 @@ func (t *fragmentTable) accept(frame []byte, now time.Time) []byte {
 		}
 		d.covered[i/64] |= bit
 	}
+	// Match IPv4 reassembly: never mix Not-ECT and ECN-capable
+	// fragments. CE dominates either ECT codepoint, in either order.
+	d.ecnMask |= 1 << (ip[1] & 3)
+	if d.ecnMask&1 != 0 && d.ecnMask != 1 {
+		return invalid()
+	}
 	if start == 0 {
 		d.first = append([]byte(nil), frame[:14+h]...)
 	}
@@ -123,10 +132,13 @@ func (t *fragmentTable) accept(frame []byte, now time.Time) []byte {
 	if len(header)+d.last > ReceiveMTU {
 		return invalid()
 	}
+	if d.ecnMask&(1<<3) != 0 {
+		header[1] |= 3 // Preserve the first fragment's DSCP.
+	}
 	binary.BigEndian.PutUint16(header[2:], uint16(len(header)+d.last))
 	header[6], header[7], header[10], header[11] = 0, 0, 0, 0
 	binary.BigEndian.PutUint16(header[10:], checksum(header))
-	t.Delivered++
+	t.Assembled++
 	return append(d.first, d.payload[:d.last]...)
 }
 
@@ -150,6 +162,7 @@ func (r *Relay) advanceFragments() error {
 		return err
 	}
 	g.epoch++
+	g.table.Discarded += uint64(len(g.table.pending))
 	g.table.pending = nil
 	return nil
 }
@@ -193,7 +206,16 @@ func (g *fragmentGate) inject(fd int, frame []byte) error {
 	g.Lock()
 	defer g.Unlock()
 	if out := g.accept(frame, time.Now()); out != nil {
-		if _, err := unix.Write(fd, out); err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.ENOBUFS) {
+		n, err := unix.Write(fd, out)
+		if err == nil && n == len(out) {
+			g.table.Delivered++
+			return nil
+		}
+		g.table.WriteFailed++
+		if err == nil {
+			return io.ErrShortWrite
+		}
+		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.ENOBUFS) {
 			return err
 		}
 	}

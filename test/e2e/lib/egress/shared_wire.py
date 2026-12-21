@@ -207,25 +207,35 @@ def observe_ids(dev, first, last):
     print(json.dumps(seen))
 
 
-def send_fragment(port, ident, part):
+def send_fragment(port, ident, part, tos=0):
     s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
     s.bind((ROUTER, 0))
-    s.sendto(split(port, ident, 'in')[int(part)], (PUBLIC, 0))
+    frame = split(port, ident, 'in')[int(part)]
+    frame[1] = int(tos)
+    struct.pack_into('!H', frame, 10, 0)
+    struct.pack_into('!H', frame, 10, checksum(frame[:20]))
+    s.sendto(frame, (PUBLIC, 0))
 
 
-def receive_fragment(dev, port, timeout=1.2):
+def receive_fragment(dev, port, timeout=1.2, tos=False):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+    if tos:
+        s.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_RECVTOS', 13), 1)
     s.bind((PUBLIC, int(port)))
     print('ready', flush=True)
     s.settimeout(float(timeout))
     try:
-        data, peer = s.recvfrom(2048)
+        data, records, _, peer = s.recvmsg(2048, 64)
     except TimeoutError:
         print('no')
         return
     assert data == b'f'*40 and peer == (ROUTER, 19000)
-    print('yes')
+    if tos:
+        value, = [v[0] for level, kind, v in records if level == socket.IPPROTO_IP and kind == socket.IP_TOS]
+        print(value)
+    else:
+        print('yes')
 
 
 if __name__ == '__main__':
