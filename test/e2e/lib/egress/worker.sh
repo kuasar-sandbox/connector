@@ -27,6 +27,37 @@ baseline() {
     if grep -q 'bpf' /run/filters; then return 1; fi
     python3 -c 'import socket; socket.socket(type=socket.SOCK_DGRAM).bind(("198.18.0.1", 50000))'
 }
+# Rebinding a namespace name cannot authorize operations on the new handle.
+"${ctl[@]}" start "${base[@]}" --mode=tap >/dev/null
+"${ctl[@]}" show slots sw >/run/original
+ip netns add other
+idx=$(ip -n plane -o link show sw-t1 | cut -d: -f1)
+ip -n other link add name other0 index "$idx" type dummy
+mount --bind /run/netns/other /run/netns/plane
+if "${ctl[@]}" stop sw >/run/err 2>&1; then exit 1; fi
+grep 'switch namespace changed' /run/err
+ip -n other link show other0 >/dev/null
+umount /run/netns/plane
+if nsenter --net=/run/netns/other "${ctl[@]}" stop sw --force >/run/err 2>&1; then exit 1; fi
+grep 'owner namespace changed' /run/err
+[[ -e /sys/fs/bpf/sw/metadata ]]
+[[ $("${ctl[@]}" show slots sw) == "$(cat /run/original)" ]]
+ip -n plane link show sw-t1 >/dev/null
+"${ctl[@]}" stop sw
+ip netns del other
+baseline
+
+# Management exists before Provision has filled any Slot.
+for round in first restart; do
+    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
+    ip -n plane link show sw-m0 >/dev/null
+    ip route show dev mgmt0 | grep 100.100.96
+    "${ctl[@]}" stop sw
+    if ip -n plane link show sw-m0 2>/dev/null || ip link show mgmt0 2>/dev/null; then exit 1; fi
+    if ip route show | grep -q 'dev mgmt0'; then exit 1; fi
+    baseline
+done
+echo 'reserved management pair and return route released twice'
 for mode in start serve; do
     if timeout 10 "${ctl[@]}" "$mode" "${base[@]}" --mode=veth > /run/err 2>&1; then exit 1; fi
     grep -q 'port netns is required' /run/err
@@ -120,12 +151,25 @@ PORTS
     if "${ctl[@]}" start "${base[@]}" "${flags[@]}" --geneve-encap-eth >/run/err 2>&1; then exit 1; fi
     grep -q 'geneve_encap_eth' /run/err
     if [[ -z $addr ]]; then
+        "${ctl[@]}" attach sw --port=3 --generation=1 --inner-ip=10.0.0.3 --admin-down >/dev/null
         tc -n plane filter add dev "$peer" ingress pref 77 protocol all bpf bytecode '1,6 0 0 0,'
         tc -n plane filter del dev "$peer" ingress pref 1
         if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
         "${ctl[@]}" status sw >/run/lost
         grep 'shared Transit ingress program .* missing' /run/lost
         tc -n plane filter show dev "$peer" ingress | grep 'pref 77'
+        pending=$("${ctl[@]}" show slots sw 2)
+        for action in set-port-up attach; do
+            n=3
+            flags=()
+            if [[ $action == attach ]]; then n=4; flags=(--generation=1); fi
+            if "${ctl[@]}" "$action" sw --port="$n" --inner-ip="10.0.0.$n" "${flags[@]}" \
+                --transit-gateway-ip=198.18.0.2 --transit-geneve-vni=100 >/run/err 2>&1; then exit 1; fi
+            grep 'shared Transit ingress program .* missing' /run/err
+        done
+        [[ $("${ctl[@]}" show slots sw 2) == "$pending" ]]
+        "${ctl[@]}" show slots sw 3 | grep '"state": "free"'
+        "${ctl[@]}" attach sw --port=4 --generation=1 --inner-ip=10.0.0.4 >/dev/null
     fi
     "${ctl[@]}" stop sw --force
     baseline

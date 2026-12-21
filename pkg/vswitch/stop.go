@@ -3,7 +3,9 @@ package vswitch
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
@@ -293,8 +295,22 @@ func stopGetSwitchNs(ctx *switchContext) (*netns.NetNS, func(int) error, error) 
 			// These ifindices belong to the missing named namespace, not
 			// the caller. Release stale bookkeeping without touching caller
 			// devices that happen to reuse the same namespace-local indices.
-			return nil, func(int) error { return nil }, nil
+			switchNs = nil
 		}
+	}
+	if b := ctx.meta.Shared; b != nil {
+		if switchNsName == "" {
+			return nil, nil, errors.New("shared Transit has no switch namespace")
+		}
+		if err := b.CheckWorkerNamespaces(switchNs); err != nil {
+			if switchNs != nil {
+				switchNs.Close()
+			}
+			return nil, nil, err
+		}
+	}
+	if switchNs == nil && switchNsName != "" {
+		return nil, func(int) error { return nil }, nil
 	}
 	delLinkByIndex := func(ifindex int) error {
 		if switchNs != nil {
@@ -305,12 +321,69 @@ func stopGetSwitchNs(ctx *switchContext) (*netns.NetNS, func(int) error, error) 
 	return switchNs, delLinkByIndex, nil
 }
 
+func workerLinkMAC(owner net.HardwareAddr, n int) net.HardwareAddr {
+	mac := slices.Clone(owner)
+	mac[5] ^= byte(n)
+	return mac
+}
+
+// A reserved switch has no management indexes in Slots yet. The first
+// metadata record assigns MACs to its anchor and management links before
+// LinkAdd. Never remove a replacement based on its name or index alone.
+func removeWorkerLinks(ns *netns.NetNS, owner net.HardwareAddr, planes int) error {
+	if ns == nil {
+		return nil
+	}
+	if len(owner) != 6 || planes > int(MaxMgmtCIDRPerSlot) {
+		return errors.New("invalid shared link identity")
+	}
+	return netnsDoFn(ns, func() error {
+		links, err := netlinkLinkList()
+		if err != nil {
+			return err
+		}
+		owned := map[string]int{owner.String(): 0}
+		for i := 1; i <= planes; i++ {
+			owned[workerLinkMAC(owner, i).String()] = i
+		}
+		var indexes []int
+		for _, l := range links {
+			a := l.Attrs()
+			id, ok := owned[a.HardwareAddr.String()]
+			if !ok {
+				continue
+			}
+			valid := l.Type() == "veth" && a.Group == MgmtLinkGroup
+			if id == 0 {
+				valid = l.Type() == "dummy" || l.Type() == "tun" || l.Type() == "tuntap"
+			}
+			if id < 0 || !valid {
+				return fmt.Errorf("cannot verify shared device %s", a.Name)
+			}
+			owned[a.HardwareAddr.String()] = -1
+			indexes = append(indexes, a.Index)
+		}
+		for _, idx := range indexes {
+			if err := netlinkDelLinkByIndex(idx); err != nil && !netlink.IsLinkNotExist(err) {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // stopCommonCleanup performs the common cleanup steps: delete mgmt interfaces,
 // move transit device, delete dummy device, and unpin BPF maps.
 func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.NetNS, mgmtIfaceSet map[uint32]bool, delLinkByIndex func(int) error) error {
 	nPorts := ctx.cfg.N_ports
 
-	// Delete mgmt interfaces
+	if owner := ctx.meta.LinkOwner; owner != nil {
+		if err := removeWorkerLinks(switchNs, owner, ctx.meta.MgmtCount()); err != nil {
+			return fmt.Errorf("remove shared worker links: %w", err)
+		}
+		mgmtIfaceSet = nil
+	}
+	// Legacy and managed records use the published management indexes.
 	for ifindex := range mgmtIfaceSet {
 		if err := delLinkByIndex(int(ifindex)); err != nil {
 			if !netlink.IsLinkNotExist(err) {
@@ -356,7 +429,7 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 
 	// Delete block anchor dummy device
 	dummyDevName := fmt.Sprintf("%s-dummy", switchName)
-	if switchNs != nil {
+	if switchNs != nil && ctx.meta.LinkOwner == nil {
 		if err := netlinkDeleteLinkByNameInNs(switchNs, dummyDevName); err != nil {
 			if !netlink.IsLinkNotExist(err) {
 				return fmt.Errorf("delete block device %s: %w", dummyDevName, err)

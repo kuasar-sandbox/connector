@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
 )
@@ -123,6 +124,47 @@ func TestStopGetSwitchConfigError(t *testing.T) {
 	}
 	if !IsSwitchCorrupted(err) {
 		t.Errorf("expected ErrSwitchCorrupted, got: %v", err)
+	}
+}
+
+func TestSharedStopVerifiesBothNamespacesBeforeDeletion(t *testing.T) {
+	defer resetDeps()
+	mockStartControlDeps()
+	var stat syscall.Stat_t
+	if err := syscall.Stat("/proc/thread-self/ns/net", &stat); err != nil {
+		t.Fatal(err)
+	}
+	b := &uplink.Binding{Namespace: stat.Ino, PeerNamespace: stat.Ino + 1}
+	meta := &SwitchMetadata{Shared: b, SwitchNetNS: "plane"}
+	netnsGetByName = func(string) (*netns.NetNS, error) { return netns.GetCurrent() }
+	deletes := 0
+	netlinkDelLinkByIndexInNs = func(netlink.NetNS, int) error { deletes++; return nil }
+	netlinkDeleteLinkByNameInNs = func(netlink.NetNS, string) error { deletes++; return nil }
+	slots := mockStopSwitchWithMeta(1, meta, func(s *MmappedSlots) {
+		s.UpdateSlotFields(0, func(slot *SlotItem) { slot.Ifindex = 100; slot.MgmtCidrCount = 1; slot.MgmtCidrs0.Ifindex = 200 })
+	})
+	bpfUnpinMaps = func(string) error { deletes++; return nil }
+	for _, force := range []bool{false, true} {
+		if _, err := ReleasePorts("sw", ReleaseOptions{Force: force}); err == nil || deletes != 0 || slots.GetInnerIP(0) != InnerIPFree || slots.GetSlot(0).Ifindex != 100 {
+			t.Fatalf("modified a port in the wrong switch namespace, force=%v deletes=%d err=%v", force, deletes, err)
+		}
+	}
+	b.Namespace, b.PeerNamespace = stat.Ino+1, stat.Ino
+	if _, err := ReleasePorts("sw", ReleaseOptions{}); err == nil || deletes != 0 || slots.GetSlot(0).Ifindex != 100 {
+		t.Fatal("accepted a different owner")
+	}
+	b.Namespace = stat.Ino
+	if _, err := ReleasePorts("sw", ReleaseOptions{}); err != nil || deletes != 1 {
+		t.Fatalf("release: %v (%d)", err, deletes)
+	}
+	// A different handle can be returned between the two stop phases.
+	b.PeerNamespace++
+	if err := StopReleased("sw"); err == nil || deletes != 1 || slots.GetSlot(0).MgmtCidrs0.Ifindex != 200 {
+		t.Fatalf("finalized a replaced namespace: %v (%d)", err, deletes)
+	}
+	b.PeerNamespace--
+	if err := StopReleased("sw"); err != nil || deletes != 4 {
+		t.Fatalf("finalize: %v (%d)", err, deletes)
 	}
 }
 

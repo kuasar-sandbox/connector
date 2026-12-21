@@ -2,6 +2,7 @@ package vswitch
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -263,6 +264,9 @@ func createMgmtPlanes(cfg *Config, switchNs *netns.NetNS, objects *bpf.Objects, 
 			PeerMACAddr: mgmtDevMAC,
 			Group:       MgmtLinkGroup,
 		}
+		if cs.linkOwner != nil {
+			spec.MACAddr = workerLinkMAC(cs.linkOwner, i+1)
+		}
 		if err := netnsDoFn(switchNs, func() error {
 			return netlinkCreateVethPairs([]netlink.VethSpec{spec})
 		}); err != nil {
@@ -275,7 +279,9 @@ func createMgmtPlanes(cfg *Config, switchNs *netns.NetNS, objects *bpf.Objects, 
 			mgmtNs.Close()
 			return nil, fmt.Errorf("failed to get ifindex for mgmt device %s: %w", mgmtName, err)
 		}
-		cs.mgmtIfindexes = append(cs.mgmtIfindexes, mgmtIfindex)
+		if cs.linkOwner == nil {
+			cs.mgmtIfindexes = append(cs.mgmtIfindexes, mgmtIfindex)
+		}
 
 		// Attach TC ingress to mgmt port (ARP proxy + DNAT for responses)
 		if err := netnsDoFn(switchNs, func() error {
@@ -629,10 +635,34 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 	cs.mapsPinned = true
 
+	// A shared switch records its recovery plan in the pinned maps,
+	// before creating the block anchor or any management veth.
+	if shared != nil {
+		meta := initialMetadata(cfg)
+		meta.Shared = shared
+		cs.linkOwner = make(net.HardwareAddr, 6)
+		rand.Read(cs.linkOwner)
+		cs.linkOwner[0] = cs.linkOwner[0]&0xfc | 2
+		meta.LinkOwner = cs.linkOwner
+		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
+			err = SaveMetadata(objects.Maps.Metadata, meta)
+		}
+		if err != nil {
+			cs.cleanup(cfg, switchNs, objects)
+			return nil, err
+		}
+	}
+
 	// 6b. Create dummy device and attach shared block filter
 	dummyDevName := cfg.DummyDeviceName()
 	if err := netnsDoFn(switchNs, func() error {
-		if err := netlinkCreateDummyLink(dummyDevName); err != nil {
+		var err error
+		if shared != nil {
+			err = netlink.CreateOwnedAnchor(dummyDevName, cs.linkOwner)
+		} else {
+			err = netlinkCreateDummyLink(dummyDevName)
+		}
+		if err != nil {
 			return fmt.Errorf("create block anchor device: %w", err)
 		}
 		link, err := netlinkLinkByName(dummyDevName)
@@ -652,25 +682,15 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 	cs.dummyDevCreated = true
 
-	// 7. Initialize switch config in BPF map (kernel-side only)
-	if err := updateSwitchConfigFn(objects.Maps.Config, cfg); err != nil {
-		cs.cleanup(cfg, switchNs, objects)
-		return nil, err
-	}
-
-	// 7b. Initialize switch metadata in BPF map (JSON format)
-	if shared != nil {
-		// A stopped initializer must never look like a ready switch without
-		// Transit, even before the first Slot or private link exists.
-		meta := initialMetadata(cfg)
-		meta.Shared = shared
-		err = SaveMetadata(objects.Maps.Metadata, meta)
-	} else {
-		err = updateSwitchMetadataFn(objects.Maps.Metadata, cfg)
-	}
-	if err != nil {
-		cs.cleanup(cfg, switchNs, objects)
-		return nil, err
+	// 7. Initialize managed switches after the block is available.
+	if shared == nil {
+		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
+			err = updateSwitchMetadataFn(objects.Maps.Metadata, cfg)
+		}
+		if err != nil {
+			cs.cleanup(cfg, switchNs, objects)
+			return nil, err
+		}
 	}
 
 	// 8. Create mmap'd slots (before slot init, since InitSlotReserved uses mmap)
@@ -887,6 +907,7 @@ const (
 
 // cleanupState tracks created resources for rollback on error
 type cleanupState struct {
+	linkOwner       net.HardwareAddr
 	pinDirCreated   bool // Whether pin directory was created by mkdir
 	bpfLoaded       bool
 	mapsPinned      bool
@@ -929,8 +950,17 @@ func (cs *cleanupState) cleanup(cfg *Config, switchNs *netns.NetNS, objects *bpf
 		cs.callerNs.Close()
 	}
 
+	// Tagged links may exist even if setup failed before returning an index.
+	if cs.linkOwner != nil && cs.mapsPinned {
+		if err := removeWorkerLinks(switchNs, cs.linkOwner, len(cfg.MgmtExtracts)); err != nil {
+			fmt.Fprintf(os.Stderr, "[cleanup] keep shared switch pins for retry: %v\n", err)
+			objects.Close()
+			return
+		}
+	}
+
 	// 2. Delete dummy block anchor device
-	if cs.dummyDevCreated {
+	if cs.dummyDevCreated && cs.linkOwner == nil {
 		dummyName := cfg.DummyDeviceName()
 		err := retryCleanup(func() error {
 			return netlinkDeleteVethPairInNs(switchNs, dummyName)

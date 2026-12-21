@@ -208,6 +208,11 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		return nil, fmt.Errorf("failed to get switch netns: %w", err)
 	}
 	defer switchNs.Close()
+	if b := meta.Shared; b != nil {
+		if err := b.CheckWorkerNamespaces(switchNs); err != nil {
+			return nil, err
+		}
+	}
 
 	// Port namespace is only required for veth mode. Open it lazily so that
 	// tap-only provisioning works without --port-netns being configured.
