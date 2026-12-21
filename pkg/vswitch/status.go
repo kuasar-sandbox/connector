@@ -117,6 +117,39 @@ func buildPortsToCheck(numPorts uint32, mmapSlots *MmappedSlots) ([]portCheck, m
 	return ports, mgmtIfindexes, transitIfindexes
 }
 
+// The send path checks the actual FIB result for every packet. Report
+// affected ports without disabling other gateways on the same uplink.
+func checkSharedTransit(meta *SwitchMetadata, count uint32, slots *MmappedSlots) error {
+	b := meta.Shared
+	if err := b.Check(); err != nil {
+		return err
+	}
+	if b.NextHop == "" || slots == nil {
+		return nil
+	}
+	checked := map[uint32]error{}
+	var failures []string
+	for i := uint32(0); i < count; i++ {
+		if !IsSlotAllocated(slots.GetInnerIP(i)) {
+			continue
+		}
+		gw := slots.GetSlot(i).TransitGatewayIp
+		if gw == 0 {
+			continue
+		}
+		if _, ok := checked[gw]; !ok {
+			_, checked[gw] = b.Resolve(bpf.Uint32ToIP(gw), 0)
+		}
+		if err := checked[gw]; err != nil {
+			failures = append(failures, fmt.Sprintf("port %d: %v", i+1, err))
+		}
+	}
+	if len(failures) != 0 {
+		return errors.New(strings.Join(failures, "; "))
+	}
+	return nil
+}
+
 // checkConditions performs all health checks in the switch namespace.
 // All netlink operations are done inside a single netnsDoFn call: one LinkList
 // builds nsIfindexMap, then all check functions use it — avoiding per-port netlink queries.
@@ -164,7 +197,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	}
 
 	if meta.Shared != nil {
-		if err := meta.Shared.Check(); err != nil {
+		if err := checkSharedTransit(meta, cfg.N_ports, mmapSlots); err != nil {
 			transitCond = Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: "SharedTransitUnavailable", Message: err.Error()}
 		}
 	}

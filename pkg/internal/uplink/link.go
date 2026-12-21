@@ -35,19 +35,20 @@ func device(link netlink.Link) Device {
 }
 
 type Binding struct {
-	Pool                bool
-	Namespace           uint64
-	Main, Host, Private Device
-	Addresses           []netip.Prefix
-	Peer                bool
-	LocalReceiver       bool
-	Limit               int
-	PortMTU             int
-	Persistent          bool
-	NextHop             string
-	Filter              int
-	Outbound            int
-	Tap                 Device
+	Pool                  bool
+	Namespace             uint64
+	Main, Host, Private   Device
+	Addresses             []netip.Prefix
+	Peer                  bool
+	LocalReceiver         bool
+	Limit                 int
+	PortMTU               int
+	Persistent            bool
+	NextHop               string
+	Filter                int
+	Outbound              int
+	Reinject, AfterPacket int
+	Tap                   Device
 }
 
 func namespace() (uint64, error) {
@@ -186,13 +187,24 @@ func (b *Binding) Check() error {
 			return fmt.Errorf("shared uplink lease holder unavailable: %w", err)
 		}
 	}
-	if b.Outbound != 0 {
-		f, err := findFilter(b.Host, b.Host.Name, b.Outbound)
+	for _, filter := range []struct {
+		dev  Device
+		id   int
+		role string
+	}{
+		{b.Host, b.Outbound, "private uplink"},
+		{b.Tap, b.Reinject, "fragment reinjection"},
+		{b.Private, b.AfterPacket, "private receive"},
+	} {
+		if filter.id == 0 {
+			continue
+		}
+		f, err := findFilter(filter.dev, b.Host.Name, filter.id)
 		if err != nil {
 			return err
 		}
 		if f == nil {
-			return errors.New("private uplink filter missing")
+			return fmt.Errorf("%s filter missing on %s", filter.role, filter.dev.Name)
 		}
 	}
 	if b.Filter != 0 {

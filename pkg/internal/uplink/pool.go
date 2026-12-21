@@ -23,6 +23,8 @@ const (
 
 type poolLeases struct {
 	fds       map[Resource]int
+	leases    map[Resource]uint32
+	serial    uint32
 	active    Allocation
 	anchor    uint16 // UDP lease backing fragments and delegated protocols
 	EchoError string
@@ -114,6 +116,7 @@ func (r *Relay) dropResource(k Resource) {
 		_ = unix.Close(fd)
 	}
 	delete(r.fds, k)
+	delete(r.leases, k)
 }
 
 // ReservePool acquires additions before the worker barrier. Draining
@@ -124,6 +127,7 @@ func (r *Relay) ReservePool(explicit, excluded []uint16, exclusive []uint16) (re
 	}
 	if r.fds == nil {
 		r.fds = make(map[Resource]int)
+		r.leases = make(map[Resource]uint32)
 	}
 	var limit unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
@@ -250,11 +254,20 @@ func (r *Relay) ActivatePool(next Allocation) error {
 		if r.active[k] {
 			continue
 		}
+		// A draining socket keeps its identity even when reactivated.
+		// Never recycle identities within the lifetime of the fragment map.
+		if r.leases[k] == 0 {
+			if r.serial == ^uint32(0) {
+				return errors.New("Pool lease identity exhausted, restart required")
+			}
+			r.serial++
+			r.leases[k] = r.serial
+		}
 		if k[0] == UDP || k[0] == TCP {
-			if err := r.objects.Maps["leases"].Update(uint32(fd), uint32(1), ebpf.UpdateExist); err != nil {
+			if err := r.objects.Maps["leases"].Update(uint32(fd), r.leases[k], ebpf.UpdateExist); err != nil {
 				return err
 			}
-		} else if err := r.objects.Maps["delegated"].Put(resourceKey(k), uint32(1)); err != nil {
+		} else if err := r.objects.Maps["delegated"].Put(resourceKey(k), r.leases[k]); err != nil {
 			return err
 		}
 	}
@@ -287,9 +300,11 @@ func (r *Relay) setPoolAnchor(port uint16) error {
 	return nil
 }
 
-func (r *Relay) TrimPool(live []Resource) error {
+// TrimPool reports whether a published resource changed hands. The caller
+// holds the reassembly gates for all relays on the same physical uplink.
+func (r *Relay) TrimPool(live []Resource) (bool, error) {
 	if !r.Draining() {
-		return nil
+		return false, nil
 	}
 	keep := Allocation{}
 	var udp uint16
@@ -308,18 +323,22 @@ func (r *Relay) TrimPool(live []Resource) error {
 			}
 			key := Resource{UDP, udp}
 			if _, bound := r.fds[key]; !bound || udp == 0 {
-				return errors.New("missing draining Pool UDP anchor")
+				return false, errors.New("missing draining Pool UDP anchor")
 			}
 			keep[key] = true
 		}
 		if err := r.setPoolAnchor(udp); err != nil {
-			return err
+			return false, err
 		}
 	}
+	// A timer can finish draining a published lease outside a reload.
+	// Unpublished provisional reservations have no fragment state.
+	released := false
 	for k := range r.fds {
 		if !r.active[k] && !keep[k] {
+			released = released || r.leases[k] != 0
 			r.dropResource(k)
 		}
 	}
-	return nil
+	return released, nil
 }

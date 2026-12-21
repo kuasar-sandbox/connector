@@ -98,7 +98,7 @@ func runGuardian() error {
 	_ = os.Stdout.Close()
 	// Removing the private link ends the switch lifetime. If killed, the
 	// kernel removes each socket from UDP lookup before allowing a rebind.
-	return fragments(tap, func() bool { return h.Binding.Check() == nil })
+	return new(fragmentGate).run(tap, func() bool { return h.Binding.Check() == nil })
 }
 
 func dup(fd int) (*os.File, error) {

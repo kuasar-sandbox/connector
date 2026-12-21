@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -129,10 +130,79 @@ func (t *fragmentTable) accept(frame []byte, now time.Time) []byte {
 	return append(d.first, d.payload[:d.last]...)
 }
 
+// The control plane locks the gates across the native reload and the
+// corresponding lease publication. An unsuccessful reload keeps its
+// partially assembled datagrams. Frames waiting on either side of the TAP
+// must independently match the committed generation.
+type fragmentGate struct {
+	sync.Mutex
+	address [4]byte
+	epoch   uint32
+	table   fragmentTable
+}
+
+func (r *Relay) advanceFragments() error {
+	g := &r.fragments
+	if g.epoch == ^uint32(0) {
+		return errors.New("fragment generation exhausted, restart required")
+	}
+	if err := r.objects.Maps["fragment_epoch"].Put(uint32(0), g.epoch+1); err != nil {
+		return err
+	}
+	g.epoch++
+	g.table.pending = nil
+	return nil
+}
+
+// CommitFragments publishes a new reassembly generation only on commit.
+// The caller serializes all control-plane mutations.
+func CommitFragments(relays []*Relay, apply func() (bool, error)) error {
+	for _, r := range relays {
+		r.fragments.Lock()
+		defer r.fragments.Unlock()
+	}
+	committed, err := apply()
+	if err != nil || !committed {
+		return err
+	}
+	for _, r := range relays {
+		if err := r.advanceFragments(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *fragmentGate) accept(frame []byte, now time.Time) []byte {
+	const dst = 14 + 16
+	gateway := g.address != [4]byte{}
+	if gateway {
+		if len(frame) < dst+4 || binary.NativeEndian.Uint32(frame[dst:]) != g.epoch {
+			return nil
+		}
+		copy(frame[dst:], g.address[:])
+	}
+	out := g.table.accept(frame, now)
+	if out != nil && gateway {
+		binary.NativeEndian.PutUint32(out[dst:], g.epoch)
+	}
+	return out
+}
+
+func (g *fragmentGate) inject(fd int, frame []byte) error {
+	g.Lock()
+	defer g.Unlock()
+	if out := g.accept(frame, time.Now()); out != nil {
+		if _, err := unix.Write(fd, out); err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.ENOBUFS) {
+			return err
+		}
+	}
+	return nil
+}
+
 // A nonpersistent TAP feeds complete frames back through the original
 // ingress device. This preserves SO_BINDTODEVICE and subsequent TC policy.
-func fragments(tap *os.File, alive func() bool) error {
-	var table fragmentTable
+func (g *fragmentGate) run(tap *os.File, alive func() bool) error {
 	var buf [ReceiveMTU + 14]byte
 	fd := int(tap.Fd())
 	if err := unix.SetNonblock(fd, true); err != nil {
@@ -145,7 +215,9 @@ func fragments(tap *os.File, alive func() bool) error {
 			if !alive() {
 				return nil
 			}
-			table.expire(now)
+			g.Lock()
+			g.table.expire(now)
+			g.Unlock()
 			next = now.Add(250 * time.Millisecond)
 		}
 		n, err := unix.Poll(fds, 250)
@@ -165,10 +237,8 @@ func fragments(tap *os.File, alive func() bool) error {
 		if err != nil {
 			return err
 		}
-		if out := table.accept(buf[:n], time.Now()); out != nil {
-			if _, err = unix.Write(fd, out); err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.ENOBUFS) {
-				return err
-			}
+		if err := g.inject(fd, buf[:n]); err != nil {
+			return err
 		}
 	}
 }

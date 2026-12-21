@@ -27,6 +27,7 @@ def udp(ip):
  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind((ip,18080))
  while True:
   data,peer=s.recvfrom(65535)
+  s.setsockopt(socket.IPPROTO_IP,10,0)
   s.sendto(json.dumps({'data':data.decode(),'backend':ip,'peer':peer}).encode(),peer)
 def tcp(ip):
  s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind((ip,18080));s.listen(128)
@@ -73,6 +74,43 @@ while time.monotonic()<end:
   break
 print(json.dumps(out))
 '''
+# Run in the backend namespace. A raw UDP sender uses the existing
+# server tuple without relying on its socket's PMTU cache.
+REPLY = r'''
+import json,socket,struct,sys
+port,size,df=map(int,sys.argv[1:])
+src,dst='203.0.113.11','198.18.0.1'
+icmp=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP)
+icmp.bind((src,0));icmp.settimeout(1)
+s=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_UDP)
+s.bind((src,0));s.setsockopt(socket.IPPROTO_IP,10,3 if df else 0)
+s.sendto(struct.pack('!HHHH',18080,port,size-20,0)+b'r'*(size-28),(dst,0))
+if df:
+ try:b=icmp.recv(2048)
+ except TimeoutError:print('[]')
+ else:
+  assert b[20:22]==bytes([3,4]) and b[12:20]==socket.inet_aton(dst)+socket.inet_aton(src)
+  assert b[37]==17 and int.from_bytes(b[30:32],'big')==size
+  print(json.dumps([int.from_bytes(b[26:28],'big'),socket.inet_ntoa(b[40:44]),
+                    socket.inet_ntoa(b[44:48]),*struct.unpack('!HH',b[48:52])]))
+'''
+RETURN_WIRE = r'''
+import json,socket,sys,time
+s=socket.socket(socket.AF_PACKET,socket.SOCK_DGRAM,socket.htons(0x0800))
+s.bind((sys.argv[1],0))
+print('ready',flush=True)
+out=[];end=time.monotonic()+2
+while time.monotonic()<end:
+ s.settimeout(max(.01,end-time.monotonic()))
+ try:b=s.recv(65535)
+ except TimeoutError:break
+ if b[9]!=17 or b[12:20]!=socket.inet_aton('198.18.0.1')+socket.inet_aton('198.18.1.2'):continue
+ ip=b[50:]
+ if len(ip)<20 or ip[9]!=17 or ip[12:16]!=socket.inet_aton('203.0.113.11'):continue
+ out.append([int.from_bytes(ip[2:4],'big'),int.from_bytes(b[2:4],'big'),int.from_bytes(ip[6:8],'big')])
+ if not ip[6]&32:break
+print(json.dumps(out))
+'''
 CLIENT = r'''
 import json,socket,sys,time,uuid
 sessions={}
@@ -104,6 +142,7 @@ for line in sys.stdin:
     remaining=deadline-time.monotonic()
     if remaining<=0:raise TimeoutError('no matching UDP reply')
     s.settimeout(remaining);payload,peer=s.recvfrom(65535)
+    if payload.startswith(b'rrrr'):continue
     if json.loads(payload).get('data')==data.decode():break
   reply=json.loads(payload)
   if q.get('response_bytes'):
@@ -223,6 +262,63 @@ try:
  print('ok' if peer[0]==sys.argv[1] and reply[20:]==d else 'bad')
 except TimeoutError:print('timeout')'''
         return run('ip','netns','exec',names[who],'python3','-c',program,target).stdout.strip()
+    probe=Path(__file__).with_name('shared_wire.py')
+    def wire(ns,*argv):
+        return run('ip','netns','exec',names[ns],sys.executable,probe,*argv).stdout.strip()
+    def observe(ns,*argv):
+        proc=subprocess.Popen(['ip','netns','exec',names[ns],sys.executable,'-u',str(probe),*map(str,argv)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        children.append(proc)
+        assert proc.stdout.readline().strip()=='ready'
+        return proc
+    def observe_private():
+        return observe('rt','observe-ids',tag+'rg',52100,52110)
+    def private_packet(port,ident,mode):
+        bindings=json.loads((runtime_dir/'shared.json').read_text())
+        pool=next(b for b in bindings if b['Pool'])
+        wire('eg','inject',pool['Private']['Name'],pool['Host']['MAC'],port,ident,mode)
+    def packets(proc):
+        return json.loads(proc.communicate('end\n',timeout=2)[0])
+    def fragment_handoff():
+        port=42003
+        changed=copy.deepcopy(cfg)
+        changed['interfaces'][0]['snat_ports']=['40000-40003','42000-42002']
+        recorder=observe_private()
+        private_packet(port,52100,'both')
+        private_packet(port,52101,'first')
+        wire('rt','send-fragment',port,52000,0)
+        start=time.monotonic()
+        reload_config(changed)
+        app=observe('eg','receive-fragment',gateway,port,.4)
+        wire('rt','send-fragment',port,52000,1)
+        private_packet(port,52101,'tail')
+        # End the receive wait before re-acquiring the exact same port.
+        output=app.communicate(timeout=2)[0].strip()
+        check('cross-generation fragments not delivered to application',output=='no',output)
+        reload_config(cfg)
+        private_packet(port,52101,'tail')
+        elapsed=time.monotonic()-start
+        private_packet(port,52102,'both')
+        for i,mode in enumerate(('ok','address','remote','protocol','port')):
+            private_packet(port if mode!='port' else 46000,52103+i,mode)
+        sent=packets(recorder)
+        check('new lease within TTL rejects old tails and unrelated feedback',
+              elapsed<2 and sorted(sent)==[[52100,3],[52100,8192],[52101,8192],[52102,3],[52102,8192],[52103,0]], [sent,elapsed])
+        # Hold the application socket for both positive and negative controls.
+        app=observe('eg','receive-fragment',gateway,46000)
+        wire('rt','send-fragment',46000,52001,0)
+        reload_config(cfg)
+        wire('rt','send-fragment',46000,52001,1)
+        check('successful SIGHUP invalidates pending ingress fragments',app.communicate(timeout=3)[0].strip()=='no')
+        app=observe('eg','receive-fragment',gateway,46000)
+        wire('rt','send-fragment',46000,52002,0)
+        invalid=copy.deepcopy(cfg)
+        invalid['interfaces'][0]['snat_ports']=[46000]
+        write_json(cfgfile,invalid)
+        service.send_signal(signal.SIGHUP)
+        wait_status(lambda st:bool(st['reload_error']))
+        wire('rt','send-fragment',46000,52002,1)
+        check('rejected SIGHUP retains original reassembly and main interface',app.communicate(timeout=3)[0].strip()=='yes')
+        reload_config(cfg)
     def attach(who,port,generation):
         ctl('vswitch','attach',switch,'--port='+str(port),'--to-netns='+names[who],
             '--inner-ip=10.7.0.2','--generation='+str(generation),'--transit-gateway-ip=198.18.0.1','--transit-geneve-vni=7',
@@ -336,6 +432,8 @@ except TimeoutError:print('timeout')'''
         check('no TCP UDP or Unix management listener',not listeners.strip(),listeners)
         shm=list(Path('/dev/shm').glob('connector-egress-'+str(service.pid)+'*'))
         check('no named shared-memory API transport',not shm,[str(p) for p in shm])
+        if args.shared_pool and args.workers==1 and not args.transit_offloads:
+            fragment_handoff()
         swcfg={'switch_name':switch,'switch_netns':names['sw'],'port_netns':names['pn'],'num_ports':2,
                'mac_addr':'02:00:00:00:00:01','floating_ip_base':'100.100.96.0','generation_bits':bits,'transit_dev_mtu':'auto',
                'transit_dev':transit,'transit_dev_addr':'198.18.0.2/24:198.18.0.1','geneve_locator':args.locator,
@@ -343,7 +441,12 @@ except TimeoutError:print('timeout')'''
         if args.locator=='port':swcfg['geneve_port_base']=51000
         if args.locator=='tlv':swcfg['geneve_tlv_locator']='0102:81'
         if args.remote:swcfg['transit_dev_addr']='198.18.1.2/24:198.18.1.1'
-        if args.shared:swcfg.update(transit_dev_mode='shared',transit_dev_addr='auto')
+        fixed=args.shared and args.encap=='ip'
+        if args.shared:
+            swcfg.update(transit_dev_mode='shared',transit_dev_addr='198.18.1.2/32:198.18.1.1' if fixed else 'auto')
+            if not fixed:
+                run('ip','-n',names['ow'],'addr','add','198.18.1.3/32','dev',transit)
+                run('ip','-n',names['ow'],'route','replace','default','via','198.18.1.1','dev',transit,'onlink','src','198.18.1.2')
         swfile=output/'switch.json';swfile.write_text(json.dumps(swcfg))
         start_switch()
         state=switch_state()
@@ -354,6 +457,24 @@ except TimeoutError:print('timeout')'''
             if a1.get('ok'):break
             time.sleep(.2)
         check('traffic automatically creates context and NAT UDP roundtrip',a1.get('ok') and a1['reply']['peer'][0]==('198.18.0.1' if args.shared_pool else '192.0.2.1'),a1)
+        if args.shared and not args.shared_pool:
+            if not fixed:
+                observed=observe('rt','capture',tag+'rg')
+                assert call('ga','a1',31000,'203.0.113.11',data='address-probe')['ok']
+                packet=observed.communicate(timeout=3)[0].strip()
+                for target,want in [('198.18.1.2','yes'),('198.18.1.3','no')]:
+                    guest=observe('ga','delivered')
+                    wire('rt','replay',packet,target)
+                    result=guest.communicate(timeout=2)[0].strip()
+                    check('shared '+args.locator+' verifies Slot address '+target,result==want,result)
+            run('ip','-n',names['rt'],'addr','add','198.18.1.8/32','dev',tag+'rs')
+            run('ip','-n',names['ow'],'route','add','198.18.0.1/32','via','198.18.1.8','dev',transit,'onlink','src','198.18.1.2')
+            drift=call('ga','a1',31000,'203.0.113.11')
+            diag=ctl('vswitch','status',switch).stdout
+            check('fixed next hop isolates and reports affected ports, auto follows the route',
+                  drift['ok']!=fixed and (('port 1:' in diag and 'port 2:' in diag and '198.18.1.8' in diag) if fixed else 'uses next hop' not in diag),[drift,diag])
+            run('ip','-n',names['ow'],'route','del','198.18.0.1/32')
+            check('next hop restoration recovers existing Slot',call('ga','a1',31000,'203.0.113.11')['ok'])
         a2=call('ga','a2',31001,'203.0.113.11')
         check('second mapping consumes final Pool quota',a2.get('ok'),a2)
         full=call('ga','a3',31002,'203.0.113.11')
@@ -387,6 +508,36 @@ s.connect(("203.0.113.11",18081));s.send(b"not listening")
 try:s.recv(10)
 except ConnectionRefusedError:print("unreachable")''')
             check('ICMP error translates embedded original tuple',refused.stdout.strip()=='unreachable')
+            if args.locator=='port' and args.encap=='ether':
+                def return_mtu(size,mtu,fragments):
+                    peer=a1['reply']['peer']
+                    if mtu is not None:
+                        raw=run('ip','netns','exec',names['out'],'python3','-c',REPLY,peer[1],size,1)
+                        feedback=json.loads(raw.stdout)
+                        check('backend receives original UDP quote and return MTU',
+                              feedback==[mtu,'203.0.113.11',peer[0],18080,peer[1]],feedback)
+                    observer=subprocess.Popen(['ip','netns','exec',names['rt'],'python3','-u','-c',RETURN_WIRE,tag+'rg'],stdout=subprocess.PIPE,text=True)
+                    children.append(observer)
+                    assert observer.stdout.readline().strip()=='ready'
+                    run('ip','netns','exec',names['out'],'python3','-c',REPLY,peer[1],size,0)
+                    wire=json.loads(observer.communicate(timeout=3)[0])
+                    check('Geneve carries inner fragments within route budget',wire==fragments,wire)
+                    # Drain the raw test datagram before the next JSON echo.
+                    check('same connection recovers after PMTU feedback',call('ga','a1',31000,'203.0.113.11')['reply']['peer']==peer)
+                return_mtu(1480,1450,[[1444,1494,8192],[56,106,178]])
+                worker_route=['198.18.1.2/32','via','198.18.0.2','dev',gateway,'onlink','mtu','lock','1300']
+                run('ip','-n',names['eg'],'route','add',*worker_route)
+                wait_status(lambda st:st['shared_uplinks'][gateway]['uplink_mtu']==1300)
+                reload_config(cfg)
+                return_mtu(1400,1250,[[1244,1294,8192],[176,226,153]])
+                run('ip','-n',names['eg'],'route','del',worker_route[0])
+                wait_status(lambda st:st['shared_uplinks'][gateway]['uplink_mtu']==1500)
+                return_mtu(1400,None,[[1400,1450,0]])
+            for kind in (3,11):
+                sink=observe('ga','receive-gre',kind)
+                wire('out','quote-gre',kind)
+                result=sink.communicate(timeout=3)[0].strip()
+                check('GRE quoted in ICMP '+str(kind)+' translated with valid checksums',result=='ok',result)
             def probe_mtu(lengths,df=False):
                 ns,kind=('gb','icmp') if df else ('rt','fragments')
                 observer=subprocess.Popen(['ip','netns','exec',names[ns],'python3','-u','-c',OBSERVE,kind,tag+'rg'],stdout=subprocess.PIPE,text=True)
@@ -413,7 +564,12 @@ except ConnectionRefusedError:print("unreachable")''')
             old=a1['reply']['peer'][1]
             narrowed=copy.deepcopy(cfg)
             narrowed['interfaces'][0]['snat_ports']=[min(held-{old})]
+            recorder=observe_private()
+            private_packet(old,52108,'first')
             state=reload_config(narrowed)
+            private_packet(old,52108,'tail')
+            seen=packets(recorder)
+            check('same draining lease permits remaining fragments',sorted(seen)==[[52108,3],[52108,8192]],seen)
             check('removed ports kept until last reference',state['shared_uplinks'][poolkey]['draining']>=7 and call('ga','a1',31000,'203.0.113.11')['reply']['peer']==a1['reply']['peer'],state['shared_uplinks'][poolkey])
             if args.locator=='port':
                 transfer=copy.deepcopy(narrowed)
@@ -463,7 +619,7 @@ except ConnectionRefusedError:print("unreachable")''')
             owned=min(held-{old})
             program='''import socket,sys
 port=int(sys.argv[1])
-tcp=socket.socket();tcp.bind(("198.18.0.1",port));tcp.listen(1)
+tcp=socket.socket();tcp.bind(("198.18.0.1",port));tcp.listen(1);tcp.settimeout(3)
 udp=socket.socket(type=socket.SOCK_DGRAM)
 udp.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,sys.argv[2].encode())
 udp.bind(("198.18.0.1",port))
@@ -472,6 +628,11 @@ udp.settimeout(2)
 print("ready",flush=True)
 data,peer=udp.recvfrom(10000)
 udp.sendto(data,peer)
+with tcp.accept()[0] as c:
+ c.settimeout(2)
+ assert c.recv(4,socket.MSG_WAITALL)==b"ping"
+ c.sendall(b"pong")
+ assert c.recv(1)==b""
 print(len(data))'''
             app=subprocess.Popen(['ip','netns','exec',names['eg'],'python3','-u','-c',program,str(owned),gateway],stdout=subprocess.PIPE,text=True)
             children.append(app)
@@ -480,12 +641,35 @@ print(len(data))'''
 s=socket.socket(type=socket.SOCK_DGRAM);s.settimeout(2)
 s.setsockopt(socket.IPPROTO_IP,10,0)
 s.sendto(b'x'*4000,('198.18.0.1',int(sys.argv[1])))
-assert s.recv(10000)==b'x'*4000''',owned)
-            check('application can rebind and receive fragmented replies after kill',app.communicate(timeout=3)[0].strip()=='4000')
+assert s.recv(10000)==b'x'*4000
+with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
+ c.sendall(b'ping')
+ assert c.recv(4,socket.MSG_WAITALL)==b"pong"''',owned)
+            check('application can reuse TCP and fragmented UDP bidirectionally after kill',app.communicate(timeout=3)[0].strip()=='4000')
             write_json(cfgfile,cfg)
             service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile)],'gateway-restart.log')
             wait_status(lambda st:st['configuration_generation']==1)
             check('fresh Pool recovers after kill',call('ga','a1',31000,'203.0.113.11')['ok'])
+            if args.workers==1 and not args.transit_offloads:
+                for role,field in [('Reinject','Tap'),('AfterPacket','Private')]:
+                    bindings=json.loads((runtime_dir/'shared.json').read_text())
+                    pool=next(b for b in bindings if b['Pool'])
+                    dev=pool[field]['Name']
+                    ingress=['tc','filter','show','dev',dev,'ingress']
+                    rules=run('ip','netns','exec',names['eg'],*ingress).stdout
+                    assert 'id '+str(pool[role])+' ' in rules, rules
+                    run('ip','netns','exec',names['eg'],'tc','filter','del','dev',dev,'ingress','pref','1','protocol','ip','handle',str(pool[role]),'bpf')
+                    bad=wait_status(lambda st:pool['Private']['Name'] in st['disabled_interfaces'])
+                    check('loss of '+role+' isolates only the Pool',len(bad['disabled_interfaces'])==1 and not call('ga','a1',31000,'203.0.113.11')['ok'])
+                    receiver=observe('eg','receive-fragment',gateway,46000)
+                    for part in (0,1):
+                        wire('rt','send-fragment',46000,52005,part)
+                    check('main interface delivery survives missing '+role,receiver.communicate(timeout=3)[0].strip()=='yes')
+                    service.terminate()
+                    service.wait(timeout=5)
+                    service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile)],'gateway-'+role+'.log')
+                    wait_status(lambda st:st['configuration_generation']==1)
+                    check('fresh admission restores '+role,call('ga','a1',31000,'203.0.113.11')['ok'])
             run('ip','-n',names['eg'],'addr','add','198.18.0.4/32','dev',gateway)
             wait_status(lambda st:len(st['disabled_interfaces'])==2)
             run('ip','-n',names['eg'],'addr','del','198.18.0.4/32','dev',gateway)

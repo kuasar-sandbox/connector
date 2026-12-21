@@ -67,3 +67,33 @@ func TestFragmentBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestFragmentGateQueuedFrames(t *testing.T) {
+	now := time.Now()
+	g := fragmentGate{address: [4]byte{192, 0, 2, 1}, epoch: 5}
+	makeFrame := func(epoch uint32, first bool) []byte {
+		f := fragment(10, 1, false, "tail")
+		if first {
+			f = fragment(10, 0, true, "01234567")
+		}
+		copy(f[30:], g.address[:])
+		f[24], f[25] = 0, 0
+		binary.BigEndian.PutUint16(f[24:], checksum(f[14:34]))
+		binary.NativeEndian.PutUint32(f[30:], epoch)
+		return f
+	}
+	// Old frames can reach userspace after an entire cutover.
+	for _, f := range [][]byte{makeFrame(4, true), makeFrame(5, false), makeFrame(4, false)} {
+		if got := g.accept(f, now); got != nil {
+			t.Fatal("mixed generations", got)
+		}
+	}
+	got := g.accept(makeFrame(5, true), now)
+	if len(got) != 46 || string(got[34:]) != "01234567tail" || binary.NativeEndian.Uint32(got[30:]) != 5 {
+		t.Fatalf("bad reinjection frame %x", got)
+	}
+	copy(got[30:], g.address[:])
+	if checksum(got[14:34]) != 0 {
+		t.Fatal("invalid restored checksum")
+	}
+}

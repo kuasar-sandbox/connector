@@ -80,7 +80,7 @@ typedef struct
   uword *by_key, *by_peer, *vtep_by_rxlocal, *by_route;
   gp_route_t *routes;
   u64 prefix_lengths;
-  u32 *by_sw_if, *by_fib;
+  u32 *by_sw_if, *by_fib, *path_mtu;
   u8 registered[65536], port_dispatch_registered;
   u32 idle_seconds, next_table, discover_queue;
   u32 *free_tables;
@@ -565,12 +565,58 @@ VLIB_REGISTER_NODE (gp_output_node) = {
   .next_nodes = { [GP_DROP] = "error-drop", [GP_IP4] = "ip4-lookup" },
 };
 
+/* Keep the configured ceiling separate from dynamic Linux path MTU.
+ * Existing and newly learned contexts use the same encapsulation budget. */
+static u16
+gp_inner_mtu (const gp_attachment_t *a, const gp_key_t *key)
+{
+  u32 rx = a->profile.key.rx;
+  u32 mtu = a->mtu;
+  if (rx < vec_len (gm.path_mtu) && gm.path_mtu[rx])
+    mtu = clib_min (mtu, gm.path_mtu[rx]);
+  u32 overhead = 36 + (key->ether ? 14 : 0) + (a->profile.locator == 2 ? 8 : 0);
+  return clib_min (a->inner_mtu, mtu - overhead);
+}
+
+static clib_error_t *
+gp_path_mtu (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd)
+{
+  u32 sw, mtu;
+  if (!unformat (in, "%U %u", unformat_vnet_sw_interface, vnet_get_main (), &sw, &mtu)
+      || unformat_check_input (in) != UNFORMAT_END_OF_INPUT || mtu < 68 + 58 || mtu > 65535)
+    return clib_error_return (0, "invalid Geneve path MTU");
+
+  vlib_worker_thread_barrier_sync (vm);
+  vec_validate (gm.path_mtu, sw);
+  gm.path_mtu[sw] = mtu;
+  gp_context_t *c;
+  pool_foreach (c, gm.contexts)
+    {
+      if (c->rx_if != sw || c->retired)
+        continue;
+      gp_attachment_t *a = gp_match (sw, c->key.local_ip, c->key.peer_ip, c->udp_dst);
+      if (a)
+        {
+          c->inner_mtu = gp_inner_mtu (a, &c->key);
+          vnet_sw_interface_set_mtu (vnet_get_main (), c->sw_if_index, c->inner_mtu);
+        }
+    }
+  vlib_worker_thread_barrier_release (vm);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (gp_path_mtu_cmd, static) = {
+  .path = "egress-geneve path-mtu",
+  .short_help = "Internal shared underlay path MTU",
+  .function = gp_path_mtu,
+  .is_mp_safe = 1,
+};
+
 static u32
 gp_create_context (vlib_main_t *vm, const gp_key_t *key, u32 table, u32 fi,
                    const gp_attachment_t *a, const u8 *mac)
 {
   vnet_main_t *vnm = vnet_get_main ();
-  u32 hdrlen = 36 + (key->ether ? 14 : 0) + (a->profile.locator == 2 ? 8 : 0);
   gp_context_t *c;
   pool_get_zero (gm.contexts, c);
   u32 ci = c - gm.contexts;
@@ -579,7 +625,7 @@ gp_create_context (vlib_main_t *vm, const gp_key_t *key, u32 table, u32 fi,
   c->underlay_fib = a->underlay_fib;
   c->table_id = table;
   c->rx_if = a->profile.key.rx;
-  c->inner_mtu = clib_min (a->inner_mtu, a->mtu - hdrlen);
+  c->inner_mtu = gp_inner_mtu (a, key);
   c->next_hop.as_u32 = a->next_hop.as_u32 ? a->next_hop.as_u32 : key->peer_ip;
   c->locator = a->profile.locator;
   c->udp_dst = c->locator == 0 ? key->slot : 6081;
@@ -824,8 +870,7 @@ gp_configuration (vlib_main_t *vm, unformat_input_t *in, vlib_cli_command_t *cmd
           }
         else if (!c->retired)
           {
-            u32 overhead = 36 + (c->key.ether ? 14 : 0) + (c->locator == 2 ? 8 : 0);
-            c->inner_mtu = clib_min (a->inner_mtu, a->mtu - overhead);
+            c->inner_mtu = gp_inner_mtu (a, &c->key);
             vnet_sw_interface_set_mtu (vnet_get_main (), c->sw_if_index, c->inner_mtu);
           }
       }

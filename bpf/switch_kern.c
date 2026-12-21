@@ -1068,6 +1068,10 @@ int tc_ingress_transit(struct __sk_buff *skb)
     if (ip->saddr != bpf_htonl(slot->transit_gateway_ip))
         return TC_ACT_OK;
 
+    // auto may reserve the same UDP port on several local addresses.
+    if (shared_transit[0] && ip->daddr != bpf_htonl(slot->transit_ip))
+        return TC_ACT_SHOT;
+
     // Verify VNI matches
     if (received_vni != expected_vni)
         return TC_ACT_OK;

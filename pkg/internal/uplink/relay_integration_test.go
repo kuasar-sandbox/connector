@@ -341,13 +341,13 @@ func testPool(t *testing.T) {
 	if err = r.ActivatePool(next); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.TrimPool([]Resource{{TCP, 49152}}); err != nil {
+	if _, err := r.TrimPool([]Resource{{TCP, 49152}}); err != nil {
 		t.Fatal(err)
 	}
 	if !r.Draining() {
 		t.Fatal("dropped a referenced port")
 	}
-	if err := r.TrimPool(nil); err != nil {
+	if _, err := r.TrimPool(nil); err != nil {
 		t.Fatal(err)
 	}
 	if r.Draining() {
@@ -375,7 +375,7 @@ func testPool(t *testing.T) {
 		if err = r.ActivatePool(nil); err != nil {
 			t.Fatal(err)
 		}
-		if err = r.TrimPool(live); err != nil {
+		if _, err = r.TrimPool(live); err != nil {
 			t.Fatal(err)
 		}
 		if err = ips.Lookup(key, &anchor); err != nil || binary.BigEndian.Uint16(anchor[:]) != 41001 || len(r.fds) != 2 {
@@ -388,7 +388,7 @@ func testPool(t *testing.T) {
 			t.Fatalf("draining anchor bind: %v", err)
 		}
 	}
-	if err = r.TrimPool(nil); err != nil {
+	if _, err = r.TrimPool(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err = ips.Lookup(key, &anchor); !errors.Is(err, ebpf.ErrKeyNotExist) || len(r.fds) != 0 {

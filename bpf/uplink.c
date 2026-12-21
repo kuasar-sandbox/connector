@@ -7,6 +7,7 @@
 struct relay_config {
     __u32 main, host, tap, pool;
     __u8 l2[12];
+    __be32 next_hop, gateway_ip;
 };
 const volatile struct relay_config config;
 
@@ -27,7 +28,7 @@ struct {
     __type(value, __u16);
 } local_ips SEC(".maps");
 
-static __always_inline int held(struct __sk_buff *skb, __u32 addr, __u16 port)
+static __always_inline __u32 held(struct __sk_buff *skb, __u32 addr, __u16 port)
 {
     struct bpf_sock_tuple t = {};
     t.ipv4.daddr = addr;
@@ -37,7 +38,7 @@ static __always_inline int held(struct __sk_buff *skb, __u32 addr, __u16 port)
     if (!sk)
         return 0;
     __u32 *value = bpf_sk_storage_get(&leases, sk, 0, 0);
-    int ok = value && *value;
+    __u32 ok = value ? *value : 0;
     bpf_sk_release(sk);
     return ok;
 }
@@ -66,6 +67,7 @@ struct fragment_id {
 };
 struct owner {
     __u64 until;
+    __u32 lease;
     __be16 port;
 };
 struct {
@@ -75,7 +77,7 @@ struct {
     __type(value, struct owner);
 } outgoing SEC(".maps");
 
-static __always_inline int claimed(struct __sk_buff *skb, __u32 addr,
+static __always_inline __u32 claimed(struct __sk_buff *skb, __u32 addr,
                                    __u8 proto, __be16 port, __be16 anchor)
 {
     if (proto == 17)
@@ -89,12 +91,14 @@ static __always_inline int claimed(struct __sk_buff *skb, __u32 addr,
         if (!sk)
             return 0;
         __u32 *value = bpf_sk_storage_get(&leases, sk, 0, 0);
-        int ok = value && *value;
+        __u32 ok = value ? *value : 0;
         bpf_sk_release(sk);
         return ok;
     }
     __u32 key = ((__u32)proto << 16) | bpf_ntohs(port);
-    return bpf_map_lookup_elem(&delegated, &key) && held(skb, addr, anchor);
+    __u32 *value = bpf_map_lookup_elem(&delegated, &key);
+    __u32 lease = value ? *value : 0;
+    return lease && held(skb, addr, anchor) ? lease : 0;
 }
 
 static __always_inline int return_path(struct __sk_buff *skb, struct ipv4 *ip,
@@ -137,6 +141,41 @@ static __always_inline int return_path(struct __sk_buff *skb, struct ipv4 *ip,
     return claimed(skb, ip->dst, proto, port, anchor);
 }
 
+// VPP can return fragmentation-needed to the external sender. Validate
+// the pre-NAT quote in the opposite direction to a received ICMP error.
+static __always_inline int feedback(struct __sk_buff *skb, struct ipv4 *ip,
+                                    __be16 anchor, __u32 off)
+{
+    __u8 code;
+    struct ipv4 inner;
+    if ((ip->fragment & bpf_htons(0x3fff)) ||
+        bpf_skb_load_bytes(skb, off + 1, &code, 1) || code != 4)
+        return 0;
+    off += 8;
+    if (bpf_skb_load_bytes(skb, off, &inner, sizeof(inner)) ||
+        inner.ver < 0x45 || inner.ver > 0x4f ||
+        inner.src != ip->dst || inner.dst != ip->src ||
+        (inner.fragment & bpf_htons(0x3fff)) != 0 ||
+        !(inner.fragment & bpf_htons(0x4000)))
+        return 0;
+    __u32 h = 4 * (inner.ver & 15);
+    off += h;
+    if (off + 8 > skb->len || off + 8 > 14 + bpf_ntohs(ip->len) ||
+        h + 8 > bpf_ntohs(inner.len))
+        return 0;
+    __be16 port = 0;
+    if (inner.protocol == 1) {
+        __be16 type_code;
+        if (bpf_skb_load_bytes(skb, off, &type_code, 2) || type_code != 0 ||
+            bpf_skb_load_bytes(skb, off + 4, &port, 2))
+            return 0;
+    } else if (inner.protocol == 6 || inner.protocol == 17) {
+        if (bpf_skb_load_bytes(skb, off + 2, &port, 2))
+            return 0;
+    }
+    return claimed(skb, ip->src, inner.protocol, port, anchor);
+}
+
 static __always_inline int send_path(struct __sk_buff *skb, struct ipv4 *ip,
                                      __be16 anchor, __u32 off)
 {
@@ -151,25 +190,62 @@ static __always_inline int send_path(struct __sk_buff *skb, struct ipv4 *ip,
         struct owner *first = bpf_map_lookup_elem(&outgoing, &key);
         if (!first || bpf_ktime_get_ns() >= first->until)
             return 0;
-        return claimed(skb, ip->src, ip->protocol, first->port, anchor);
+        struct owner saved = *first;
+        return saved.lease && saved.lease == claimed(skb, ip->src, ip->protocol,
+                                                      saved.port, anchor);
     }
     if (ip->protocol == 1) {
         __u8 type;
-        if (bpf_skb_load_bytes(skb, off, &type, 1) || type != 8)
+        if (bpf_skb_load_bytes(skb, off, &type, 1))
+            return 0;
+        if (type == 3)
+            return feedback(skb, ip, anchor, off);
+        if (type != 8)
             return 0;
         off += 4;
     }
     if ((ip->protocol == 6 || ip->protocol == 17 || ip->protocol == 1) &&
         bpf_skb_load_bytes(skb, off, &port, 2))
         return 0;
-    if (!claimed(skb, ip->src, ip->protocol, port, anchor))
+    __u32 lease = claimed(skb, ip->src, ip->protocol, port, anchor);
+    if (!lease)
         return 0;
     if (ip->fragment & bpf_htons(0x2000)) {
-        struct owner first = {bpf_ktime_get_ns() + 2000000000ULL, port};
+        struct owner first = {bpf_ktime_get_ns() + 2000000000ULL, lease, port};
         if (bpf_map_update_elem(&outgoing, &key, &first, BPF_ANY))
             return 0;
     }
     return 1;
+}
+
+// A gateway relay has exactly one local IPv4 address. While a fragment
+// traverses its private TAP use that redundant field as a generation stamp.
+// This keeps the original Ethernet header and works even at full MTU.
+// The original IP checksum is checked in userspace after restoring daddr.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} fragment_epoch SEC(".maps");
+
+static __always_inline int stamp_fragment(struct __sk_buff *skb, int returning)
+{
+    if (!config.gateway_ip)
+        return 0;
+    const __u32 key = 0, offset = 14 + __builtin_offsetof(struct ipv4, dst);
+    __u32 *epoch = bpf_map_lookup_elem(&fragment_epoch, &key);
+    if (!epoch)
+        return -1;
+    __u32 stamp = *epoch;
+    if (returning) {
+        __u32 received;
+        if (bpf_skb_load_bytes(skb, offset, &received, sizeof(received)) ||
+            received != stamp)
+            return -1;
+        stamp = config.gateway_ip;
+    }
+    return bpf_skb_store_bytes(skb, offset, &stamp, sizeof(stamp), 0);
 }
 
 static __always_inline int receive(struct __sk_buff *skb, int peer)
@@ -185,6 +261,8 @@ static __always_inline int receive(struct __sk_buff *skb, int peer)
     if (ip.fragment & bpf_htons(0x3fff)) {
         if (!held(skb, ip.dst, *anchor))
             return TC_ACT_UNSPEC;
+        if (stamp_fragment(skb, 0))
+            return TC_ACT_SHOT;
         return bpf_redirect(config.tap, 0);
     }
     if (!return_path(skb, &ip, *anchor))
@@ -216,6 +294,8 @@ int after_packet(struct __sk_buff *skb) { return TC_ACT_SHOT; }
 SEC("classifier")
 int reinject(struct __sk_buff *skb)
 {
+    if (stamp_fragment(skb, 1))
+        return TC_ACT_SHOT;
     return bpf_redirect(config.main, BPF_F_INGRESS);
 }
 
@@ -252,6 +332,12 @@ int to_main(struct __sk_buff *skb)
         fib.ifindex != config.main)
         return TC_ACT_SHOT;
     skb->mark = 0;
+    if (config.next_hop) {
+        if (fib.family != 2 || fib.ipv4_dst != config.next_hop)
+            return TC_ACT_SHOT;
+        struct bpf_redir_neigh nh = {.nh_family = 2, .ipv4_nh = config.next_hop};
+        return bpf_redirect_neigh(config.main, &nh, sizeof(nh), 0);
+    }
     return bpf_redirect_neigh(config.main, 0, 0, 0);
 }
 char _license[] SEC("license") = "GPL";

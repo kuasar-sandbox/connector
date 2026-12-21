@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -291,14 +292,16 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 		if len(shared.all) > 0 {
 			state := map[string]any{}
 			for name, r := range shared.links {
-				state[name] = map[string]any{"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
+				state[name] = map[string]any{
+					"uplink_mtu": shared.paths[r.Private.Name].mtu, "mtu_error": shared.paths[r.Private.Name].failure,
+					"address": r.Addresses[0].Addr(), "ifindex": r.Main.Index, "geneve_interface": r.Private.Name, "geneve_port_count": len(genevePorts(source, name))}
 			}
 			for name, r := range shared.pools {
 				details := r.PoolCapacity()
 				details["address"] = r.Addresses[0].Addr()
 				details["pool_interface"] = r.Private.Name
-				details["uplink_mtu"] = shared.paths[name].mtu
-				details["mtu_error"] = shared.paths[name].failure
+				details["uplink_mtu"] = shared.paths[r.Private.Name].mtu
+				details["mtu_error"] = shared.paths[r.Private.Name].failure
 				details["receive_mtu"] = nativeInterface(r).MTU
 				state[name+"/pool"] = details
 			}
@@ -339,7 +342,16 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				e = checkInterfaces(*next, false)
 			}
 			if e == nil {
-				e = engine.Reload(ctx, *next)
+				err = uplink.CommitFragments(shared.all, func() (bool, error) {
+					e = engine.Reload(ctx, *next)
+					if e != nil {
+						return false, nil
+					}
+					return true, shared.publish(candidate, next)
+				})
+				if err != nil {
+					return fmt.Errorf("publish shared leases: %w", err)
+				}
 			}
 			if e != nil {
 				if rollback := shared.publish(source, c); rollback != nil {
@@ -348,9 +360,6 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 				lastError = e.Error()
 				fmt.Fprintf(log, "Egress reload rejected; current configuration retained: %v\n", e)
 			} else {
-				if err = shared.publish(candidate, next); err != nil {
-					return fmt.Errorf("publish shared leases: %w", err)
-				}
 				source = candidate
 				c = next
 				generation++

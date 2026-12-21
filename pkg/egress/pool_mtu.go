@@ -42,11 +42,12 @@ type poolPath struct {
 }
 
 func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[string]bool) error {
-	if len(s.pools) == 0 {
+	if len(s.all) == 0 {
 		return nil
 	}
 	routes, dumpErr := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
-	for name, r := range s.pools {
+	for _, r := range s.all {
+		name := r.Private.Name
 		if disabled[r.Private.Name] {
 			continue
 		}
@@ -59,6 +60,10 @@ func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[st
 		if err == nil {
 			mtu, err = lowerBound(mtu, r.Main.Index, routes)
 		}
+		// Reserve room for the largest accepted Ethernet + TLV header.
+		if err == nil && !r.Pool && mtu < 68+58 {
+			err = fmt.Errorf("path MTU %d cannot carry Geneve", mtu)
+		}
 		if err != nil {
 			if path.failure == "" {
 				if err := e.empty(ctx, "set interface state "+dev+" down"); err != nil {
@@ -69,7 +74,11 @@ func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[st
 			continue
 		}
 		if mtu != path.mtu {
-			if err := e.empty(ctx, fmt.Sprintf("set interface mtu ip4 %d %s", mtu, dev)); err != nil {
+			command := fmt.Sprintf("egress-geneve path-mtu %s %d", dev, mtu)
+			if r.Pool {
+				command = fmt.Sprintf("set interface mtu ip4 %d %s", mtu, dev)
+			}
+			if err := e.empty(ctx, command); err != nil {
 				return err
 			}
 		}
@@ -86,7 +95,7 @@ func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[st
 // Events only invalidate the snapshot. Coalesce bursts, including ENOBUFS,
 // and perform a full resync on the normal health tick as well.
 func (s *sharedGateways) watch() (<-chan struct{}, func(), error) {
-	if len(s.pools) == 0 {
+	if len(s.all) == 0 {
 		return nil, func() {}, nil
 	}
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, unix.NETLINK_ROUTE)

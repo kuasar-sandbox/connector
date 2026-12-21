@@ -42,8 +42,10 @@ vpp-patches-format:
 	STAGE=patches-format $(VPP_INVOKE) bash deps/build-vpp.sh
 vpp-build:
 	STAGE=build $(VPP_INVOKE) bash deps/build-vpp.sh
+	$(MAKE) test-policy
 vpp: vpp-patches-apply
 	STAGE=build $(VPP_INVOKE) bash deps/build-vpp.sh
+	$(MAKE) test-policy
 
 # After a native VPP build, exercise the patched session helpers directly.
 .PHONY: test-policy

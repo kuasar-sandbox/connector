@@ -19,6 +19,7 @@ import (
 // REUSEPORT or BINDTODEVICE: those can permit a second matching bind.
 type Relay struct {
 	poolLeases
+	fragments fragmentGate
 	*Binding
 	objects  *ebpf.Collection
 	tap      *os.File
@@ -98,6 +99,20 @@ func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
 	}
 	delete(spec.Programs, unused)
 	cfg := relayRelayConfig{Main: uint32(b.Main.Index), Host: uint32(b.Host.Index), Tap: uint32(tapLink.Attrs().Index)}
+	if b.LocalReceiver {
+		if len(b.Addresses) != 1 {
+			return nil, errors.New("gateway requires one IPv4 address")
+		}
+		r.fragments.address = b.Addresses[0].Addr().As4()
+		cfg.GatewayIp = binary.NativeEndian.Uint32(r.fragments.address[:])
+	}
+	if b.NextHop != "" {
+		ip := net.ParseIP(b.NextHop).To4()
+		if ip == nil || ip.IsUnspecified() {
+			return nil, fmt.Errorf("invalid fixed next hop %s", b.NextHop)
+		}
+		cfg.NextHop = binary.NativeEndian.Uint32(ip)
+	}
 	if b.Pool {
 		cfg.Pool = 1
 	}
@@ -114,14 +129,14 @@ func (b *Binding) Open(ports []uint16) (r *Relay, err error) {
 	if r.objects, err = ebpf.NewCollection(spec); err != nil {
 		return nil, fmt.Errorf("load shared uplink programs: %w", err)
 	}
-	if _, err = attach(device(tapLink), b.Host.Name, r.objects.Programs["reinject"]); err != nil {
+	if b.Reinject, err = attach(device(tapLink), b.Host.Name, r.objects.Programs["reinject"]); err != nil {
 		return nil, err
 	}
 	if b.Outbound, err = attach(b.Host, b.Host.Name, r.objects.Programs["to_main"]); err != nil {
 		return nil, err
 	}
 	if b.LocalReceiver {
-		if _, err = attach(b.Private, b.Host.Name, r.objects.Programs["after_packet"]); err != nil {
+		if b.AfterPacket, err = attach(b.Private, b.Host.Name, r.objects.Programs["after_packet"]); err != nil {
 			return nil, err
 		}
 	}
@@ -259,5 +274,5 @@ func (r *Relay) Close() error {
 
 // Fragments runs the receive slow path for a foreground gateway.
 func (r *Relay) Fragments(ctx context.Context) error {
-	return fragments(r.tap, func() bool { return ctx.Err() == nil })
+	return r.fragments.run(r.tap, func() bool { return ctx.Err() == nil })
 }
