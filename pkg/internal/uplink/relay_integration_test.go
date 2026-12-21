@@ -4,6 +4,7 @@ package uplink
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
@@ -340,11 +341,15 @@ func testPool(t *testing.T) {
 	if err = r.ActivatePool(next); err != nil {
 		t.Fatal(err)
 	}
-	r.TrimPool([]Resource{{TCP, 49152}})
+	if err := r.TrimPool([]Resource{{TCP, 49152}}); err != nil {
+		t.Fatal(err)
+	}
 	if !r.Draining() {
 		t.Fatal("dropped a referenced port")
 	}
-	r.TrimPool(nil)
+	if err := r.TrimPool(nil); err != nil {
+		t.Fatal(err)
+	}
 	if r.Draining() {
 		t.Fatal("did not release unused ports")
 	}
@@ -353,4 +358,45 @@ func testPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
+
+	// Move the last Pool off this device. Rotate the anchor to a live
+	// UDP mapping, then exercise TCP-only drainage and a repeated reload.
+	next, err = r.ReservePool([]uint16{41000, 41001}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.ActivatePool(next); err != nil {
+		t.Fatal(err)
+	}
+	key := b.Addresses[0].Addr().As4()
+	ips := r.objects.Maps["local_ips"]
+	var anchor [2]byte
+	for _, live := range [][]Resource{{{UDP, 41001}, {TCP, 41000}}, {{TCP, 41000}}} {
+		if err = r.ActivatePool(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err = r.TrimPool(live); err != nil {
+			t.Fatal(err)
+		}
+		if err = ips.Lookup(key, &anchor); err != nil || binary.BigEndian.Uint16(anchor[:]) != 41001 || len(r.fds) != 2 {
+			t.Fatalf("draining relay: %v, anchor %x, leases %v", err, anchor, r.fds)
+		}
+		if sock, err := net.ListenPacket("udp4", "192.0.2.1:41001"); !errors.Is(err, unix.EADDRINUSE) {
+			if sock != nil {
+				sock.Close()
+			}
+			t.Fatalf("draining anchor bind: %v", err)
+		}
+	}
+	if err = r.TrimPool(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = ips.Lookup(key, &anchor); !errors.Is(err, ebpf.ErrKeyNotExist) || len(r.fds) != 0 {
+		t.Fatalf("relay still published after drain: %v, leases %v", err, r.fds)
+	}
+	sock, err := net.ListenPacket("udp4", "192.0.2.1:41001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock.Close()
 }

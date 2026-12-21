@@ -423,7 +423,18 @@ except ConnectionRefusedError:print("unreachable")''')
                 failure=wait_status(lambda st:bool(st['reload_error']))
                 check('Geneve cannot take draining port',str(old) in failure['reload_error'] and call('ga','a1',31000,'203.0.113.11')['ok'],failure['reload_error'])
                 reload_config(narrowed)
-            revoke=copy.deepcopy(area)
+            # The last Pool can move to an already admitted interface.
+            # Existing flows retain the original exit until policy revokes them.
+            moved=copy.deepcopy(area)
+            moved['pools'][0].update(moved['pools'][1],name='primary',max_connections=32)
+            state=reload_area(moved)['shared_uplinks'][poolkey]
+            check('no new allocations on draining uplink',state['udp']==state['tcp']==0 and state['draining']>0,state)
+            keep=call('ga','a1',31000,'203.0.113.11')
+            check('last Pool move preserves original UDP exit',keep.get('ok') and keep['reply']['peer']==a1['reply']['peer'],keep)
+            check('last Pool move preserves original GRE exit',gre('ga')=='ok')
+            fresh=call('gb','moved',32300,'203.0.113.11')
+            check('new flows use replacement exit',fresh.get('ok') and fresh['reply']['peer'][0]=='198.19.0.1',fresh)
+            revoke=copy.deepcopy(moved)
             revoke['acl']=[{'action':'deny'}]
             reload_area(revoke)
             wait_status(lambda st:st['shared_uplinks'][poolkey]['draining']==0)
@@ -433,6 +444,11 @@ except ConnectionRefusedError:print("unreachable")''')
                 check('drained port now available to Geneve',status()['shared_uplinks'][gateway]['geneve_port_count']==3)
             reload_area(area)
             check('portless retry succeeds after release',gre('gb')=='ok')
+            # A portless mapping still needs a live UDP anchor for ownership.
+            state=reload_area(moved)['shared_uplinks'][poolkey]
+            check('GRE-only drain keeps exactly one UDP anchor',state['draining']==2 and gre('gb')=='ok',state)
+            reload_area(area)
+            check('reactivating the shared exit preserves GRE',gre('gb')=='ok')
             # Preserve the unrelated second Pool when removing the first.
             extra=copy.deepcopy(area)
             extra['pools']=extra['pools'][1:]

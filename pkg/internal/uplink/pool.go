@@ -24,6 +24,7 @@ const (
 type poolLeases struct {
 	fds       map[Resource]int
 	active    Allocation
+	anchor    uint16 // UDP lease backing fragments and delegated protocols
 	EchoError string
 }
 
@@ -232,11 +233,8 @@ func (r *Relay) ActivatePool(next Allocation) error {
 		return nil
 	}
 	if len(next) == 0 {
-		if len(r.active) > 0 {
-			if err := r.objects.Maps["local_ips"].Delete(r.Addresses[0].Addr().As4()); err != nil {
-				return err
-			}
-		}
+		// The last Pool may have moved. Stop allocating immediately, but
+		// leave the old exit published until TrimPool sees native references.
 		r.active = next
 		return nil
 	}
@@ -263,24 +261,65 @@ func (r *Relay) ActivatePool(next Allocation) error {
 	if anchor == 0 {
 		return errors.New("missing Pool UDP anchor")
 	}
-	if err := r.objects.Maps["local_ips"].Put(r.Addresses[0].Addr().As4(), binary.NativeEndian.Uint16(binary.BigEndian.AppendUint16(nil, anchor))); err != nil {
+	if err := r.setPoolAnchor(anchor); err != nil {
 		return err
 	}
 	r.active = next
 	return nil
 }
 
-func (r *Relay) TrimPool(live []Resource) {
+// Publish a replacement before releasing the old socket. A zero anchor
+// withdraws both TC directions before the last lease can be rebound.
+func (r *Relay) setPoolAnchor(port uint16) error {
+	if r.anchor == port {
+		return nil
+	}
+	m := r.objects.Maps["local_ips"]
+	ip := r.Addresses[0].Addr().As4()
+	if port == 0 {
+		if err := m.Delete(ip); err != nil {
+			return err
+		}
+	} else if err := m.Put(ip, binary.NativeEndian.Uint16(binary.BigEndian.AppendUint16(nil, port))); err != nil {
+		return err
+	}
+	r.anchor = port
+	return nil
+}
+
+func (r *Relay) TrimPool(live []Resource) error {
 	if !r.Draining() {
-		return
+		return nil
 	}
 	keep := Allocation{}
+	var udp uint16
 	for _, k := range live {
 		keep[k] = true
+		if k[0] == UDP && (udp == 0 || k[1] < udp) {
+			udp = k[1]
+		}
+	}
+	if len(r.active) == 0 && !r.isolated {
+		// Prefer an already referenced UDP lease. Even if only TCP, Echo
+		// or GRE remains, TC still needs one UDP anchor for reassembly.
+		if len(keep) != 0 {
+			if udp == 0 {
+				udp = r.anchor
+			}
+			key := Resource{UDP, udp}
+			if _, bound := r.fds[key]; !bound || udp == 0 {
+				return errors.New("missing draining Pool UDP anchor")
+			}
+			keep[key] = true
+		}
+		if err := r.setPoolAnchor(udp); err != nil {
+			return err
+		}
 	}
 	for k := range r.fds {
 		if !r.active[k] && !keep[k] {
 			r.dropResource(k)
 		}
 	}
+	return nil
 }

@@ -101,7 +101,9 @@ func (s *sharedGateways) drain(ctx context.Context, e *Engine) error {
 		if refs.Used == nil {
 			return fmt.Errorf("missing native port references for %s", r.Main.Name)
 		}
-		r.TrimPool(refs.Used)
+		if err := r.TrimPool(refs.Used); err != nil {
+			return fmt.Errorf("drain shared Pool on %s: %w", r.Main.Name, err)
+		}
 	}
 	return nil
 }
