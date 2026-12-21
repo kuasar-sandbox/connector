@@ -29,7 +29,13 @@ type Relay struct {
 	isolated bool
 }
 
+const maxFilterPriority = 256
+
 func attach(d Device, name string, p *ebpf.Program) (int, error) {
+	return attachRecorded(d, name, p, nil)
+}
+
+func attachRecorded(d Device, name string, p *ebpf.Program, before func(int, uint16) error) (int, error) {
 	if _, err := d.lookup(); err != nil {
 		return 0, err
 	}
@@ -47,6 +53,13 @@ func attach(d Device, name string, p *ebpf.Program) (int, error) {
 	}
 	f := &netlink.BpfFilter{FilterAttrs: netlink.FilterAttrs{LinkIndex: d.Index, Parent: netlink.HANDLE_MIN_INGRESS, Priority: 1, Protocol: unix.ETH_P_IP, Handle: uint32(id)}, Fd: p.FD(), Name: name, DirectAction: true}
 	for ; f.Priority != 0; f.Priority++ {
+		// Persist the exact identity before each attempt, including a retry
+		// at a different priority. This removes the crash window after attach.
+		if before != nil {
+			if err := before(int(id), f.Priority); err != nil {
+				return 0, err
+			}
+		}
 		err = netlink.FilterAdd(f)
 		if err == nil {
 			return int(id), nil
@@ -54,7 +67,7 @@ func attach(d Device, name string, p *ebpf.Program) (int, error) {
 		if !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.EINVAL) {
 			break
 		}
-		if f.Priority >= 256 {
+		if f.Priority >= maxFilterPriority {
 			break
 		}
 	}
@@ -161,23 +174,18 @@ func (b *Binding) OpenRecorded(ports []uint16, record func() error) (r *Relay, e
 		}
 	}
 	if record != nil {
-		info, e := r.objects.Programs[prog].Info()
-		if e != nil {
-			return nil, e
-		}
-		id, ok := info.ID()
-		if !ok {
-			return nil, errors.New("missing ingress program id")
-		}
 		if err = b.Check(); err != nil {
 			return nil, err
 		}
-		b.Filter = int(id)
-		if err = record(); err != nil {
-			return nil, err
-		}
 	}
-	if b.Filter, err = attach(b.Main, b.Host.Name, r.objects.Programs[prog]); err != nil {
+	_, err = attachRecorded(b.Main, b.Host.Name, r.objects.Programs[prog], func(id int, priority uint16) error {
+		b.Filter, b.FilterPriority = id, priority
+		if record != nil {
+			return record()
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return r, nil

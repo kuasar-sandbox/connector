@@ -132,6 +132,17 @@ func TestLocalLinkSharedGatewayRecovery(t *testing.T) {
 				return err
 			}
 			b.Filter--
+			b.FilterPriority++
+			if err = j.save([]*uplink.Binding{b}); err != nil {
+				return err
+			}
+			if RecoverShared(path) == nil {
+				return errors.New("accepted a changed filter priority")
+			}
+			if _, err = netlink.LinkByName(b.Host.Name); err != nil {
+				return err
+			}
+			b.FilterPriority--
 			if err = j.save([]*uplink.Binding{b}); err != nil {
 				return err
 			}

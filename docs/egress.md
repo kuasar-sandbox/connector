@@ -243,7 +243,7 @@ connector-ctl egress serve --config "$config" --shared-state "$state"
 connector-ctl egress shared cleanup --state "$state"
 ```
 
-Preparation records the namespace, interface name, ifindex, MAC and IPv4 prefix. Each service start verifies these before reclaiming old bindings or attaching programs. Cleanup uses the recorded program and device identities and works without the old configuration or runtime directory. It keeps the original owners for the next restart. Retire the file only after successful cleanup of the generation. If identity changed or creation stopped before the pair was fully recorded, preserve the file and inspect the original devices. Never remove devices by name alone.
+Preparation records the namespace, interface name, ifindex, MAC and IPv4 prefix. Each service start verifies these before reclaiming old bindings or attaching programs. Cleanup checks the recorded program ID, TC priority and device identities and works without the old configuration or runtime directory. It keeps the original owners for the next restart. Retire the file only after successful cleanup of the generation. If identity changed or creation stopped before the pair was fully recorded, preserve the file and inspect the original devices. Never remove devices by name alone.
 
 Without `--shared-state` the service uses runtime-local ownership. Retain that runtime directory if the borrowed network namespace can outlive the service.
 

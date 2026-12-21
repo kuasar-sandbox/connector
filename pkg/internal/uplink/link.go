@@ -46,6 +46,7 @@ type Binding struct {
 	Persistent            bool
 	NextHop               string
 	Filter                int
+	FilterPriority        uint16
 	Outbound              int
 	Reinject, AfterPacket int
 	Tap                   Device
@@ -349,7 +350,11 @@ func (b *Binding) createPair(ns *netns.NetNS, record func() error) (err error) {
 }
 
 func (b *Binding) filter() (*netlink.BpfFilter, error) {
-	return findFilter(b.Main, b.Host.Name, b.Filter)
+	f, err := findFilter(b.Main, b.Host.Name, b.Filter)
+	if f != nil && b.FilterPriority != 0 && f.Priority != b.FilterPriority {
+		return nil, fmt.Errorf("shared filter priority changed on %s", b.Main.Name)
+	}
+	return f, err
 }
 func findFilter(d Device, name string, id int) (*netlink.BpfFilter, error) {
 	l, err := d.lookup()
@@ -453,6 +458,9 @@ func (b *Binding) VerifyRecovery() error {
 	if b.Host.Index <= 0 || b.Private.Index <= 0 || b.Host.Index == b.Private.Index || b.Main.Index == b.Host.Index || b.Main.Index == b.Private.Index {
 		return errors.New("invalid recorded gateway indexes")
 	}
+	if b.Filter != 0 && (b.FilterPriority == 0 || b.FilterPriority > maxFilterPriority) {
+		return errors.New("invalid recorded gateway filter priority")
+	}
 	if _, err := b.cleanupFilter(); err != nil {
 		return err
 	}
@@ -512,6 +520,7 @@ func (b *Binding) cleanupFilter() (*netlink.BpfFilter, error) {
 		}
 		if match != nil || b.Filter == 0 || p.Name != b.Host.Name || p.Id != b.Filter ||
 			p.LinkIndex != b.Main.Index || p.Parent != netlink.HANDLE_MIN_INGRESS ||
+			p.Priority == 0 || p.Priority > maxFilterPriority || (b.FilterPriority != 0 && p.Priority != b.FilterPriority) ||
 			p.Protocol != unix.ETH_P_IP || p.Handle != uint32(b.Filter) || !p.DirectAction ||
 			(p.Chain != nil && *p.Chain != 0) {
 			return nil, fmt.Errorf("shared filter identity changed on ifindex %d", b.Main.Index)
