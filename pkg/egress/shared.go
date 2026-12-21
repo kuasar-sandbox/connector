@@ -140,7 +140,7 @@ func sharedSetup(c *Config, journal *sharedJournal) (*sharedGateways, error) {
 		ports := genevePorts(c, i.Name)
 		// Migrating the last Pool leaves an admitted, idle exit. Match
 		// reload on cold start. outside reserves sockets only for live Pools.
-		usesPool := len(ports) == 0 || poolUses(c, i.Name)
+		usesPool := len(ports) == 0 || len(i.SNATPorts) != 0 || poolUses(c, i.Name)
 		var first *uplink.Binding
 		for _, pool := range []bool{false, true} {
 			if (pool && !usesPool) || (!pool && len(ports) == 0) {
@@ -226,7 +226,7 @@ func (s *sharedGateways) materialize(c *Config) (*Config, error) {
 				return nil, err
 			}
 			count++
-		} else if poolUses(c, i.Name) {
+		} else if len(i.SNATPorts) != 0 || poolUses(c, i.Name) {
 			return nil, errors.New("adding a shared Pool interface requires restart")
 		}
 		r := s.links[i.Name]

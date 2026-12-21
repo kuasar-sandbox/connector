@@ -137,7 +137,7 @@ for line in sys.stdin:
     chunks.append(chunk)
    payload=b''.join(chunks);s.close();del sessions[key]
   else:
-   s.setsockopt(socket.IPPROTO_IP,10,2 if q.get('df') else 0) # IP_MTU_DISCOVER
+   s.setsockopt(socket.IPPROTO_IP,10,3 if q.get('df') else 0) # IP_PMTUDISC_PROBE keeps DF despite earlier ICMP
    s.sendto(data,(q['target'],q.get('port',18080)))
    deadline=time.monotonic()+.4
    # A reply queued during the earlier link failure must not satisfy a later
@@ -785,6 +785,36 @@ except ConnectionRefusedError:print("unreachable")''')
             run('ip','-n',names['eg'],'route','del',route[0])
             wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)
             probe_mtu([1400])
+            if args.locator=='port' and args.workers==1 and not args.transit_offloads:
+                # Learn a destination exception from a real forwarding hop.
+                run('ip','netns','exec',names['eg'],'sysctl','-qw','net.ipv4.route.mtu_expires=12')
+                run('ip','-n',names['rt'],'link','set',tag+'x0','mtu','1300')
+                learned=run('ip','netns','exec',names['eg'],'ping','-c','1','-W','1','-M','do','-s','1372','203.0.113.11',check=False)
+                run('ip','-n',names['rt'],'link','set',tag+'x0','mtu','1500')
+                cached=run('ip','-n',names['eg'],'route','get','203.0.113.11').stdout
+                check('kernel learned a smaller destination MTU','mtu 1300' in cached,[learned.stdout,cached])
+                baseline=status()['shared_uplinks'][poolkey]['mtu_egress_drops']
+                sample=call('gb','dnat',31300,'198.18.1.1',port=53,data='M'*1339)
+                state=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300)['shared_uplinks'][poolkey]
+                check('destination MTU rejection is counted independently',not sample['ok'] and state['mtu_egress_drops']>baseline and state['reload_egress_drops']==0,state)
+                probe_mtu([1300,120])
+                probe_mtu([1300,'10.7.0.2','198.18.1.1',31300,53],True)
+                wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)
+                probe_mtu([1400])
+                run('ip','netns','exec',names['eg'],'sysctl','-qw','net.ipv4.nexthop_compat_mode=0')
+                ip=['ip','-n',names['eg']]
+                run(*ip,'nexthop','add','id','21','via','198.18.0.2','dev',gateway,'onlink')
+                run(*ip,'nexthop','add','id','22','group','21')
+                for ident in (21,22):
+                    run(*ip,'route','add',route[0],'nhid',ident,'mtu',1300)
+                    state=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300)
+                    check('nexthop object bounds path before traffic '+str(ident),state['shared_uplinks'][gateway]['uplink_mtu']==1300)
+                    probe_mtu([1300,120])
+                    probe_mtu([1300,'10.7.0.2','198.18.1.1',31300,53],True)
+                    run(*ip,'route','del',route[0])
+                    wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)
+                    probe_mtu([1400])
+                for ident in (22,21):run(*ip,'nexthop','del','id',ident)
             held={v['reply']['peer'][1] for v in (a1,a2,other,dnat)}
             for number in range(8-len(held)):
                 ok=call('ga','borrow'+str(number),32000+number,'203.0.113.11')
@@ -828,6 +858,13 @@ except ConnectionRefusedError:print("unreachable")''')
             if args.locator=='port':
                 reload_config(transfer)
                 check('drained port now available to Geneve',status()['shared_uplinks'][gateway]['geneve_port_count']==3)
+            # A dual-role interface retains the idle Pool role across a cold
+            # start while its SNAT declaration is still present.
+            if args.locator=='port' and not args.transit_offloads:
+                service.terminate();service.wait(timeout=5)
+                service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile)],'gateway-dual-role.log')
+                idle=wait_status(lambda st:st['configuration_generation']==1)['shared_uplinks']
+                check('dual-role restart retains an idle Pool',poolkey in idle and idle[poolkey]['udp']==idle[poolkey]['tcp']==idle[poolkey]['draining']==0,idle)
             reload_area(area)
             check('portless retry succeeds after release',gre('gb')=='ok')
             # A portless mapping still needs a live UDP anchor for ownership.
