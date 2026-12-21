@@ -322,3 +322,29 @@ func (r *Relay) Close() error {
 func (r *Relay) Fragments(ctx context.Context) error {
 	return r.fragments.run(r.tap, func() bool { return ctx.Err() == nil })
 }
+
+// CommitReload distinguishes rejected private sends while the native
+// configuration and TC leases are being switched. Normal fragment drains
+// and traffic handed to the Linux stack are outside this window.
+func CommitReload(relays []*Relay, apply func() (bool, error)) error {
+	return CommitFragments(relays, func() (committed bool, err error) {
+		for _, r := range relays {
+			m := r.objects.Maps["publishing"]
+			if err = m.Put(uint32(0), uint32(1)); err != nil {
+				return false, err
+			}
+			defer func() { err = errors.Join(err, m.Put(uint32(0), uint32(0))) }()
+		}
+		return apply()
+	})
+}
+
+func (r *Relay) ReportDrops(details map[string]any) {
+	var counters relayRelayDrops
+	if err := r.objects.Maps["egress_drops"].Lookup(uint32(0), &counters); err != nil {
+		details["drop_counter_error"] = err.Error()
+		return
+	}
+	details["reload_egress_drops"] = counters.Reload
+	details["mtu_egress_drops"] = counters.Mtu
+}

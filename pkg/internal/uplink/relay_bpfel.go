@@ -22,6 +22,15 @@ type relayFragmentId struct {
 	Pad      uint8
 }
 
+type relayMtuPath struct {
+	_        structs.HostLayout
+	Src      uint32
+	Dst      uint32
+	Tos      uint8
+	Protocol uint8
+	Pad      uint16
+}
+
 type relayOwner struct {
 	_     structs.HostLayout
 	Until uint64
@@ -39,6 +48,12 @@ type relayRelayConfig struct {
 	L2        [12]uint8
 	NextHop   uint32
 	GatewayIp uint32
+}
+
+type relayRelayDrops struct {
+	_      structs.HostLayout
+	Reload uint64
+	Mtu    uint64
 }
 
 // loadRelay returns the embedded CollectionSpec for relay.
@@ -96,10 +111,13 @@ type relayProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type relayMapSpecs struct {
 	Delegated     *ebpf.MapSpec `ebpf:"delegated"`
+	EgressDrops   *ebpf.MapSpec `ebpf:"egress_drops"`
 	FragmentEpoch *ebpf.MapSpec `ebpf:"fragment_epoch"`
 	Leases        *ebpf.MapSpec `ebpf:"leases"`
 	LocalIps      *ebpf.MapSpec `ebpf:"local_ips"`
+	MtuPaths      *ebpf.MapSpec `ebpf:"mtu_paths"`
 	Outgoing      *ebpf.MapSpec `ebpf:"outgoing"`
+	Publishing    *ebpf.MapSpec `ebpf:"publishing"`
 }
 
 // relayVariableSpecs contains global variables before they are loaded into the kernel.
@@ -130,19 +148,25 @@ func (o *relayObjects) Close() error {
 // It can be passed to loadRelayObjects or ebpf.CollectionSpec.LoadAndAssign.
 type relayMaps struct {
 	Delegated     *ebpf.Map `ebpf:"delegated"`
+	EgressDrops   *ebpf.Map `ebpf:"egress_drops"`
 	FragmentEpoch *ebpf.Map `ebpf:"fragment_epoch"`
 	Leases        *ebpf.Map `ebpf:"leases"`
 	LocalIps      *ebpf.Map `ebpf:"local_ips"`
+	MtuPaths      *ebpf.Map `ebpf:"mtu_paths"`
 	Outgoing      *ebpf.Map `ebpf:"outgoing"`
+	Publishing    *ebpf.Map `ebpf:"publishing"`
 }
 
 func (m *relayMaps) Close() error {
 	return _RelayClose(
 		m.Delegated,
+		m.EgressDrops,
 		m.FragmentEpoch,
 		m.Leases,
 		m.LocalIps,
+		m.MtuPaths,
 		m.Outgoing,
+		m.Publishing,
 	)
 }
 

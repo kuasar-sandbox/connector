@@ -78,3 +78,24 @@ func TestPoolMTUCoversPolicyTablesAndECMP(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolNexthopMTU(t *testing.T) {
+	hops := map[uint32]nextHop{1: {index: 10}, 2: {index: 11}, 3: {group: []uint32{1, 2}}, 4: {group: []uint32{2, 99}}}
+	for _, test := range []struct {
+		id   uint32
+		want int
+	}{{1, 1300}, {2, 1500}, {3, 1300}, {4, 1300}, {99, 1300}} {
+		route := netlink.Route{Type: unix.RTN_UNICAST, MTU: 1300}
+		resolveHop(&route, test.id, hops)
+		direct := netlink.Route{Type: unix.RTN_UNICAST, LinkIndex: 10}
+		got, err := lowerBound(1500, 10, []netlink.Route{direct, route})
+		if err != nil || got != test.want {
+			t.Errorf("nhid %d: got %d %v", test.id, got, err)
+		}
+		if test.id == 99 {
+			if _, err := lowerBound(1500, 10, []netlink.Route{route}); err == nil {
+				t.Fatal("unknown next hop alone confirmed a path")
+			}
+		}
+	}
+}

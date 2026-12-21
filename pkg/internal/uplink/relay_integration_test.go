@@ -331,6 +331,7 @@ func testPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	testReloadDrops(t, r)
 	busy, err := net.ListenPacket("udp4", "192.0.2.1:49152")
 	if err != nil {
 		t.Fatal(err)
@@ -637,5 +638,64 @@ func testFallbackReceiveMTU(t *testing.T, ns *netns.NetNS, b *Binding) {
 		if err := ns.Do(b.CheckTransitIngress); (err == nil) != (mtu == ReceiveMTU) {
 			t.Fatalf("unexpected private receiver health for MTU %d: %v", mtu, err)
 		}
+	}
+}
+
+// Exercise the real outbound classifier before the first Pool anchor is
+// installed. Only sends inside the native/TC commit window are counted.
+func testReloadDrops(t *testing.T, r *Relay) {
+	t.Helper()
+	mac, err := net.ParseMAC(r.Host.MAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := net.IPv4(192, 0, 2, 240)
+	index := r.Private.Index
+	rt := &netlink.Route{LinkIndex: index, Scope: netlink.SCOPE_LINK, Dst: &net.IPNet{IP: addr, Mask: net.CIDRMask(32, 32)}, Src: net.IPv4(192, 0, 2, 1)}
+	if err := netlink.RouteAdd(rt); err != nil {
+		t.Fatal(err)
+	}
+	defer netlink.RouteDel(rt)
+	neighbor := &netlink.Neigh{LinkIndex: index, State: netlink.NUD_PERMANENT, IP: addr, HardwareAddr: mac}
+	if err := netlink.NeighSet(neighbor); err != nil {
+		t.Fatal(err)
+	}
+	defer netlink.NeighDel(neighbor)
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: addr, Port: 9090})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	read := func(want uint64) {
+		var active uint32
+		if err := r.objects.Maps["publishing"].Lookup(uint32(0), &active); err != nil || active != 0 {
+			t.Fatalf("relay left in commit window: %d %v", active, err)
+		}
+		details := map[string]any{}
+		r.ReportDrops(details)
+		if details["reload_egress_drops"] != want || details["mtu_egress_drops"] != uint64(0) {
+			t.Fatalf("want %d reload drops, got %v", want, details)
+		}
+	}
+	read(0)
+	for n, commit := range []bool{false, true} {
+		if err := CommitReload([]*Relay{r}, func() (bool, error) {
+			if _, err := conn.Write([]byte("reload")); err != nil {
+				return false, err
+			}
+			until := time.Now().Add(time.Second)
+			for time.Now().Before(until) {
+				details := map[string]any{}
+				r.ReportDrops(details)
+				if details["reload_egress_drops"] == uint64(n+1) {
+					return commit, nil
+				}
+				time.Sleep(time.Millisecond)
+			}
+			return false, errors.New("reload drop not observed")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		read(uint64(n + 1))
 	}
 }
