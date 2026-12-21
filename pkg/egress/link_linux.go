@@ -175,7 +175,7 @@ func linkNamespace(name string) (netns.NsHandle, error) {
 	}
 	return netns.GetFromName(name)
 }
-func ensureNamespace(name string, record *namespaceRecord) error {
+func ensureNamespace(name string, record *namespaceRecord, persist func() error) error {
 	ns, err := linkNamespace(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -184,23 +184,42 @@ func ensureNamespace(name string, record *namespaceRecord) error {
 		if record.Inode != 0 {
 			return fmt.Errorf("managed namespace %s disappeared; explicit repair required", name)
 		}
-		// iproute2 establishes the shared /run/netns mount before binding the
-		// first named namespace. Mixing raw bind mounts with later `ip netns
-		// add` would otherwise leave hidden duplicate mounts on a fresh host.
-		output, createErr := exec.Command("ip", "netns", "add", name).CombinedOutput()
-		if createErr != nil {
-			return fmt.Errorf("create network namespace %s: %w: %s", name, createErr, output)
-		}
-		ns, err = linkNamespace(name)
-		if err != nil {
-			return err
-		}
-		record.Created = true
+		// Create an anonymous namespace on a dedicated OS thread. Until
+		// publication a crash only releases the thread and its handle.
+		// Persist the actual identity before iproute2 exposes any name.
+		return namespaceThread(func() error {
+			created, err := netns.New()
+			if err != nil {
+				return err
+			}
+			defer created.Close()
+			identity, err := namespaceIdentity(created)
+			if err != nil {
+				return err
+			}
+			identity.Created = true
+			*record = identity
+			if persist != nil {
+				if err := persist(); err != nil {
+					return err
+				}
+			}
+			// Let iproute2 establish the shared /run/netns mount. Attach
+			// uses exclusive creation and does not replace a racing owner.
+			output, err := exec.Command("ip", "netns", "attach", name, fmt.Sprint(unix.Gettid())).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("publish network namespace %s: %w: %s", name, err, output)
+			}
+			return verifyNamespace(name, *record)
+		})
 	}
 	defer ns.Close()
 	actual, err := namespaceIdentity(ns)
 	if err != nil {
 		return err
+	}
+	if record.Created && record.Inode == 0 {
+		return fmt.Errorf("namespace %s appeared during repair", name)
 	}
 	if record.Inode != 0 && (record.Inode != actual.Inode || record.Dev != actual.Dev) {
 		return fmt.Errorf("namespace %s was replaced", name)
@@ -356,6 +375,13 @@ func prepareLink(c LinkConfig) (result LinkStatus, retErr error) {
 	} else if err != nil {
 		return LinkStatus{}, err
 	}
+	if !fresh && !s.Installed {
+		// Do not replace a pending plan before confirming that its
+		// devices are absent. A retry must not adopt renamed endpoints.
+		if _, err := pendingPair(s); err != nil {
+			return LinkStatus{}, err
+		}
+	}
 	// Failed first deployment owns no running switch. Reclaim only namespaces
 	// created by this attempt; a cleanup failure leaves its durable ownership
 	// record available for a safe uninstall retry.
@@ -379,17 +405,11 @@ func prepareLink(c LinkConfig) (result LinkStatus, retErr error) {
 		}
 		retErr = errors.Join(retErr, cleanup)
 	}()
-	if err = ensureNamespace(c.OwnerNS, &s.Owner); err != nil {
+	persist := func() error { return writeLinkState(s) }
+	if err = ensureNamespace(c.OwnerNS, &s.Owner, persist); err != nil {
 		return LinkStatus{}, err
 	}
-	// Borrowed namespaces need no creation rollback. Persist a new
-	// owner immediately only if this process created it.
-	if s.Owner.Created && s.Gateway.Inode == 0 {
-		if err = writeLinkState(s); err != nil {
-			return LinkStatus{}, err
-		}
-	}
-	if err = ensureNamespace(c.GatewayNS, &s.Gateway); err != nil {
+	if err = ensureNamespace(c.GatewayNS, &s.Gateway, persist); err != nil {
 		return LinkStatus{}, err
 	}
 	if err = writeLinkState(s); err != nil {
@@ -564,6 +584,36 @@ func (s *linkState) pendingGatewayMAC() net.HardwareAddr {
 	return mac
 }
 
+// Endpoints can be renamed without changing the peer relationship.
+// An original alias or planned address under another name is a conflict,
+// never authority to remove a device or to discard the record.
+func confirmPendingAbsent(s *linkState) error {
+	c := s.Config
+	if s.PendingMAC != nil && len(s.PendingMAC) != 6 {
+		return errors.New("invalid partial local pair address")
+	}
+	for _, name := range []string{c.OwnerNS, c.GatewayNS} {
+		err := inNamespace(name, func() error {
+			devices, err := netlink.LinkList()
+			if err != nil {
+				return err
+			}
+			for _, dev := range devices {
+				a := dev.Attrs()
+				if a.Alias == alias(c, "switch") || a.Alias == alias(c, "gateway") ||
+					(s.PendingMAC != nil && (bytes.Equal(a.HardwareAddr, s.PendingMAC) || bytes.Equal(a.HardwareAddr, s.pendingGatewayMAC()))) {
+					return fmt.Errorf("possible renamed partial pair endpoint %s/%s", name, a.Name)
+				}
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // pendingPair verifies both ends before allowing removal. Legacy records
 // may predate the gateway snapshot or contain only the first alias.
 func pendingPair(s *linkState) (netlink.Link, error) {
@@ -593,7 +643,7 @@ func pendingPair(s *linkState) (netlink.Link, error) {
 		return nil, err
 	}
 	if left == nil && right == nil {
-		return nil, nil
+		return nil, confirmPendingAbsent(s)
 	}
 	if !known || left == nil || right == nil || left.Type() != "veth" || right.Type() != "veth" ||
 		left.Attrs().ParentIndex != right.Attrs().Index || right.Attrs().ParentIndex != left.Attrs().Index {
@@ -650,6 +700,9 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 	if err != nil {
 		return nil, err
 	}
+	if !s.Installed {
+		return nil, errors.New("incomplete local pair installation: check, uninstall and prepare before starting the switch")
+	}
 	// Reserve/drain before rebuilding a lost namespace or endpoint. Release is
 	// independent of the caller namespace and atomically rejects active ports.
 	for _, entry := range []struct {
@@ -679,7 +732,7 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 				return nil, err
 			}
 			entry.record.Inode, entry.record.Dev = 0, 0
-			if err = ensureNamespace(entry.name, entry.record); err != nil {
+			if err = ensureNamespace(entry.name, entry.record, func() error { return writeLinkState(s) }); err != nil {
 				return nil, err
 			}
 			if err = writeLinkState(s); err != nil {

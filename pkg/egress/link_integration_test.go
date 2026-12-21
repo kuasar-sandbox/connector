@@ -3,8 +3,10 @@
 package egress
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,7 +37,7 @@ func borrowedNamespaces(t *testing.T, c LinkConfig) {
 	t.Helper()
 	for _, name := range []string{c.OwnerNS, c.GatewayNS} {
 		var record namespaceRecord
-		if err := ensureNamespace(name, &record); err != nil {
+		if err := ensureNamespace(name, &record, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -134,7 +136,7 @@ func TestLocalLinkRetainedCurrentOwner(t *testing.T) {
 	c := testLink(t, "p")
 	originalOwner := c.OwnerNS
 	var owner namespaceRecord
-	if err := ensureNamespace(originalOwner, &owner); err != nil {
+	if err := ensureNamespace(originalOwner, &owner, nil); err != nil {
 		t.Fatal(err)
 	}
 	c.OwnerNS = ""
@@ -163,7 +165,7 @@ func TestLocalLinkRetainedCurrentOwner(t *testing.T) {
 }
 
 func TestLocalLinkInterruptedInstall(t *testing.T) {
-	for _, step := range []string{"owner", "partial", "planned", "foreign", "unmarked", "wrong-mac", "bad-plan", "unknown-peer"} {
+	for _, step := range []string{"owner", "partial", "planned", "renamed", "renamed-legacy", "foreign", "unmarked", "wrong-mac", "bad-plan", "unknown-peer"} {
 		t.Run(step, func(t *testing.T) {
 			c := testLink(t, "i")
 			borrowedNamespaces(t, c)
@@ -181,7 +183,7 @@ func TestLocalLinkInterruptedInstall(t *testing.T) {
 				}
 				s.Gateway = namespaceRecord{}
 			} else {
-				if step == "planned" || step == "unmarked" || step == "wrong-mac" || step == "bad-plan" {
+				if step == "renamed" || step == "planned" || step == "unmarked" || step == "wrong-mac" || step == "bad-plan" {
 					if err := inNamespace(c.OwnerNS, func() error {
 						dev, err := netlink.LinkByName(c.Transit)
 						if err != nil {
@@ -192,6 +194,7 @@ func TestLocalLinkInterruptedInstall(t *testing.T) {
 						}
 						if step == "wrong-mac" {
 							s.PendingMAC[1] ^= 1
+							return nil
 						}
 						if step == "bad-plan" {
 							s.PendingMAC = s.PendingMAC[:2]
@@ -221,13 +224,71 @@ func TestLocalLinkInterruptedInstall(t *testing.T) {
 			if err := writeLinkState(s); err != nil {
 				t.Fatal(err)
 			}
+			path := filepath.Join(c.StateDir, "state.json")
+			saved, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sw := &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit}
+			if step == "renamed" || step == "renamed-legacy" {
+				rename := func(ns, old, next string) {
+					t.Helper()
+					if err := inNamespace(ns, func() error {
+						link, err := netlink.LinkByName(old)
+						if err != nil {
+							return err
+						}
+						if err := netlink.LinkSetDown(link); err != nil {
+							return err
+						}
+						return netlink.LinkSetName(link, next)
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rename(c.OwnerNS, c.Transit, "moved0")
+				rename(c.GatewayNS, c.Gateway, "moved1")
+				if _, err := CheckLink(c); err == nil {
+					t.Error("check ignored renamed endpoints")
+				}
+				if err := UninstallLink(c); err == nil {
+					t.Fatal("forgot renamed endpoints")
+				}
+				if _, err := PrepareLink(c); err == nil {
+					t.Error("replaced renamed endpoints")
+				}
+				if _, err := RepairLink(c, sw); err == nil {
+					t.Error("repaired renamed endpoints")
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(saved, after) {
+					t.Fatal("lost renamed pair state")
+				}
+				rename(c.OwnerNS, "moved0", c.Transit)
+				rename(c.GatewayNS, "moved1", c.Gateway)
+			}
 			status, err := CheckLink(c)
-			if step != "owner" && step != "partial" && step != "planned" {
+			if step != "owner" && step != "partial" && step != "planned" && step != "renamed" && step != "renamed-legacy" {
 				if err == nil || UninstallLink(c) == nil {
 					t.Fatal("accepted mismatched peer")
 				}
-				if dev, err := findLink(c.OwnerNS, c.Transit); err != nil || dev == nil {
+				before, err := findLink(c.OwnerNS, c.Transit)
+				if err != nil || before == nil {
+					t.Fatal("lost partial endpoint")
+				}
+				if _, err := RepairLink(c, sw); err == nil {
+					t.Fatal("repair accepted partial pair")
+				}
+				after, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(saved, after) {
+					t.Error("repair changed partial record")
+				}
+				left, err := findLink(c.OwnerNS, c.Transit)
+				if err != nil || left == nil || left.Attrs().Index != before.Attrs().Index {
 					t.Fatal("removed original endpoint")
+				}
+				right, err := findLink(c.GatewayNS, c.Gateway)
+				if err != nil || right == nil || right.Attrs().Index != before.Attrs().ParentIndex {
+					t.Fatal("removed original peer")
 				}
 				return
 			}
@@ -244,6 +305,68 @@ func TestLocalLinkInterruptedInstall(t *testing.T) {
 			}
 			if err := UninstallLink(c); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLocalLinkNamespacePublication(t *testing.T) {
+	for _, side := range []string{"owner", "gateway"} {
+		t.Run(side, func(t *testing.T) {
+			c := testLink(t, "n")
+			s := &linkState{Config: c}
+			created, borrowed := &s.Owner, &s.Gateway
+			name, other := c.OwnerNS, c.GatewayNS
+			if side == "gateway" {
+				name, other = other, name
+				created, borrowed = borrowed, created
+			}
+			if err := ensureNamespace(other, borrowed, nil); err != nil {
+				t.Fatal(err)
+			}
+			borrowed.Created = false
+			if err := privateDirectory(c.StateDir); err != nil {
+				t.Fatal(err)
+			}
+			stop := errors.New("interrupt before publication")
+			err := ensureNamespace(name, created, func() error {
+				if !created.Created || created.Inode == 0 {
+					return errors.New("missing planned namespace identity")
+				}
+				if err := verifyNamespace("", *created); err != nil {
+					return err
+				}
+				if ns, err := linkNamespace(name); err == nil {
+					ns.Close()
+					return errors.New("published namespace before state")
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if err := writeLinkState(s); err != nil {
+					return err
+				}
+				return stop
+			})
+			if !errors.Is(err, stop) {
+				t.Fatal(err)
+			}
+			if err := UninstallLink(c); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := PrepareLink(c); err != nil {
+				t.Fatal(err)
+			}
+			if err := UninstallLink(c); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyNamespace(other, *borrowed); err != nil {
+				t.Fatal(err)
+			}
+			if ns, err := linkNamespace(name); !errors.Is(err, os.ErrNotExist) {
+				if err == nil {
+					ns.Close()
+				}
+				t.Fatalf("leaked namespace %s: %v", name, err)
 			}
 		})
 	}
