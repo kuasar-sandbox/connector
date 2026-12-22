@@ -81,18 +81,20 @@ func (b *Binding) CheckRoute(src, gateway net.IP, required int) error {
 // feedbackMTU repeats the TC lookup in the caller's namespace. A length
 // rejection alone does not identify the output interface. Confirm it with
 // a packet that fits before applying the exception to this relay.
-func (r *Relay) feedbackMTU(p relayMtuPath, ceiling int) (int, error) {
+// Only a full-length success on this output confirms recovery. A temporary
+// miss or reroute ignores the limit for this pass but keeps the path.
+func (r *Relay) feedbackMTU(p relayMtuPath, ceiling int) (mtu int, confirmedFull bool, err error) {
 	code, out, err := r.probeRoute(p, ceiling)
 	if err != nil || code != 2 {
-		return ceiling, err
+		return ceiling, code == 1 && err == nil, err
 	}
 	limit := int(binary.NativeEndian.Uint16(out[12:14]))
 	if limit >= 68 && limit < ceiling {
 		code, _, err = r.probeRoute(p, limit)
 		if code == 1 {
-			return limit, err
+			return limit, false, err
 		}
-		return ceiling, err
+		return ceiling, false, err
 	}
 	// Older kernels may leave tot_len unchanged on FRAG_NEEDED.
 	// Find the greatest accepted IPv4 length in at most 16 more probes.
@@ -101,7 +103,7 @@ func (r *Relay) feedbackMTU(p relayMtuPath, ceiling int) (int, error) {
 		mid := (lo + hi) / 2
 		code, _, err = r.probeRoute(p, mid)
 		if err != nil || code == 0 {
-			return ceiling, err
+			return ceiling, false, err
 		}
 		if code == 1 {
 			lo = mid
@@ -110,9 +112,9 @@ func (r *Relay) feedbackMTU(p relayMtuPath, ceiling int) (int, error) {
 		}
 	}
 	if lo < 68 {
-		return 0, errors.New("no usable IPv4 path MTU")
+		return 0, false, errors.New("no usable IPv4 path MTU")
 	}
-	return lo, nil
+	return lo, false, nil
 }
 
 // ForwardMTU is bounded by the failed-path cache, even under continuous
@@ -138,11 +140,11 @@ func (r *Relay) ForwardMTU(ceiling int) (int, error) {
 			return 0, err
 		}
 		probe := max(ceiling, int(length))
-		actual, err := r.feedbackMTU(key, probe)
+		actual, confirmedFull, err := r.feedbackMTU(key, probe)
 		if err != nil {
 			return 0, fmt.Errorf("recheck forwarding MTU: %w", err)
 		}
-		if actual == probe {
+		if confirmedFull {
 			stale = append(stale, key)
 		}
 		mtu = min(mtu, actual)

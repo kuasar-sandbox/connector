@@ -352,6 +352,34 @@ except TimeoutError:print('timeout')'''
         through(4,'198.19.0.1')
         reload_area(initial)
         through(5,'192.0.2.1')
+        # Pause the independent Pool while retaining Linux ownership.
+        run(*ip,'route','del','203.0.113.0/24','dev',out)
+        run(*ip,'route','del','192.0.2.0/24','dev',out)
+        paused=wait_status(lambda st:st['shared_uplinks'][key]['mtu_error'])
+        def assert_paused(st):
+            private=st['shared_uplinks'][key]['pool_interface']
+            flags=json.loads(run(*ip,'-j','link','show',private).stdout)[0]['flags']
+            check('standalone exit stays paused without isolation',
+                  st['shared_uplinks'][key]['mtu_error'] and not st['disabled_interfaces'] and 'UP' not in flags,
+                  [flags,st['shared_uplinks'][key]])
+        assert_paused(paused)
+        migrated=reload_area(moved)
+        assert_paused(migrated)
+        state=migrated['shared_uplinks'][key]
+        check('paused exit stops allocating',state['udp']==0 and state['tcp']==0,state)
+        through(6,'198.19.0.1')
+        revoked=copy.deepcopy(moved)
+        revoked['acl']=[{'action':'deny'}]
+        assert_paused(reload_area(revoked))
+        wait_status(lambda st:st['shared_uplinks'][key]['draining']==0)
+        assert_paused(reload_area(moved))
+        through(7,'198.19.0.1')
+        denied=reload_area(initial,ok=False)
+        check('paused exit rejects new allocations',denied['shared_uplinks'][key]['udp']==0,denied)
+        write_json(areafile,moved)
+        run(*ip,'route','add','192.0.2.0/24','dev',out,'src','192.0.2.1')
+        run(*ip,'route','add','203.0.113.0/24','via','192.0.2.2','dev',out)
+        wait_status(lambda st:not st['shared_uplinks'][key]['mtu_error'])
     def fragment_handoff():
         for n,(order,values,want) in enumerate([((0,1),(0xa2,3),'163'),((1,0),(0xa2,3),'163'),
                                                 ((0,1),(0xa0,2),'no'),((1,0),(0xa0,2),'no')]):
@@ -811,6 +839,18 @@ except ConnectionRefusedError:print("unreachable")''')
                 sample=call('gb','dnat',31300,'198.18.1.1',port=53,data='M'*1339)
                 state=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300)['shared_uplinks'][poolkey]
                 check('destination MTU rejection is counted independently',not sample['ok'] and state['mtu_egress_drops']>baseline and state['reload_egress_drops']==0,state)
+                # A miss is not confirmation that this path can carry a
+                # full datagram. Preserve the cached exception while the
+                # destination is unreachable and recover before new traffic.
+                policy=['ip','-n',names['eg'],'rule']
+                target=['priority','42','to','203.0.113.11/32','unreachable']
+                run(*policy,'add',*target)
+                wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)
+                run(*policy,'del',*target)
+                cached=run('ip','-n',names['eg'],'route','get','203.0.113.11').stdout
+                check('kernel exception survives temporary policy miss','mtu 1300' in cached,cached)
+                resumed=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300,timeout=4)['shared_uplinks'][poolkey]
+                check('destination exception restored before new traffic',resumed['mtu_egress_drops']==state['mtu_egress_drops'],resumed)
                 # A temporary ceiling from another policy table must not
                 # evict the destination exception before it expires.
                 other_path=['table','241','203.0.113.99/32','via','198.18.0.2','dev',gateway,'onlink','mtu',1200]
