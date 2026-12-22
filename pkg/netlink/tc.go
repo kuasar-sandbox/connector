@@ -1,6 +1,7 @@
 package netlink
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
@@ -180,13 +182,83 @@ func newClsactWithBlock(ifIndex int, blockIndex uint32) *netlink.GenericQdisc {
 	}
 }
 
-// AddClsactWithBlock adds a clsact qdisc with ingress_block to a link.
-// "file exists" errors are ignored (idempotent).
+// Query just the target qdisc. QdiscList(link) dumps every link before
+// filtering in userspace, which is costly for each individual Attach.
+func clsactIngressBlock(index int) (uint32, error) {
+	// For a targeted GET the kernel emits a notification. Request an
+	// explicit echo for our socket and an ACK even if no data is emitted.
+	req := nl.NewNetlinkRequest(unix.RTM_GETQDISC, unix.NLM_F_ECHO|unix.NLM_F_ACK)
+	base := newClsactQdisc(index).Attrs()
+	msg := &nl.TcMsg{Ifindex: int32(index), Parent: base.Parent, Handle: base.Handle}
+	req.AddData(msg)
+	replies, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWQDISC)
+	if err != nil {
+		return 0, err
+	}
+	if len(replies) != 1 || len(replies[0]) < msg.Len() {
+		return 0, fmt.Errorf("unexpected qdisc response for ifindex %d", index)
+	}
+	reply := nl.DeserializeTcMsg(replies[0])
+	if reply.Ifindex != msg.Ifindex || reply.Handle != msg.Handle {
+		return 0, fmt.Errorf("unexpected qdisc identity for ifindex %d", index)
+	}
+	attrs, err := nl.ParseRouteAttr(replies[0][msg.Len():])
+	if err != nil {
+		return 0, err
+	}
+	var kind string
+	var block uint32
+	for _, a := range attrs {
+		switch a.Attr.Type {
+		case nl.TCA_KIND:
+			kind = nl.BytesToString(a.Value)
+		case nl.TCA_INGRESS_BLOCK:
+			if len(a.Value) == 4 {
+				block = binary.NativeEndian.Uint32(a.Value)
+			}
+		}
+	}
+	if kind != "clsact" {
+		return 0, fmt.Errorf("expected clsact on ifindex %d, found %q", index, kind)
+	}
+	return block, nil
+}
+
+// CheckIngressBlock verifies the binding without modifying an existing qdisc.
+func CheckIngressBlock(index int, want uint32) error {
+	got, err := netlinkIngressBlock(index)
+	if err != nil {
+		return fmt.Errorf("check clsact on ifindex %d: %w", index, err)
+	}
+	if got != want {
+		return fmt.Errorf("clsact on ifindex %d has ingress block %d, expected %d", index, got, want)
+	}
+	return nil
+}
+
+// IngressBlockLinks returns the links bound to a particular clsact ingress block.
+func IngressBlockLinks(block uint32) (map[int]bool, error) {
+	qs, err := netlinkQdiscList(nil)
+	if err != nil {
+		return nil, err
+	}
+	bound := make(map[int]bool)
+	for _, q := range qs {
+		a := q.Attrs()
+		if q.Type() == "clsact" && a.IngressBlock != nil && *a.IngressBlock == block {
+			bound[a.LinkIndex] = true
+		}
+	}
+	return bound, nil
+}
+
+// AddClsactWithBlock reuses a clsact only if the ingress block matches.
 func AddClsactWithBlock(ifIndex int, blockIndex uint32) error {
 	if err := netlinkQdiscAdd(newClsactWithBlock(ifIndex, blockIndex)); err != nil {
-		if !errors.Is(err, syscall.EEXIST) {
-			return fmt.Errorf("failed to add clsact with block: %w", err)
+		if errors.Is(err, syscall.EEXIST) {
+			return CheckIngressBlock(ifIndex, blockIndex)
 		}
+		return fmt.Errorf("failed to add clsact with block: %w", err)
 	}
 	return nil
 }

@@ -27,6 +27,7 @@ func saveTCDeps() func() {
 	origLinkByName := netlinkLinkByName
 	origQdiscList := netlinkQdiscList
 	origQdiscAdd := netlinkQdiscAdd
+	origIngressBlock := netlinkIngressBlock
 	origQdiscDel := netlinkQdiscDel
 	origFilterList := netlinkFilterList
 	origFilterAdd := netlinkFilterAdd
@@ -36,6 +37,7 @@ func saveTCDeps() func() {
 		netlinkLinkByName = origLinkByName
 		netlinkQdiscList = origQdiscList
 		netlinkQdiscAdd = origQdiscAdd
+		netlinkIngressBlock = origIngressBlock
 		netlinkQdiscDel = origQdiscDel
 		netlinkFilterList = origFilterList
 		netlinkFilterAdd = origFilterAdd
@@ -441,12 +443,22 @@ func TestAddClsactWithBlock(t *testing.T) {
 		}
 	})
 
-	t.Run("already exists is ignored", func(t *testing.T) {
-		netlinkQdiscAdd = func(qdisc netlink.Qdisc) error {
-			return syscall.EEXIST
+	t.Run("existing qdisc must match", func(t *testing.T) {
+		netlinkQdiscAdd = func(netlink.Qdisc) error { return syscall.EEXIST }
+		for _, block := range []uint32{100, 0, 101} {
+			netlinkIngressBlock = func(index int) (uint32, error) {
+				if index != 42 {
+					t.Fatal("queried wrong link")
+				}
+				return block, nil
+			}
+			if err := AddClsactWithBlock(42, 100); (err == nil) != (block == 100) {
+				t.Errorf("block %d: %v", block, err)
+			}
 		}
-		if err := AddClsactWithBlock(42, 100); err != nil {
-			t.Errorf("expected no error for EEXIST, got: %v", err)
+		netlinkIngressBlock = func(int) (uint32, error) { return 0, syscall.EIO }
+		if !errors.Is(AddClsactWithBlock(42, 100), syscall.EIO) {
+			t.Error("ignored qdisc query failure")
 		}
 	})
 

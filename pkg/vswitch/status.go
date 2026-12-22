@@ -230,6 +230,18 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 
 		// All checks use nsIfindexMap (TC FilterList calls also happen here, in ns context)
 		portCond = checkPortDevices(portsToCheck, nsIfindexMap)
+		if meta.Shared != nil && portCond.Status == ConditionTrue && len(portsToCheck) > 0 {
+			bound, err := netlink.IngressBlockLinks(PortIngressBlockID)
+			if err != nil {
+				return fmt.Errorf("inspect port ingress blocks: %w", err)
+			}
+			for _, p := range portsToCheck {
+				if !bound[p.portIfindex] {
+					portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "IngressBlockMissing", Message: fmt.Sprintf("port %d is not bound to ingress block %d", p.slotID+1, PortIngressBlockID)}
+					break
+				}
+			}
+		}
 		if hasMgmt {
 			mgmtCond = checkMgmtDevices(mgmtIfindexes, nsIfindexMap)
 		}

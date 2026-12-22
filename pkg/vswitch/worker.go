@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
 	nl "github.com/vishvananda/netlink"
@@ -376,20 +375,20 @@ func (w *workerPorts) inspectSlot(m *Maps, id uint32, slot *SlotItem, requested 
 	return found, nil
 }
 
-func (w *workerPorts) releasePlan(ctx *switchContext) (func(int) error, error) {
+func (w *workerPorts) releasePlan(ctx *switchContext) (func(int) error, []portIfaceToDel, error) {
 	devices := make(map[int]slotDevice)
-	var pending []int
+	var pending []portIfaceToDel
 	// Verify the entire inventory before the first reservation or delete.
 	for id := uint32(0); id < w.cfg.N_ports; id++ {
 		slot := ctx.mmapSlots.GetSlot(id)
 		ports, err := w.inspectSlot(ctx.maps, id, slot, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, p := range ports {
 			devices[int(p.index)] = p
 			if p.index != slot.Ifindex {
-				pending = append(pending, int(p.index))
+				pending = append(pending, portIfaceToDel{slotID: id, ifindex: p.index})
 			}
 		}
 	}
@@ -403,21 +402,24 @@ func (w *workerPorts) releasePlan(ctx *switchContext) (func(int) error, error) {
 		}
 		return netlinkDelLinkByIndexInNs(w.ns, idx)
 	}
-	// Unpublished devices do not appear in collectPortInterfaces.
-	for _, idx := range pending {
-		if err := remove(idx); err != nil {
-			return nil, err
-		}
-		if err := ctx.maps.IfindexToSlot.Delete(uint32(idx)); err != nil && !bpf.IsKeyNotExist(err) {
-			return nil, err
-		}
-	}
-	return remove, nil
+	return remove, pending, nil
 }
 
 // SharedPort verifies the switch endpoint and its reverse entry before a
 // shared port is published, moved or opened by the TAP fd service.
 func SharedPort(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {
+	link, err := sharedEndpoint(sw, ns, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := ns.Do(func() error { return netlink.CheckIngressBlock(link.Attrs().Index, PortIngressBlockID) }); err != nil {
+		return nil, fmt.Errorf("shared port %d: %w", id+1, err)
+	}
+	return link, nil
+}
+
+// A damaged qdisc prevents publication but must not strand an owned peer.
+func sharedEndpoint(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {
 	meta, cfg := sw.Metadata(), sw.Config()
 	if meta.Shared == nil || ns == nil || id >= cfg.N_ports {
 		return nil, fmt.Errorf("invalid shared port %d", id+1)
@@ -448,8 +450,21 @@ func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS) err
 	if s.meta == nil || s.meta.Shared == nil {
 		return nil
 	}
+	// Open may predate the first veth provision. Read our own pinned
+	// generation, without mutating metadata shared by concurrent Attach calls.
+	expected := s.meta.PortNamespace
+	if expected == 0 {
+		m, err := getSwitchMetadataFn(s.maps.Metadata)
+		if err != nil {
+			return fmt.Errorf("read port namespace: %w", err)
+		}
+		if !slices.Equal(m.LinkOwner, s.meta.LinkOwner) || m.PortNetNS != s.meta.PortNetNS {
+			return fmt.Errorf("shared port owner changed")
+		}
+		expected = m.PortNamespace
+	}
 	inode, err := namespaceInode(ports)
-	if err != nil || s.meta.PortNamespace != inode {
+	if err != nil || expected != inode {
 		return fmt.Errorf("shared port namespace changed")
 	}
 	ns, err := netnsGetByName(s.meta.SwitchNetNS)
@@ -457,7 +472,7 @@ func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS) err
 		return err
 	}
 	defer ns.Close()
-	link, err := SharedPort(s, ns, id)
+	link, err := sharedEndpoint(s, ns, id)
 	if err != nil {
 		return err
 	}

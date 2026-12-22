@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
@@ -24,25 +23,27 @@ func countAllocatedSlots(mmapSlots *MmappedSlots, nPorts uint32) uint32 {
 	return count
 }
 
-// reserveFreeSlots reserves only Free slots via CAS. Returns ErrPortsInUse if a CAS
-// conflict reveals new Allocated ports (concurrent attach happened during reserve).
-func reserveFreeSlots(mmapSlots *MmappedSlots, nPorts uint32) error {
-RESERVE_FREE:
-	for {
-		for i := uint32(0); i < nPorts; i++ {
-			innerIP := mmapSlots.GetInnerIP(i)
-			if innerIP == InnerIPFree {
-				if !mmapSlots.TryReserve(i, InnerIPFree) {
-					// CAS failed — check if a concurrent attach created a new used port
-					if countAllocatedSlots(mmapSlots, nPorts) > 0 {
-						return fmt.Errorf("%w: concurrent attach detected during reserve", ErrPortsInUse)
-					}
-					continue RESERVE_FREE // CAS failed for other reason, restart
-				}
-			}
-			// Skip Allocated and already-Reserved slots
+// Attach can claim a Free slot without the control lock, even after the
+// initial count. Only a successful CAS or an existing reservation gives us
+// ownership. On a safe release conflict, put back just our reservations.
+func reserveFreeSlots(slots *MmappedSlots, nPorts uint32, force bool) error {
+	var claimed []uint32
+	for i := uint32(0); i < nPorts; i++ {
+		if slots.GetInnerIP(i) == InnerIPReserved {
+			continue
 		}
-		break
+		if slots.TryReserve(i, InnerIPFree) {
+			if !force {
+				claimed = append(claimed, i)
+			}
+			continue
+		}
+		if !force {
+			for _, id := range claimed {
+				slots.TryRelease(id, InnerIPReserved)
+			}
+			return fmt.Errorf("port %d was claimed during release: %w", i+1, ErrPortsInUse)
+		}
 	}
 	return nil
 }
@@ -63,14 +64,14 @@ RESERVE_ALL:
 	}
 }
 
-// collectPortInterfaces collects port interfaces with non-zero ifindex.
+// collectPortInterfaces collects only control-owned port interfaces.
 // It also collects unique mgmt ifindexes into mgmtSet.
 func collectPortInterfaces(mmapSlots *MmappedSlots, nPorts uint32, mgmtSet map[uint32]bool) []portIfaceToDel {
 	var portIfaces []portIfaceToDel
 	for i := uint32(0); i < nPorts; i++ {
 		slot := mmapSlots.GetSlot(i)
 
-		if slot.Ifindex != 0 {
+		if mmapSlots.GetInnerIP(i) == InnerIPReserved && slot.Ifindex != 0 {
 			portIfaces = append(portIfaces, portIfaceToDel{
 				slotID:  i,
 				ifindex: slot.Ifindex,
@@ -111,9 +112,10 @@ func deletePortInterfaces(ctx *switchContext, ifaces []portIfaceToDel, delLinkBy
 				}
 			}
 		}
-		ctx.mmapSlots.UpdateSlotFields(item.slotID, func(s *SlotItem) {
-			s.Ifindex = 0
-		})
+		// An interrupted mode change may also have an unpublished device.
+		if ctx.mmapSlots.GetSlot(item.slotID).Ifindex == item.ifindex {
+			ctx.mmapSlots.UpdateSlotFields(item.slotID, func(s *SlotItem) { s.Ifindex = 0 })
+		}
 
 		if now := time.Now(); now.Sub(lastProgressTime) >= progressInterval {
 			elapsed := now.Sub(startTime).Seconds()
@@ -189,6 +191,7 @@ func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error
 			return nil, fmt.Errorf("switch %s has %d allocated port(s): %w", switchName, used, ErrPortsInUse)
 		}
 	}
+	var pending []portIfaceToDel
 	if ctx.meta.Shared != nil && switchNs != nil {
 		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
 			return nil, err
@@ -198,40 +201,28 @@ func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error
 			return nil, err
 		}
 		defer w.close()
-		delLinkByIndex, err = w.releasePlan(ctx)
+		delLinkByIndex, pending, err = w.releasePlan(ctx)
 		if err != nil {
 			return nil, err
 		}
 	}
 	beforeDevices := countPortsWithDevices(ctx.mmapSlots, nPorts)
 
+	if err := reserveFreeSlots(ctx.mmapSlots, nPorts, opts.Force); err != nil {
+		return nil, err
+	}
 	if opts.Force {
-		// === Round 1: Free/Reserved ports ===
-		if err := reserveFreeSlots(ctx.mmapSlots, nPorts); err != nil {
-			// In force mode, ignore ErrPortsInUse from concurrent attach
-		}
-		mgmtSet := make(map[uint32]bool) // not used by ReleasePorts, but required by collectPortInterfaces
-		portIfaces := collectPortInterfaces(ctx.mmapSlots, nPorts, mgmtSet)
-		if err := deletePortInterfaces(ctx, portIfaces, delLinkByIndex); err != nil {
+		// In the first round leave allocated slots intact until taken over.
+		reserved := collectPortInterfaces(ctx.mmapSlots, nPorts, nil)
+		if err := deletePortInterfaces(ctx, reserved, delLinkByIndex); err != nil {
 			return nil, err
 		}
-
-		// === Round 2: Used (Allocated) ports ===
 		reserveAllSlots(ctx.mmapSlots, nPorts)
-		portIfaces2 := collectPortInterfaces(ctx.mmapSlots, nPorts, mgmtSet)
-		if err := deletePortInterfaces(ctx, portIfaces2, delLinkByIndex); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := reserveFreeSlots(ctx.mmapSlots, nPorts); err != nil {
-			return nil, err
-		}
-
-		mgmtSet := make(map[uint32]bool)
-		portIfaces := collectPortInterfaces(ctx.mmapSlots, nPorts, mgmtSet)
-		if err := deletePortInterfaces(ctx, portIfaces, delLinkByIndex); err != nil {
-			return nil, err
-		}
+	}
+	// All slots, including any with unpublished devices, are now Reserved.
+	ports := append(pending, collectPortInterfaces(ctx.mmapSlots, nPorts, nil)...)
+	if err := deletePortInterfaces(ctx, ports, delLinkByIndex); err != nil {
+		return nil, err
 	}
 
 	remaining := countPortsWithDevices(ctx.mmapSlots, nPorts)
@@ -293,7 +284,11 @@ func StopReleased(switchName string) error {
 			return err
 		}
 		defer w.close()
-		if _, err = w.releasePlan(ctx); err != nil {
+		remove, pending, err := w.releasePlan(ctx)
+		if err != nil {
+			return err
+		}
+		if err = deletePortInterfaces(ctx, pending, remove); err != nil {
 			return err
 		}
 	}
@@ -456,7 +451,7 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 		defer callerNs.Close()
 
 		if err := netnsMoveDevice(transitDevName, switchNs, callerNs); err != nil {
-			if !netlink.IsLinkNotExist(err) && !errors.Is(err, syscall.EEXIST) {
+			if !netlink.IsLinkNotExist(err) {
 				return fmt.Errorf("move transit device %s: %w", transitDevName, err)
 			}
 		}
