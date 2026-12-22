@@ -22,8 +22,8 @@ This will:
 - The eBPF programs will be automatically unloaded when no longer referenced
 
 By default, stop refuses to proceed if any ports are in use (Allocated).
-Free ports will be reserved to block new attaches. Drain active ports and
-retry, or use --force to override.
+Stop new admission through the owner, drain active ports and retry.
+A refused stop does not block new attaches.
 
 Use --force to force-stop including in-use ports (two-round cleanup).
 Use --force-clean to clean up a corrupted switch (e.g. after binary upgrade
@@ -59,8 +59,7 @@ func runStop(cmd *cobra.Command, args []string) error {
 
 	if vswitch.IsPortsInUse(err) {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
-		fmt.Fprintf(os.Stderr, "Free ports have been reserved (no new attach allowed).\n")
-		fmt.Fprintf(os.Stderr, "Drain active ports and retry, or use --force to override.\n")
+		fmt.Fprintln(os.Stderr, "Stop new admission through the owner, drain active ports and retry.")
 		osExit(4)
 		return nil
 	}

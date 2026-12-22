@@ -518,6 +518,9 @@ func (b *Binding) CheckTransitIngress() error {
 	if peer.Type() != "veth" || peer.Attrs().ParentIndex != b.Host.Index {
 		return errors.New("shared Transit peer changed")
 	}
+	if peer.Attrs().Flags&net.FlagUp == 0 {
+		return fmt.Errorf("shared Transit receiver %s is administratively down", b.Private.Name)
+	}
 	// bpf_redirect transmits through the host veth. Its peer enforces
 	// the receiving MTU before the decapsulation program can run.
 	if !b.Peer && peer.Attrs().MTU < ReceiveMTU {

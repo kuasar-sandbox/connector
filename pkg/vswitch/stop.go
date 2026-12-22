@@ -203,6 +203,11 @@ func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error
 		defer w.close()
 		delLinkByIndex, pending, err = w.releasePlan(ctx)
 		if err != nil {
+			// A concurrent Attach can move a peer out of the port namespace
+			// after the initial count, before we can attempt the reserve CAS.
+			if !opts.Force && countAllocatedSlots(ctx.mmapSlots, nPorts) != 0 {
+				return nil, fmt.Errorf("%w during port inventory: %w", ErrPortsInUse, err)
+			}
 			return nil, err
 		}
 	}

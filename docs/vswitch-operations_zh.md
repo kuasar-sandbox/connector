@@ -259,9 +259,9 @@ management 接口已持有这些地址。
 unpin maps,把 transit 移入 **stop 调用方的 namespace**。若要还给原 Host netns,
 须从那里执行 stop;实现并不保存并自动恢复另一个 origin namespace。
 
-不带 `--force` 时，发现已分配端口会返回退出码 **4**。初始已分配端口检查发生在
-保留 Free slot 之前，因此不能把拒绝结果或 CLI 当前的“Free ports have been
-reserved”提示当成新准入已经关闭的证据。应由 owner 停止准入，排空活动绑定，
+不带 `--force` 时，发现已分配端口会返回退出码 **4**。初始检查发生在预留空闲端口之前。
+若并发 Attach 取得端口，普通停止只撤销本次预留。停止被拒绝后仍可有新挂接。
+应由 owner 停止准入，排空活动绑定，
 检查实际状态后重试。交换机不存在时返回退出码 3。
 
 | 参数 | 说明 |
@@ -400,7 +400,7 @@ TAPFD_SOCKET=fd=3 connector-ctl vswitch open-port sw0 --port=3      # 继承 fd 
 `start --reserved` 之后)还会出现 `PortReserved`。
 
 `PortReserved` 是信息项。设备检查跳过 Reserved slot,所以即使全部端口仍 Reserved,
-`Ready` 与 `PortDevicesReady` 也可能为 True。判断可分配容量须检查
+`Ready` 与 `PortDevicesReady` 也可能为 True。共享交换机在首次预置前仍检查公共入口程序。预置和指定网关的挂接还要求私有 Transit 接收端的管理状态为 UP。判断可分配容量须检查
 `ports_available`/`ports_reserved` 或目标 slot;不能只凭 `status --ready`。
 见 [status 实现](../pkg/vswitch/status.go)。
 

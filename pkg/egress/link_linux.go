@@ -86,19 +86,74 @@ func containsPath(parent, path string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+// Resolve the existing parent even when the last several components
+// do not exist yet. Keep the configured spelling for durable ownership.
+func plannedDirectory(path string) (string, error) {
+	if strings.Contains(path+"/", "/../") {
+		return "", fmt.Errorf("ambiguous directory %s", path)
+	}
+	base := filepath.Clean(path)
+	var suffix string
+	for {
+		_, err := os.Lstat(base)
+		if err == nil {
+			if suffix == "" {
+				if err := checkPrivateDirectory(base); err != nil {
+					return "", err
+				}
+			}
+			resolved, err := filepath.EvalSymlinks(base)
+			if err != nil {
+				return "", err
+			}
+			parent, err := os.Stat(resolved)
+			if err != nil {
+				return "", err
+			}
+			if !parent.IsDir() {
+				return "", fmt.Errorf("directory parent %s is not a directory", base)
+			}
+			return filepath.Join(resolved, suffix), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || base == "/" {
+			return "", err
+		}
+		suffix = filepath.Join(filepath.Base(base), suffix)
+		base = filepath.Dir(base)
+	}
+}
+
 // ValidateForPrepare rejects conflicts before creating a directory or a
 // namespace. Keep reading older records for check, stop and uninstall.
 func (c *LinkConfig) ValidateForPrepare() error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	state, err := plannedDirectory(c.StateDir)
+	if err != nil {
+		return err
+	}
+	runtimeDir, err := plannedDirectory(c.GatewayRuntimeDir)
+	if err != nil {
+		return err
+	}
 	for _, set := range []struct {
 		dir, other string
 		files      []string
 	}{
-		{c.StateDir, c.GatewayRuntimeDir, []string{"lock", "state.json"}},
-		{c.GatewayRuntimeDir, c.StateDir, []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}},
+		{state, runtimeDir, []string{"lock", "state.json"}},
+		{runtimeDir, state, []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}},
 	} {
+		for _, ns := range []string{c.OwnerNS, c.GatewayNS, c.SwitchNS} {
+			if ns == "" {
+				continue
+			}
+			for _, root := range []string{"/run/netns", "/var/run/netns"} {
+				if set.dir == root || containsPath(filepath.Join(root, ns), set.dir) {
+					return fmt.Errorf("local link directory %s conflicts with namespace %s", set.dir, ns)
+				}
+			}
+		}
 		for _, name := range set.files {
 			path := filepath.Join(set.dir, name)
 			if containsPath(path, set.other) {
@@ -672,9 +727,13 @@ func stoppedGateway(c LinkConfig) (*os.File, error) {
 	// owner.lock. Only uninstall reaches this case, with matching state
 	// and the link lock held. Lock the existing directory itself. Never
 	// replace the directory, tolerate an unrelated one or skip flock.
-	if errors.Is(err, syscall.EISDIR) && containsPath(path, c.StateDir) {
-		resolved, e := filepath.EvalSymlinks(c.StateDir)
-		if e != nil || resolved != filepath.Clean(c.StateDir) || strings.Contains(c.StateDir+"/", "/../") {
+	if errors.Is(err, syscall.EISDIR) {
+		state, e := plannedDirectory(c.StateDir)
+		if e != nil {
+			return nil, e
+		}
+		gateway, e := plannedDirectory(c.GatewayRuntimeDir)
+		if e != nil || !containsPath(filepath.Join(gateway, "owner.lock"), state) {
 			return nil, errors.New("ambiguous legacy owner.lock directory")
 		}
 		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
