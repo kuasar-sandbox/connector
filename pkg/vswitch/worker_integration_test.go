@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf"
+	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
 	nl "github.com/vishvananda/netlink"
 )
@@ -76,6 +78,15 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		must(err)
 		indices[i] = sw.MmapSlots().GetSlot(uint32(i)).Ifindex
 	}
+	ready := func(want bool) {
+		t.Helper()
+		st, err := Status(cfg.Name)
+		must(err)
+		if st.IsReady() != want {
+			t.Fatalf("ready want %v: %+v", want, st.Conditions)
+		}
+	}
+	ready(true)
 	_, err := sw.Reserve(ReserveOptions{Port: 1})
 	must(err)
 	list := netlinkLinkList
@@ -110,11 +121,66 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 	attach.AdminDown = true
 	_, err = sw.Attach(attach)
 	must(err)
+	// Exercise both immediate and deferred admission against the same
+	// damaged switch, without relying on a cached status result.
+	reject := func() {
+		t.Helper()
+		ready(false)
+		if _, err := sw.Attach(AttachOptions{Port: 2, InnerIP: net.ParseIP("10.1.0.2")}); err == nil || sw.MmapSlots().GetInnerIP(1) != InnerIPFree {
+			t.Fatal("attached through damaged ingress")
+		}
+		if sw.SetPortUp(PortUpOptions{Port: 3, InnerIP: attach.InnerIP}) == nil || sw.MmapSlots().GetSlot(2).Flags != 0 {
+			t.Fatal("published through damaged ingress")
+		}
+	}
+	for _, dev := range []string{"sw-t2", "sw-t3"} {
+		run("ip", "-n", "plane", "link", "set", dev, "down")
+	}
+	reject()
+	for _, dev := range []string{"sw-t2", "sw-t3"} {
+		run("ip", "-n", "plane", "link", "set", dev, "up")
+	}
+	ready(true)
 	run("tc", "-n", "plane", "qdisc", "del", "dev", "sw-t3", "clsact")
 	if sw.SetPortUp(PortUpOptions{Port: 3, InnerIP: attach.InnerIP}) == nil || sw.MmapSlots().GetSlot(2).Flags != 0 {
 		t.Fatal("published a deferred port after loss of its ingress block")
 	}
 	must(sw.Detach(DetachOptions{Port: 3}))
+	must(Stop(cfg.Name, StopOptions{}))
+
+	sw = start()
+	_, err = ProvisionPorts(cfg.Name, ProvisionOptions{Mode: PortKindTap})
+	must(err)
+	_, err = sw.Reserve(ReserveOptions{Port: 1})
+	must(err)
+	_, err = sw.Attach(attach)
+	must(err)
+	ready(true)
+	ns, err := netnsGetByName("plane")
+	must(err)
+	defer ns.Close()
+	run("tc", "-n", "plane", "filter", "del", "block", "100")
+	reject()
+	if _, err := ProvisionPorts(cfg.Name, ProvisionOptions{Port: 1, Mode: PortKindTap}); err == nil {
+		t.Fatal("provisioned with empty ingress block")
+	}
+	// Another real classifier, even at the right priority, cannot stand
+	// in for the port ingress program. Cleanup must leave it untouched.
+	other, err := ebpf.NewProgramFromID(ebpf.ProgramID(sw.Metadata().Shared.TransitIngress))
+	must(err)
+	defer other.Close()
+	must(ns.Do(func() error { return netlink.AddBlockFilter(PortIngressBlockID, other) }))
+	reject()
+	if _, err := ProvisionPorts(cfg.Name, ProvisionOptions{Port: 1, Mode: PortKindTap}); err == nil {
+		t.Fatal("provisioned with unrelated classifier")
+	}
+	must(sw.Detach(DetachOptions{Port: 3}))
+	must(ns.Do(func() error {
+		if !netlink.HasBlockFilter(PortIngressBlockID) {
+			return errors.New("removed unrelated classifier during return")
+		}
+		return nil
+	}))
 	must(Stop(cfg.Name, StopOptions{}))
 
 	attach.AdminDown = false
@@ -128,8 +194,33 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 			_, err := sw.Reserve(ReserveOptions{Port: 1})
 			must(err)
 		}
+		// Fail immediately after creating the owned endpoints, before
+		// setting IFF_UP on the switch end. A retry must reuse this index.
+		create := netlinkCreateVethPairs
+		var index uint32
+		interrupted := errors.New("interrupted before link up")
+		netlinkCreateVethPairs = func(specs []netlink.VethSpec) error {
+			spec := specs[0]
+			attrs := nl.NewLinkAttrs()
+			attrs.Name, attrs.Group, attrs.HardwareAddr = spec.Name, spec.Group, spec.MACAddr
+			link := &nl.Veth{LinkAttrs: attrs, PeerName: spec.PeerName, PeerNamespace: nl.NsFd(spec.PeerNsFd), PeerHardwareAddr: spec.PeerMACAddr}
+			if err := nl.LinkAdd(link); err != nil {
+				return err
+			}
+			index = uint32(link.Index)
+			return interrupted
+		}
+		_, err := ProvisionPorts(cfg.Name, ProvisionOptions{Mode: PortKindVeth, Port: 1})
+		netlinkCreateVethPairs = create
+		if !errors.Is(err, interrupted) || index == 0 || sw.MmapSlots().GetInnerIP(0) != InnerIPReserved {
+			t.Fatalf("unexpected interrupted provision: %v, index=%d", err, index)
+		}
 		provision(PortKindVeth)
-		_, err := sw.Attach(attach)
+		if got := sw.MmapSlots().GetSlot(0).Ifindex; got != index {
+			t.Fatalf("retry replaced port %d with %d", index, got)
+		}
+		ready(true)
+		_, err = sw.Attach(attach)
 		must(err)
 		run("ip", "-n", "guest", "link", "show", "sw-p1")
 		must(sw.Detach(ret))
@@ -152,11 +243,22 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		}
 		run("ip", "-n", "guest", "link", "show", "sw-p1")
 		run("ip", "-n", "ports", "link", "del", "sw-p1")
+		m := sw.Maps().IfindexToSlot
+		must(m.Update(index, uint32(1), ebpf.UpdateExist))
+		if sw.Detach(ret) == nil {
+			t.Fatal("returned peer despite a conflicting reverse entry")
+		}
+		run("ip", "-n", "guest", "link", "show", "sw-p1")
+		must(m.Delete(index))
+		run("ip", "-n", "plane", "link", "set", "sw-n1", "down")
 		must(sw.Detach(ret))
+		run("ip", "-n", "ports", "link", "show", "sw-p1")
 		if sw.MmapSlots().GetInnerIP(0) != InnerIPReserved {
 			t.Fatal("returned peer reopened the port")
 		}
 		provision(PortKindVeth)
+		must(requireReverseSlot(m, index, 0))
+		ready(true)
 		must(Stop(cfg.Name, StopOptions{}))
 	}
 }

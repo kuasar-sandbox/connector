@@ -229,7 +229,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 		}
 
 		// All checks use nsIfindexMap (TC FilterList calls also happen here, in ns context)
-		portCond = checkPortDevices(portsToCheck, nsIfindexMap)
+		portCond = meta.checkPortDevices(portsToCheck, nsIfindexMap)
 		if meta.Shared != nil && portCond.Status == ConditionTrue && len(portsToCheck) > 0 {
 			bound, err := netlink.IngressBlockLinks(PortIngressBlockID)
 			if err != nil {
@@ -321,13 +321,12 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 
 // checkPortDevices checks port devices by ifindex from slot data.
 // Uses nsIfindexMap for existence/state checks and shared block filter for TC check.
-func checkPortDevices(portsToCheck []portCheck, nsIfindexMap map[int]netlink.Link) Condition {
+func (m *SwitchMetadata) checkPortDevices(portsToCheck []portCheck, nsIfindexMap map[int]netlink.Link) Condition {
 	if len(portsToCheck) == 0 {
 		return Condition{Type: ConditionPortDevicesReady, Status: ConditionTrue, Message: "0 ports to check (all reserved)"}
 	}
 
 	var missingDevices, downDevices []string
-	upCount := 0
 
 	for _, pc := range portsToCheck {
 		if pc.portIfindex == 0 {
@@ -343,7 +342,6 @@ func checkPortDevices(portsToCheck []portCheck, nsIfindexMap map[int]netlink.Lin
 			downDevices = append(downDevices, link.Attrs().Name)
 			continue
 		}
-		upCount++
 	}
 
 	total := len(portsToCheck)
@@ -365,12 +363,12 @@ func checkPortDevices(portsToCheck []portCheck, nsIfindexMap map[int]netlink.Lin
 	}
 
 	// Check shared block filter (1 FilterList instead of N per-port checks)
-	if upCount > 0 && !netlinkHasBlockFilter(PortIngressBlockID) {
+	if err := m.checkPortFilter(); err != nil {
 		return Condition{
 			Type:    ConditionPortDevicesReady,
 			Status:  ConditionFalse,
 			Reason:  "TCFilterMissing",
-			Message: "shared ingress block filter missing",
+			Message: err.Error(),
 		}
 	}
 

@@ -262,7 +262,7 @@ func TestCheckPortDevicesAllReady(t *testing.T) {
 	}
 
 	portsToCheck, _, _ := buildPortsToCheck(4, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Type != ConditionPortDevicesReady {
 		t.Errorf("Type = %q, want %q", cond.Type, ConditionPortDevicesReady)
@@ -294,7 +294,7 @@ func TestCheckPortDevicesMissing(t *testing.T) {
 	mmapSlots.GetSlot(3).Ifindex = 998 // non-existent
 
 	portsToCheck, _, _ := buildPortsToCheck(4, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Status != ConditionFalse {
 		t.Errorf("Status = %q, want %q", cond.Status, ConditionFalse)
@@ -326,7 +326,7 @@ func TestCheckPortDevicesDown(t *testing.T) {
 	}
 
 	portsToCheck, _, _ := buildPortsToCheck(4, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Status != ConditionFalse {
 		t.Errorf("Status = %q, want %q", cond.Status, ConditionFalse)
@@ -362,7 +362,7 @@ func TestCheckPortDevicesMissingBlockFilter(t *testing.T) {
 	}
 
 	portsToCheck, _, _ := buildPortsToCheck(4, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Status != ConditionFalse {
 		t.Errorf("Status = %q, want %q", cond.Status, ConditionFalse)
@@ -395,7 +395,7 @@ func TestCheckPortDevicesPriorityOrder(t *testing.T) {
 	mmapSlots.GetSlot(3).Ifindex = uint32(state.getIfindex("sw-n4"))
 
 	portsToCheck, _, _ := buildPortsToCheck(4, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Reason != "DevicesMissing" {
 		t.Errorf("Reason = %q, want 'DevicesMissing' (should have priority)", cond.Reason)
@@ -826,7 +826,7 @@ func TestCheckPortDevicesSkipsReserved(t *testing.T) {
 	}
 
 	portsToCheck, _, _ := buildPortsToCheck(8, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Status != ConditionTrue {
 		t.Errorf("Status = %q, want %q (reserved ports should be skipped)", cond.Status, ConditionTrue)
@@ -847,7 +847,7 @@ func TestCheckPortDevicesAllReserved(t *testing.T) {
 	}
 
 	portsToCheck, _, _ := buildPortsToCheck(4, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Status != ConditionTrue {
 		t.Errorf("Status = %q, want %q (all reserved = nothing to check)", cond.Status, ConditionTrue)
@@ -875,7 +875,7 @@ func TestCheckPortDevicesReservedWithMissing(t *testing.T) {
 	mmapSlots.TryReserve(3, InnerIPFree) // slot 3 (port 4) reserved
 
 	portsToCheck, _, _ := buildPortsToCheck(4, mmapSlots)
-	cond := checkPortDevices(portsToCheck, state.buildNsIfindexMap())
+	cond := (&SwitchMetadata{}).checkPortDevices(portsToCheck, state.buildNsIfindexMap())
 
 	if cond.Status != ConditionFalse {
 		t.Errorf("Status = %q, want %q (port 2 missing)", cond.Status, ConditionFalse)

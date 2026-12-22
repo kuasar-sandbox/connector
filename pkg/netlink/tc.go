@@ -279,6 +279,27 @@ func AddBlockFilter(blockIndex uint32, prog *ebpf.Program) error {
 	return netlinkFilterAdd(filter)
 }
 
+// CheckBlockProgram verifies the classifier installed by AddBlockFilter on
+// this block. A different program or a different attachment cannot substitute.
+func CheckBlockProgram(blockIndex uint32, id int) error {
+	if id <= 0 {
+		return fmt.Errorf("missing ingress program ID for block %d", blockIndex)
+	}
+	block := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: TCM_IFINDEX_MAGIC_BLOCK}}
+	filters, err := netlinkFilterList(block, blockIndex)
+	if err != nil {
+		return fmt.Errorf("list filters on block %d: %w", blockIndex, err)
+	}
+	for _, f := range filters {
+		p, ok := f.(*netlink.BpfFilter)
+		if ok && p.Id == id && p.Priority == TCFilterPriority && p.Protocol == unix.ETH_P_ALL &&
+			p.DirectAction && (p.Chain == nil || *p.Chain == 0) {
+			return nil
+		}
+	}
+	return fmt.Errorf("ingress program %d not attached to block %d as expected", id, blockIndex)
+}
+
 // HasBlockFilter checks if a BPF filter exists on a shared TC block.
 func HasBlockFilter(blockIndex uint32) bool {
 	dummyLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: TCM_IFINDEX_MAGIC_BLOCK}}

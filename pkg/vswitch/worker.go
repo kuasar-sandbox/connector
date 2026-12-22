@@ -312,15 +312,47 @@ func (w *workerPorts) find(id uint32, kind PortKind, idx uint32, requested bool)
 	return l, nil
 }
 
-func (w *workerPorts) recheck(id uint32, kind PortKind, idx int) error {
+func (w *workerPorts) verifiedPort(id uint32, kind PortKind, idx int) (nl.Link, error) {
 	l, err := netns.GetLinkInNs(w.ns, workerPortName(w.name, id, kind))
 	if err != nil {
-		return fmt.Errorf("verify shared port %d: %w", id+1, err)
+		return nil, fmt.Errorf("verify shared port %d: %w", id+1, err)
 	}
 	if l.Attrs().Index != idx {
-		return fmt.Errorf("shared port %d index changed", id+1)
+		return nil, fmt.Errorf("shared port %d index changed", id+1)
 	}
-	return w.verify(l, id, kind)
+	return l, w.verify(l, id, kind)
+}
+
+func (w *workerPorts) recheck(id uint32, kind PortKind, idx int) error {
+	_, err := w.verifiedPort(id, kind, idx)
+	return err
+}
+
+func checkPortUp(id uint32, l nl.Link) error {
+	if l.Attrs().Flags&net.FlagUp == 0 {
+		return fmt.Errorf("shared port %d is administratively down", id+1)
+	}
+	return nil
+}
+
+// A prior LinkAdd may have succeeded without the subsequent LinkSetUp.
+// Only repair Reserved ports after verifying both ends. Carrier may be
+// absent until a guest opens its TAP or configures its veth.
+func (w *workerPorts) ensurePortUp(id uint32, kind PortKind, idx int) error {
+	l, err := w.verifiedPort(id, kind, idx)
+	if err != nil {
+		return err
+	}
+	if l.Attrs().Flags&net.FlagUp == 0 {
+		if err := w.ns.Do(func() error { return nl.LinkSetUp(l) }); err != nil {
+			return fmt.Errorf("bring up shared port %d: %w", id+1, err)
+		}
+		l, err = w.verifiedPort(id, kind, idx)
+		if err != nil {
+			return err
+		}
+	}
+	return checkPortUp(id, l)
 }
 
 type slotDevice struct {
@@ -405,21 +437,41 @@ func (w *workerPorts) releasePlan(ctx *switchContext) (func(int) error, []portIf
 	return remove, pending, nil
 }
 
+// Check the block once per inventory or provision batch, and once for the
+// selected port at admission. Neither return nor teardown requires a live filter.
+func (m *SwitchMetadata) checkPortFilter() error {
+	if m.Shared != nil {
+		return netlink.CheckBlockProgram(PortIngressBlockID, m.IngressNX)
+	}
+	if !netlinkHasBlockFilter(PortIngressBlockID) {
+		return fmt.Errorf("shared ingress block filter missing")
+	}
+	return nil
+}
+
 // SharedPort verifies the switch endpoint and its reverse entry before a
 // shared port is published, moved or opened by the TAP fd service.
 func SharedPort(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {
-	link, err := sharedEndpoint(sw, ns, id)
+	link, err := sharedEndpoint(sw, ns, id, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := ns.Do(func() error { return netlink.CheckIngressBlock(link.Attrs().Index, PortIngressBlockID) }); err != nil {
+	if err := checkPortUp(id, link); err != nil {
+		return nil, err
+	}
+	if err := ns.Do(func() error {
+		if err := netlink.CheckIngressBlock(link.Attrs().Index, PortIngressBlockID); err != nil {
+			return err
+		}
+		return sw.Metadata().checkPortFilter()
+	}); err != nil {
 		return nil, fmt.Errorf("shared port %d: %w", id+1, err)
 	}
 	return link, nil
 }
 
 // A damaged qdisc prevents publication but must not strand an owned peer.
-func sharedEndpoint(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {
+func sharedEndpoint(sw Interface, ns *netns.NetNS, id uint32, returning bool) (nl.Link, error) {
 	meta, cfg := sw.Metadata(), sw.Config()
 	if meta.Shared == nil || ns == nil || id >= cfg.N_ports {
 		return nil, fmt.Errorf("invalid shared port %d", id+1)
@@ -429,7 +481,13 @@ func sharedEndpoint(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {
 	}
 	slot := sw.MmapSlots().GetSlot(id)
 	idx := atomic.LoadUint32(&slot.Ifindex)
-	if err := requireReverseSlot(sw.Maps().IfindexToSlot, idx, id); err != nil {
+	// Only a locked, explicit return of a Reserved port can tolerate a
+	// missing entry. Conflicts and lookup errors are never recoverable here.
+	if returning {
+		if _, err := reverseSlot(sw.Maps().IfindexToSlot, idx, id); err != nil {
+			return nil, err
+		}
+	} else if err := requireReverseSlot(sw.Maps().IfindexToSlot, idx, id); err != nil {
 		return nil, err
 	}
 	kind := SlotPortKind(slot)
@@ -446,7 +504,7 @@ func sharedEndpoint(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {
 	return link, nil
 }
 
-func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS) error {
+func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS, returning bool) error {
 	if s.meta == nil || s.meta.Shared == nil {
 		return nil
 	}
@@ -472,7 +530,7 @@ func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS) err
 		return err
 	}
 	defer ns.Close()
-	link, err := sharedEndpoint(s, ns, id)
+	link, err := sharedEndpoint(s, ns, id, returning)
 	if err != nil {
 		return err
 	}

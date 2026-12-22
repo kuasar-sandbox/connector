@@ -211,7 +211,7 @@ GENEVE 内层同时识别 IPv4 与 IPv6(管理平面与 `slot.inner_ip` 为 IPv4
 使用算术或固定 locator 布局,不需要通用 slot-index hash/TLV 搜索;管理服务转换
 仍有独立 hash lookup。
 
-Stats 在现有 pin 目录 control flock 上取得非阻塞共享锁,并在计数读取前后核验当前 pinned slots map ID,因此绕过 flock 的 force cleanup 也会使本次读取失败. 支持新能力的 Attach/Detach 不参与这把锁;Stats 用两次受内核锁保护的计数代次读取包围原子身份读取,发生变化或准备未完成时返回不可用;管理命令保留自己的排他锁. 控制操作占用、map 被替换、清零未确认或 map 读取失败时,整个请求批次返回错误. 多个共享读取可以并发. 显式查询 Free/Reserved 端口返回 `ErrPortNotAttached`;省略端口列表时仅选择 Allocated 槽. 确认清零后的 0 是有效观测;清零失败仍允许 attach 成功,但在后续成功 attach 前返回 `ErrStatsUnavailable`. 不新增第二份归属表.
+Stats 在现有 pin 目录 control flock 上取得非阻塞共享锁,并在计数读取前后核验当前 pinned slots map ID,因此绕过 flock 的 force cleanup 也会使本次读取失败. 常规 Attach/Detach 不参与这把锁;Stats 用两次受内核锁保护的计数代次读取包围原子身份读取,发生变化或准备未完成时返回不可用;管理命令保留自己的排他锁. 控制操作占用、map 被替换、清零未确认或 map 读取失败时,整个请求批次返回错误. 多个共享读取可以并发. 显式查询 Free/Reserved 端口返回 `ErrPortNotAttached`;省略端口列表时仅选择 Allocated 槽. 确认清零后的 0 是有效观测;清零失败仍允许 attach 成功,但在后续成功 attach 前返回 `ErrStatsUnavailable`. 不新增第二份归属表.
 
 slot 仍为 108 字节,mmap stride 仍为 112 字节. 只有赢得 owner CAS 的 Attach 才清 `stats_ready`;在尝试当前计数实例 reset 并完成其它准备前，slot 一直保持 dataplane-down。 `stats` 为每槽一个 80 字节 ARRAY value,包含 `bpf_spin_lock` 和内部 64-bit 计数代次. TC 在读取 attachment 字段前取得代次,更新计数时在同一内核锁内验证代次. Attach 在发布 `PORT_F_UP` 前尝试通过 `BPF_F_LOCK` 清零并推进代次；重置成功后，此前已经执行的旧包不能把旧值写回新计数。重置失败使 Stats 不可用，但不阻止普通 Attach 发布 up。 查询要求 up 且 stats-ready,并使用 `BPF_F_LOCK` 保证每对包数/字节数的一致读取. 代次耗尽或重置失败仅使统计不可用,不改变 Attach 的成功条件.
 
@@ -391,7 +391,7 @@ generation 与当前 slot 不匹配的带标签回包；无标签旧回包保持
 并发 attach 下,BPF map 的 Lookup + Update 是两次 syscall,经典 TOCTOU:两个进程同时
 读到 slot 空闲,后写者覆盖先写者。解决:`slots` map 启用 `BPF_F_MMAPABLE`,用户态把
 整个 array mmap 进进程,对 inner_ip 做 atomic.CompareAndSwapUint32。原子 claim
-及完整 Attach/Detach 路径均不持有全局 flock;管理命令之间的协调独立处理([控制操作并发](#控制操作并发))。
+及常规 Attach/Detach 路径均不持有全局 flock;管理命令之间的协调独立处理([控制操作并发](#控制操作并发))。
 
 | inner_ip | 状态 | 含义 |
 |---|---|---|
@@ -422,13 +422,14 @@ stateDiagram-v2
 
 ### 控制操作并发
 
-attachment 全局锁是非预期引入的实现缺陷,不是可选优化。**Attach/Detach 不保留任何全局 EX 或 SH 执行分支**。缺少新数据面能力的旧实例在修改状态前报错,必须通过管理流程重建。单个 slot 的归属仍由 CAS 判定,管理 EX 锁不阻塞正常发放/释放路径。
+**常规 Attach/Detach 不获取全局 flock**。缺少新数据面能力的旧实例在修改状态前报错,必须通过管理流程重建。单个 slot 的归属仍由 CAS 判定,管理 EX 锁不阻塞正常发放/释放路径。
 
 | 操作 | flock | 所有权边界 |
 |---|---|---|
 | Start / StartReserved / Stop / ReleasePorts | 管理操作之间排他 | 先 reserve 端口,再做全局处理 |
 | ProvisionPorts | 管理操作之间排他 | 完成 Reserved 端口准备后,最后发布 Free |
-| 支持新能力的 Attach / Detach | 无 | Attach 先 CAS 获取;Detach 最后 CAS 释放 |
+| 常规 Attach / Detach | 无 | Attach 先 CAS 获取;Detach 最后 CAS 释放 |
+| 对 Reserved 共享 veth 显式执行 `Detach --from-netns` | 管理排他锁 | 核验两端后归还，保留 Reserved。仅该分支允许反向映射缺失，由下次预置补齐。冲突时拒绝移动。 |
 | Reserve / Reserve --force | 沿用管理排他锁 | 先 CAS 到 Reserved,成功后再清理 |
 | 缺少新能力的旧 switch,无论是否有 `geneve_opts` | Attach/Detach 直接拒绝,不加锁、不改状态 | 先通过管理流程重建;仍可查询和执行管理清理 |
 
@@ -536,7 +537,7 @@ provision(`ifindex != 0`)、已 attach(inner IP 为真实 IP,故 `ip` 字段总�
 - 即使没有来宾，`status --ready` 也会检查借入主口的载波。短暂断链期间保留 UDP 租约和已有 Slot。`bpf_redirect` 兼容路径还要求交换机内私有接收端的 MTU 为 65535。若启动在激活阶段中断，保留原命名空间，确认没有来宾后再用 `stop --force` 回收已记录的设备对。释放端口和最终清理均先核验调用方和实际打开的交换机命名空间。名称复用时保留记录，恢复原句柄后重试。首份记录标识块锚点和管理链路，即使只预留端口也能回收。Attach 和 SetPortUp 在发布带 Transit 网关的端口前复查接收程序及兼容路径的 MTU。
 - 共享 Worker 按交换机代次为持久 TAP 设置别名，为 veth 的交换机端设置 MAC，来宾 MAC 保持不变。复用和删除前核验设备身份及 veth 对端。已移入来宾空间的对端请先用 `detach --from-netns` 归还。名称、索引、标记、组、对端或管理口及锚点身份冲突时，先恢复原设备，或移除已确认无关的占用设备，再重试。`--force` 也会执行核验。若旧版共享交换机缺少端口标记，升级前请用原版本排空和停止。
 - 预置时先核对接口索引到 Slot 的反向映射，再发布端口。中断后可对仍处于 Reserved 的端口重试预置，缺失的映射会补齐，指向其他 Slot 的映射会保留并报错。已发布端口的映射缺失或冲突时，就绪检查失败。
-- 就绪、预置与挂接会核对共享端口实际绑定的 TC 入口块。若现有 qdisc 冲突，先恢复正确绑定再重试。普通回收发现仍有在途挂接占用端口时，返回 `ErrPortsInUse` 并保留设备。停止前应等待在途操作完成。
+- 就绪与准入会核对共享端口交换机端的管理状态 UP、TC 入口块和记录的 IngressNX 程序，无需已有载波。重试预置可拉起归属已核实的 Reserved 端口。没有记录程序 ID 的旧共享交换机需排空并重建后再接收新挂接。若现有 qdisc 冲突，先恢复正确绑定再重试。普通回收发现仍有在途挂接占用端口时，返回 `ErrPortsInUse` 并保留设备。停止前应等待在途操作完成。
 - 若强制预留在 veth 对端已移动后接管了端口，可用 `detach --from-netns` 将核验通过的对端归还原端口命名空间。端口保持 Reserved，重新预置后才可使用。归还位置存在同名设备时应先解决冲突。
 - 接收端独占 `geneve_port_base + slot_id` 或固定的 UDP 6081。为每个主口地址和端口预留 socket 和文件描述符，避免与同址 NAT 共用端口。启动期间还需为跨进程交接预留文件描述符，每台交换机另需一个描述符用于确认释放。即使 TAP 已改名，Stop 仍会等待 UDP 端口及分片归属释放。持有进程 `connector-uplink-guardian` 与交换机同寿命，服务管理器须保留它。持有者退出后端口可归还 Linux，旧 TC 规则失效。状态显示不可用时先排空并 stop，再重建交换机。升级或降级经过共享模式时也应先用创建版本 stop。
 - 需要 TC、BPF socket local storage、`redirect_neigh`、veth、`/dev/net/tun` 和私有 veth 的 IPv4 转发开关写权限。只在这个私有设备上启用转发以检查出站路由。跨命名空间优先使用 `redirect_peer`，内核明确缺少该 helper 时使用普通重定向。保留主口已有 TC 规则，未归属流量继续后续分类。已有规则若提前终止处理，须先协调优先级。
@@ -609,7 +610,7 @@ Connector 是 MicroVM 外的纵深防御层,VMM 仍是 Guest 的主要隔离边�
 | T3 | 非预期 GENEVE 回程来源 | 校验 gateway 源 IP、locator、VNI;IP/VNI 匹配不是密码学认证,仍需信任 underlay/gateway。 |
 | T4 | ARP 广播穿越本地端口 | port ARP request 被交换机消费并回复本端口,不桥接给其他 sandbox。 |
 | T5 | 控制进程崩溃导致转发停止 | TC 引用、pins 和完整内核网络资源超越进程生存;serve 可重新 Open([资源生命周期与崩溃恢复](#资源生命周期与崩溃恢复))。 |
-| T6 | 并发 attach 重复分配 | mmap CAS 决定 owner；管理操作使用独立的 flock，支持当前 ABI 的 Attach/Detach 不取得该锁。 |
+| T6 | 并发 attach 重复分配 | mmap CAS 决定 owner；管理操作使用独立的 flock，常规 Attach/Detach 不取得该锁。 |
 
 ### 隔离不变量
 

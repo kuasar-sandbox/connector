@@ -174,7 +174,7 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 		}
 		defer toNs.Close()
 
-		if err := s.checkPortMove(slotID, portNs, portNs); err != nil {
+		if err := s.checkPortMove(slotID, portNs, portNs, false); err != nil {
 			rollbackClaim()
 			return nil, err
 		}
@@ -429,7 +429,7 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 		_, alreadyInPortNs := netnsGetLinkInNs(portNs, portName)
 
 		if alreadyInPortNs == nil {
-			if err := s.checkPortMove(slotID, portNs, portNs); err != nil {
+			if err := s.checkPortMove(slotID, portNs, portNs, returning); err != nil {
 				return err
 			}
 		} else {
@@ -444,7 +444,7 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 			}
 			defer fromNs.Close()
 
-			if err := s.checkPortMove(slotID, portNs, fromNs); err != nil {
+			if err := s.checkPortMove(slotID, portNs, fromNs, returning); err != nil {
 				return err
 			}
 			if err := netnsMoveDevice(portName, fromNs, portNs); err != nil {
