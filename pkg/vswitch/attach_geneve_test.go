@@ -452,6 +452,79 @@ func TestAttachPublishesDataplaneUpLast(t *testing.T) {
 	}
 }
 
+func TestAttachRequiresAvailableTap(t *testing.T) {
+	defer resetDeps()
+	writeGeneveOptsFn = func(BPFMap, uint32, *GeneveOptsValue) error { return nil }
+	for _, tap := range []uint32{0, 1} {
+		s, slots := newGeneveAttachTestContext(&SwitchConfig{N_ports: 2}, true)
+		veth := 1 - tap
+		slots.UpdateSlotFields(veth, func(item *SlotItem) {
+			item.Mode = uint8(PortKindVeth)
+			item.Generation = 42
+			item.TransitGeneveVni = 77
+		})
+		slots.UpdateSlotFields(tap, func(item *SlotItem) { item.Mode = uint8(PortKindTap); item.Ifindex = 5 })
+		saved := *slots.GetSlot(veth)
+		req := AttachOptions{InnerIP: net.ParseIP("10.0.0.2"), RequireTap: true, SkipDevice: true}
+		for range 100 {
+			out, err := s.Attach(req)
+			if err != nil || out.Port != tap+1 {
+				t.Fatalf("auto TAP slot %d: %+v %v", tap, out, err)
+			}
+			if _, err = s.Attach(req); !errors.Is(err, ErrTapRequired) {
+				t.Fatalf("only veth remains free: %v", err)
+			}
+			if !slots.TryRelease(tap, slots.GetInnerIP(tap)) {
+				t.Fatal("release tap")
+			}
+		}
+		req.Port = int(veth + 1)
+		if _, err := s.Attach(req); !errors.Is(err, ErrTapRequired) {
+			t.Fatalf("explicit veth: %v", err)
+		}
+		if saved != *slots.GetSlot(veth) {
+			t.Fatal("unselected veth fields changed")
+		}
+		req.RequireTap = false
+		if _, err := s.Attach(req); err != nil {
+			t.Fatal(err)
+		}
+		req.RequireTap = true
+		req.Port = 0
+		if _, err := s.Attach(req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Attach(req); err == nil || !strings.Contains(err.Error(), "no free slots available") {
+			t.Fatalf("expected full switch: %v", err)
+		}
+	}
+}
+
+// Race coverage: concurrent automatic TAP requests skip a free veth and claim distinct TAPs.
+func TestRaceAutomaticTapSelection(t *testing.T) {
+	defer resetDeps()
+	s, slots := newGeneveAttachTestContext(&SwitchConfig{N_ports: 3}, true)
+	for id := uint32(1); id < 3; id++ {
+		slots.UpdateSlotFields(id, func(item *SlotItem) { item.Mode = uint8(PortKindTap); item.Ifindex = id + 10 })
+	}
+	writeGeneveOptsFn = func(BPFMap, uint32, *GeneveOptsValue) error { return nil }
+	results := make(chan error, 2)
+	for i := range 2 {
+		go func() {
+			_, err := s.Attach(AttachOptions{InnerIP: net.IPv4(10, 0, 0, byte(i+1)), RequireTap: true, SkipDevice: true})
+			results <- err
+		}()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if slots.GetInnerIP(0) != 0 || slots.CountAllocatedSlots() != 2 {
+		t.Fatal("incorrect mixed-port allocation")
+	}
+}
+
 // Race coverage: concurrent attachments share switch control and slot publication state.
 func TestRaceConcurrentAttachDifferentSlotsOverlapWithoutControlLock(t *testing.T) {
 	defer resetDeps()

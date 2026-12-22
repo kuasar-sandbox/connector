@@ -251,6 +251,38 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 	}))
 	must(Stop(cfg.Name, StopOptions{}))
 
+	// Move the first free peer after the switch dump. The ports dump
+	// must not report the guest-owned endpoint as missing.
+	sw = start()
+	provision(PortKindVeth)
+	moved := false
+	netlinkLinkList = func() ([]nl.Link, error) {
+		links, err := list()
+		if !moved {
+			moved = true
+			done := make(chan error, 1)
+			go func() {
+				_, e := sw.Attach(AttachOptions{Port: 1, InnerIP: attach.InnerIP, ToNetNS: "guest"})
+				done <- e
+			}()
+			err = errors.Join(err, <-done)
+		}
+		return links, err
+	}
+	st, err = Status(cfg.Name)
+	netlinkLinkList = list
+	must(err)
+	if !moved || !st.IsReady() {
+		t.Fatalf("concurrent handoff: %+v", st.Conditions)
+	}
+	must(sw.Detach(DetachOptions{Port: 1, FromNetNS: "guest"}))
+	st, err = Status(cfg.Name)
+	must(err)
+	if !st.IsReady() {
+		t.Fatalf("after return: %+v", st.Conditions)
+	}
+	must(Stop(cfg.Name, StopOptions{}))
+
 	// LinkList sees a switch endpoint whose peer has moved after the
 	// initial usage check. The owner must see the same busy error as for TAP.
 	sw = start()

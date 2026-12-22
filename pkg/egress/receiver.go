@@ -21,7 +21,7 @@ func (r LocalReceiver) ValidateActive(gateway *Config) error {
 	// Check the requested link first, but match attachments only against
 	// the effective sender. An omitted base can reuse a historical zero
 	// even though a newly created switch would use the default port.
-	if err := checkSwitchConfig(r.Link, r.Switch); err != nil {
+	if err := checkSwitchConfig(r.Link, r.Switch, false); err != nil {
 		return err
 	}
 	active, err := r.Switch.WithRetainedTransit()
@@ -37,7 +37,7 @@ func (r LocalReceiver) ValidateActive(gateway *Config) error {
 // source and port predicates of each attachment together.
 func (r LocalReceiver) Validate(gateway *Config) error {
 	link, sw := r.Link, r.Switch
-	if err := checkSwitchConfig(link, sw); err != nil {
+	if err := checkSwitchConfig(link, sw, false); err != nil {
 		return err
 	}
 	if gateway == nil || gateway.RuntimeDir != link.GatewayRuntimeDir {
@@ -63,6 +63,9 @@ func (r LocalReceiver) Validate(gateway *Config) error {
 		if sw.TransitAddr != nil && sw.TransitAddr.IP.String() == local.Addr().String() {
 			return fmt.Errorf("local Egress receiver and sender share address %s", local.Addr())
 		}
+		if sw.TransitAddr != nil && sw.TransitNexthop.String() != local.Addr().String() {
+			return fmt.Errorf("local Egress sender next hop must be the receiver address %s", local.Addr())
+		}
 		for _, a := range gateway.Attachments {
 			if a.Interface == iface.Name && a.acceptsSwitch(sw) {
 				return nil
@@ -77,8 +80,11 @@ func (a Attachment) acceptsSwitch(sw *vswitch.Config) bool {
 	if a.Locator != sw.GeneveLocator.String() {
 		return false
 	}
-	if sw.TransitAddr != nil && !sw.TransitAddrAuto && !sourcesOverlap(a.Peer, []string{sw.TransitAddr.IP.String()}) {
-		return false
+	if sw.TransitAddr != nil && !sw.TransitAddrAuto {
+		sender := sw.TransitAddr.IP.String()
+		if (a.NextHop != "" && a.NextHop != sender) || !sourcesOverlap(a.Peer, []string{sender}) {
+			return false
+		}
 	}
 	if sw.GeneveLocator == vswitch.GeneveLocatorTLV {
 		tlv := sw.GeneveTLVLocator

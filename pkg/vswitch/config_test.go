@@ -186,6 +186,35 @@ func validConfig() *Config {
 	}
 }
 
+func TestMgmtRouteCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		extracts []string
+		last     string
+		ok       bool
+	}{
+		{[]string{":mg0:192.0.2.1,192.0.2.2,192.0.2.3"}, "192.0.2.3", true},
+		{[]string{":mg0:192.0.2.1,192.0.2.2", ":mg1:192.0.2.3"}, "192.0.2.3", true},
+		{[]string{":mg0:192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4"}, "192.0.2.4", false},
+		{[]string{":mg0:192.0.2.1,192.0.2.2", ":mg1:192.0.2.3,192.0.2.4"}, "192.0.2.4", false},
+	} {
+		cfg := validConfig()
+		cfg.TransitDevMode, cfg.TransitDev = "shared", "pub0"
+		for _, spec := range tc.extracts {
+			item, err := ParseMgmtExtract(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.MgmtExtracts = append(cfg.MgmtExtracts, item)
+		}
+		cfg.MgmtServices = []*MgmtService{{VIP: net.ParseIP(tc.last), VPort: 80, TargetIP: net.ParseIP("10.1.0.2"), TargetPort: 8080}}
+		for _, validate := range []func() error{cfg.Validate, cfg.ValidateReserved} {
+			if err := validate(); (err == nil) != tc.ok {
+				t.Errorf("routes %v: %v, want accepted %v", tc.extracts, err, tc.ok)
+			}
+		}
+	}
+}
+
 func TestValidateSuccess(t *testing.T) {
 	if err := validConfig().Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)

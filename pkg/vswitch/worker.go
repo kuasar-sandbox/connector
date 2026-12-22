@@ -52,6 +52,34 @@ func checkWorkerPeer(ns *netns.NetNS, link nl.Link, peer *netns.NetNS, name stri
 	if err != nil {
 		return fmt.Errorf("check shared peer %s: %w", name, err)
 	}
+	id, err := workerPeerNSID(ns, peer)
+	if err != nil {
+		return err
+	}
+	return matchWorkerPeer(link, p, name, mac, id, requireUp)
+}
+
+func workerPeerNSID(ns, peer *netns.NetNS) (int, error) {
+	// Local peers have no IFLA_LINK_NETNSID, even with bind aliases.
+	if ns.Handle().Equal(peer.Handle()) {
+		return -1, nil
+	}
+	var id int
+	err := ns.Do(func() error {
+		var err error
+		id, err = nl.GetNetNsIdByFd(int(peer.Handle()))
+		if err == nil && id < 0 {
+			return fmt.Errorf("shared peer namespace is not registered")
+		}
+		return err
+	})
+	return id, err
+}
+
+func matchWorkerPeer(link, p nl.Link, name string, mac net.HardwareAddr, id int, requireUp bool) error {
+	if p == nil {
+		return fmt.Errorf("shared peer %s missing", name)
+	}
 	a, b := link.Attrs(), p.Attrs()
 	if link.Type() != "veth" || p.Type() != "veth" || a.Index != b.ParentIndex || a.ParentIndex != b.Index || !slices.Equal(b.HardwareAddr, mac) {
 		return fmt.Errorf("shared peer %s changed", name)
@@ -59,24 +87,76 @@ func checkWorkerPeer(ns *netns.NetNS, link nl.Link, peer *netns.NetNS, name stri
 	if requireUp && (a.Flags&net.FlagUp == 0 || b.Flags&net.FlagUp == 0) {
 		return fmt.Errorf("shared management link %s or peer %s is down", a.Name, name)
 	}
-	// Same-namespace peers have reciprocal local indices and no
-	// IFLA_LINK_NETNSID. Compare the opened handles, including bind aliases.
-	if ns.Handle().Equal(peer.Handle()) {
+	if id < 0 {
 		if a.NetNsID >= 0 || b.NetNsID >= 0 {
 			return fmt.Errorf("shared peer %s is not local", name)
 		}
+	} else if a.NetNsID != id {
+		return fmt.Errorf("shared peer namespace changed for %s", name)
+	}
+	return nil
+}
+
+// A free veth must be available by name in the recorded port namespace.
+// Allocated peers may already be inside guests. Take one snapshot per
+// namespace and retry only a mismatch that could have raced a handoff.
+func (m *SwitchMetadata) checkFreeWorkerPeers(ns *netns.NetNS, name string, cfg *SwitchConfig, slots *MmappedSlots, ports []portCheck, links map[int]nl.Link) error {
+	var free []portCheck
+	for _, p := range ports {
+		if slots.GetInnerIP(p.slotID) == InnerIPFree && SlotPortKind(slots.GetSlot(p.slotID)) == PortKindVeth {
+			free = append(free, p)
+		}
+	}
+	if len(free) == 0 {
 		return nil
 	}
-	return ns.Do(func() error {
-		id, err := nl.GetNetNsIdByFd(int(peer.Handle()))
+	w := workerPorts{meta: m}
+	defer w.close()
+	peer, err := w.portNS(nil)
+	var id int
+	var peers map[string]nl.Link
+	if err == nil {
+		id, err = workerPeerNSID(ns, peer)
+	}
+	if err == nil {
+		err = peer.Do(func() error {
+			items, err := netlinkLinkList()
+			if err != nil {
+				return err
+			}
+			peers = make(map[string]nl.Link, len(items))
+			for _, item := range items {
+				peers[item.Attrs().Name] = item
+			}
+			return nil
+		})
+	}
+	for _, p := range free {
+		if slots.GetInnerIP(p.slotID) != InnerIPFree {
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		if id < 0 || a.NetNsID != id {
-			return fmt.Errorf("shared peer namespace changed for %s", name)
+		dev := PortDeviceName(name, p.slotID)
+		mac := GetPortMAC(cfg.SwitchMac[:], cfg.PortMac[:], p.slotID)
+		if matchWorkerPeer(links[p.portIfindex], peers[dev], dev, mac, id, false) == nil {
+			continue
 		}
-		return nil
-	})
+		// Both the peer ifindex and namespace ID can change on a round
+		// trip through a guest between the two dumps.
+		link, retry := netns.GetLinkInNs(ns, PeerDeviceName(name, p.slotID))
+		if retry == nil && link.Attrs().Index != p.portIfindex {
+			retry = fmt.Errorf("shared port %d changed index", p.slotID+1)
+		}
+		if retry == nil {
+			retry = checkWorkerPeer(ns, link, peer, dev, mac, false)
+		}
+		if retry != nil && slots.GetInnerIP(p.slotID) == InnerIPFree {
+			return retry
+		}
+	}
+	return nil
 }
 
 // An administrative DOWN removes direct routes. Restoring UP alone does
@@ -169,6 +249,13 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 		if i == 0 {
 			if link.Type() != "dummy" && !isTAP(link) {
 				return fmt.Errorf("shared anchor %s changed", dev)
+			}
+			// The anchor must keep the filter alive after the last port
+			// is released. A different link can still hold the block now.
+			if require {
+				if err := ns.Do(func() error { return netlink.CheckIngressBlock(a.Index, PortIngressBlockID) }); err != nil {
+					return fmt.Errorf("shared anchor %s: %w", dev, err)
+				}
 			}
 			continue
 		}

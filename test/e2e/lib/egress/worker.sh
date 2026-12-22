@@ -101,6 +101,19 @@ reject_worker_change stop sw
 ip -n ports link set hidden name sw-p1
 "${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
 ip netns add guest
+# Only a free veth must be in ports. A live guest owns its peer after attach.
+ip -n ports link set sw-p1 name hidden
+if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
+ip -n ports link add sw-p1 type dummy
+if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
+ip -n ports link del sw-p1
+ip -n ports link set hidden name sw-p1
+ip netns add alternate
+mount --bind /run/netns/alternate /run/netns/ports
+if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
+umount /run/netns/ports
+ip netns del alternate
+"${ctl[@]}" status sw --ready >/dev/null
 # One free veth and three reserved slots exercise both selection paths.
 for port in 1 0; do
     if TAPFD_SOCKET=/run/unused "${ctl[@]}" attach sw --port="$port" --generation=1 \
@@ -114,6 +127,8 @@ done
 echo 'open-port rejects veth before movement and releases both claims'
 "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=10.1.0.1 --to-netns=guest >/dev/null
 ip -n guest link show sw-p1 >/dev/null
+"${ctl[@]}" status sw --ready >/dev/null
+echo 'free veth readiness requires the original peer and allows guest handoff'
 rc=0
 "${ctl[@]}" stop sw >/run/busy 2>&1 || rc=$?
 [[ $rc == 4 ]]
@@ -151,11 +166,50 @@ ip -n plane link del other0
 baseline
 echo 'shared TAP and veth reject foreign devices, stale indices and peer changes'
 
+# TAPFD PREPARE cannot select an explicit port. Keep a free veth before
+# the available TAP and verify that successive requests skip the veth.
+"${ctl[@]}" start "${base[@]}" --mode=tap --port-netns=ports --reserved >/dev/null
+"${ctl[@]}" provision sw --port=1 --mode=veth >/dev/null
+"${ctl[@]}" provision sw --port=2 --mode=tap >/dev/null
+"${ctl[@]}" serve "${base[@]}" --mode=tap --port-netns=ports --tapfd-listen=/run/ctl.sock >/run/serve 2>&1 &
+server=$!
+for _ in {1..150}; do
+    [[ ! -S /run/ctl.sock ]] || break
+    kill -0 "$server" || { cat /run/serve; exit 1; }
+    sleep .05
+done
+for _ in 1 2 3; do
+    python3 - <<'PYTHON'
+import socket
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5)
+    s.connect('/run/ctl.sock')
+    s.sendall(b'TAPFD/1 PREPARE VSWITCH=sw INNER_IP=10.1.0.1 GENERATION=1\n')
+    response = s.makefile('rb').readline()
+    assert response.startswith(b'TAPFD/1 OK ') and b'port=2' in response.split(), response
+PYTHON
+    "${ctl[@]}" detach sw --port=2
+done
+ip -n ports link show sw-p1 >/dev/null
+kill -TERM "$server"
+wait "$server"
+"${ctl[@]}" stop sw
+baseline
+echo 'automatic TAPFD requests skip the first free veth'
+
 # The ingress program on the anchor does not prove that this port
 # actually uses its block. Neither an existing clsact nor a different
 # block authorizes publication or replacement of unrelated filters.
 "${ctl[@]}" start "${base[@]}" --mode=tap --reserved >/dev/null
 for port in 1 2; do "${ctl[@]}" provision sw --mode=tap --port="$port" >/dev/null; done
+# The TAPs still reference the block after removal of the anchor binding.
+tc -n plane qdisc del dev sw-dummy clsact
+if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
+if "${ctl[@]}" provision sw --mode=tap --port=3 >/run/err 2>&1; then exit 1; fi
+grep -q 'shared anchor' /run/err
+tc -n plane qdisc add dev sw-dummy ingress_block 100 clsact
+"${ctl[@]}" status sw --ready >/dev/null
+echo 'shared anchor binding is required while TAPs keep the filter alive'
 for block in none 101; do
     tc -n plane qdisc del dev sw-t1 clsact
     if [[ $block == none ]]; then

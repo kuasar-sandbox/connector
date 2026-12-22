@@ -370,7 +370,7 @@ Selected output fields:
 
 Status reports Conditions including `Ready`, `PortDevicesReady`, `MgmtDevicesReady` and `TransitDeviceReady`. While ports remain Reserved, including after `start --reserved`, it can also report `PortReserved`.
 
-`PortReserved` is informational. The device checks skip Reserved slots, so even when all ports are Reserved, `Ready` and `PortDevicesReady` can be True. A shared switch checks the common ingress classifier even before the first provision. `PortDevicesReady` checks the identity of the common block anchor. `MgmtDevicesReady` verifies both management endpoint identities, their UP flags, the ingress classifier and the floating address return routes. After bringing a management device back up, restore any missing direct routes with the original prefixes and metrics before provisioning. Provision and gateway-bound attachments also require the private Transit receiver to be administratively UP. Inspect `ports_available`/`ports_reserved` or the selected slot before assuming attachment capacity; `status --ready` alone does not establish it. See [status implementation](../pkg/vswitch/status.go).
+`PortReserved` is informational. The device checks skip Reserved slots, so even when all ports are Reserved, `Ready` and `PortDevicesReady` can be True. A shared switch checks the common ingress classifier even before the first provision. `PortDevicesReady` checks the anchor and its binding to the common ingress block. Every free veth must still have its matching peer in the configured port namespace. Allocated peers can move into a guest. `MgmtDevicesReady` verifies both management endpoint identities, their UP flags, the ingress classifier and the floating address return routes. After bringing a management device back up, restore any missing direct routes with the original prefixes and metrics before provisioning. Provision and gateway-bound attachments also require the private Transit receiver to be administratively UP. Inspect `ports_available`/`ports_reserved` or the selected slot before assuming attachment capacity; `status --ready` alone does not establish it. See [status implementation](../pkg/vswitch/status.go).
 
 | Flag | Meaning |
 |---|---|
@@ -491,7 +491,9 @@ A TAP created by `--new` is **not persistent**: the handed-off descriptor keeps 
 | `mtu` | `--mtu`. |
 | `port_mac_addr` | `--port-mac-addr`. |
 
-With `--config`, the positional switch name overrides the file's name, but ordinary switch flags are not merged as field-by-field overrides. `--mode` still selects the CLI's auto-provision mode; use `provision --mode` for a later reserved-slot operation. Keep the **total extraction CIDRs across planes within three**: the slot ABI holds only three, and current provisioning stops adding routes at that limit. A successful configuration parse is not evidence that additional routes reached the data plane; inspect slots when checking deployment.
+With `--config`, the positional switch name overrides the file's name, but ordinary switch flags are not merged as field-by-field overrides. `--mode` still selects the CLI's auto-provision mode; use `provision --mode` for a later reserved-slot operation. The switch accepts up to three extraction CIDRs in total across all management planes. Validation rejects additional routes before provisioning.
+
+When TAP and veth slots coexist, automatic TAPFD requests skip free veth slots. An explicit request for a veth still fails and leaves the slot free.
 
 Supply one file or an explicit colon-separated list. Files are read from left to
 right, without sorting, deduplication or directory discovery:

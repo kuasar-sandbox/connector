@@ -313,6 +313,16 @@ func (c *Config) validateBase() error {
 	if len(c.MgmtExtracts) > int(MaxMgmtCIDRPerSlot) {
 		return fmt.Errorf("too many mgmt-extract entries (max %d)", MaxMgmtCIDRPerSlot)
 	}
+	routes := 0
+	for _, me := range c.MgmtExtracts {
+		if me == nil {
+			return fmt.Errorf("missing mgmt-extract entry")
+		}
+		routes += len(me.ServiceRoutes)
+	}
+	if routes > int(MaxMgmtCIDRPerSlot) {
+		return fmt.Errorf("too many mgmt-extract CIDRs across all entries (max %d)", MaxMgmtCIDRPerSlot)
+	}
 	if err := c.validateMgmtServices(); err != nil {
 		return err
 	}

@@ -103,3 +103,31 @@ func TestLocalReceiverSource(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalReceiverNextHop(t *testing.T) {
+	for _, tc := range []struct {
+		sender, reply string
+		ok            bool
+	}{
+		{"198.18.0.1", "", true},
+		{"198.18.0.1", "198.18.0.2", true},
+		{"198.18.0.3", "198.18.0.2", false},
+		{"198.18.0.1", "198.18.0.3", false},
+		{"auto", "198.18.0.3", true},
+	} {
+		sw := &vswitch.Config{NumPorts: 8, GenevePortBase: 50000, TransitAddrAuto: tc.sender == "auto"}
+		if !sw.TransitAddrAuto {
+			var err error
+			sw.TransitAddr, sw.TransitNexthop, err = vswitch.ParseTransitDevAddr("198.18.0.2/24:" + tc.sender)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := LocalReceiver{Link: LinkConfig{Gateway: "rx", MTU: 9000}, Switch: sw}
+		g := &Config{Interfaces: []Interface{{Name: "rx", Address: "198.18.0.1/24", MTU: 9000}},
+			Attachments: []Attachment{{Interface: "rx", Locator: "port", NextHop: tc.reply}}}
+		if err := r.Validate(g); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}

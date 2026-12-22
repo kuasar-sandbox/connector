@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -675,7 +676,111 @@ func CheckLink(c LinkConfig) (LinkStatus, error) {
 	}
 	return inspectLink(s)
 }
-func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
+
+// The caller of Start is the owner of the managed pair. Its transit
+// device exists there during management creation, then moves to SwitchNS.
+// Different names can already denote the same namespace at repair time.
+func sameLinkNamespace(a, b string, atOwner bool) (bool, error) {
+	if a == b {
+		return true, nil
+	}
+	// A validating Gateway may itself be running in GatewayNS. Only
+	// start/repair can treat the current handle as the unnamed owner.
+	if !atOwner && (a == "" || b == "") {
+		return false, nil
+	}
+	left, err := linkNamespace(a)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer left.Close()
+	right, err := linkNamespace(b)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer right.Close()
+	return left.Equal(right), nil
+}
+
+// Match the exact generated spelling without enumerating every port.
+// Only synchronous start and repair specify an initial provisioning mode.
+func provisionedNamespace(sw *vswitch.Config, name string) string {
+	suffix, ok := strings.CutPrefix(name, sw.Name+"-")
+	if !ok || len(suffix) < 2 {
+		return ""
+	}
+	n, err := strconv.ParseUint(suffix[1:], 10, 32)
+	if err != nil || n == 0 || n > uint64(sw.NumPorts) {
+		return ""
+	}
+	id := int(n - 1)
+	if sw.DefaultMode == vswitch.PortKindTap {
+		if name == sw.TapDeviceName(id) {
+			return sw.SwitchNetNS
+		}
+	} else if name == sw.PeerDeviceName(id) {
+		return sw.SwitchNetNS
+	} else if name == sw.PortDeviceName(id) {
+		return sw.PortNetNS
+	}
+	return ""
+}
+
+func checkLocalDeviceNames(c LinkConfig, sw *vswitch.Config, atOwner bool) error {
+	used := map[string][]string{sw.DummyDeviceName(): {c.SwitchNS}}
+	for i := range sw.MgmtExtracts {
+		used[sw.MgmtDeviceName(i)] = []string{c.SwitchNS}
+	}
+	claim := func(kind, name, target string) error {
+		others := used[name]
+		if atOwner {
+			if ns := provisionedNamespace(sw, name); ns != "" {
+				others = append(others, ns)
+			}
+		}
+		for _, ns := range others {
+			same, err := sameLinkNamespace(target, ns, atOwner)
+			if err != nil {
+				return fmt.Errorf("check %s device %s: %w", kind, name, err)
+			}
+			if same {
+				return fmt.Errorf("%s device %s conflicts with another device in namespace %q", kind, name, target)
+			}
+		}
+		used[name] = append(used[name], target)
+		return nil
+	}
+	if err := claim("transit", c.Transit, c.SwitchNS); err != nil {
+		return err
+	}
+	// The owner holds Transit only during management creation. By the
+	// time ports are provisioned the device has moved into the switch.
+	used[c.Transit] = append(used[c.Transit], c.OwnerNS)
+	if err := claim("gateway", c.Gateway, c.GatewayNS); err != nil {
+		return err
+	}
+	for _, me := range sw.MgmtExtracts {
+		if me == nil {
+			return errors.New("missing management extraction")
+		}
+		target := me.NetNS
+		if target == "" {
+			target = c.OwnerNS
+		}
+		if err := claim("management", me.Dev, target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSwitchConfig(c LinkConfig, sw *vswitch.Config, atOwner bool) error {
 	if sw == nil || sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
 		return errors.New("switch config does not match managed link")
 	}
@@ -693,6 +798,9 @@ func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
 			return fmt.Errorf("invalid managed transit next hop %s", sw.TransitNexthop)
 		}
 	}
+	if err := checkLocalDeviceNames(c, sw, atOwner); err != nil {
+		return err
+	}
 	return sw.ValidateTransitLimit(c.MTU)
 }
 func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
@@ -705,7 +813,7 @@ func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, e
 	if err := sw.Validate(); err != nil {
 		return nil, err
 	}
-	if err := checkSwitchConfig(c, sw); err != nil {
+	if err := checkSwitchConfig(c, sw, true); err != nil {
 		return nil, err
 	}
 	lock, err := linkLock(c)
@@ -980,7 +1088,7 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 	if err := sw.Validate(); err != nil {
 		return nil, err
 	}
-	if err := checkSwitchConfig(c, sw); err != nil {
+	if err := checkSwitchConfig(c, sw, true); err != nil {
 		return nil, err
 	}
 	lock, err := linkLock(c)

@@ -1105,6 +1105,21 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
         check('file ACL revocation survives restart',not call('ga','a1',31000,'203.0.113.11')['ok'])
         check('first packet after restart automatically restores forwarding',call('ga','y1',31100,'203.0.113.12')['ok'])
         if not args.remote:
+            # A managed pair has exactly one direct return neighbor. A bad
+            # reload must preserve the old mapping and admit a fresh flow.
+            original=call('ga','y1',31100,'203.0.113.12')
+            wrong=copy.deepcopy(cfg)
+            wrong['attachments'][0]['next_hop']='198.18.0.3'
+            generation=status()['configuration_generation']
+            write_json(cfgfile,wrong)
+            service.send_signal(signal.SIGHUP)
+            bad_hop=wait_status(lambda st:bool(st['reload_error']) or st['configuration_generation']!=generation)
+            kept=call('ga','y1',31100,'203.0.113.12')
+            fresh=call('gb','after-bad-hop',31491,'203.0.113.12')
+            check('invalid local return hop preserves existing and new traffic',
+                  bad_hop['configuration_generation']==generation and 'attachment' in bad_hop['reload_error']
+                  and kept.get('ok') and kept['reply']['peer']==original['reply']['peer'] and fresh.get('ok'),bad_hop.get('reload_error'))
+            reload_config(cfg)
             empty_receiver=dict(cfg,attachments=[])
             generation=status()['configuration_generation']
             write_json(cfgfile,empty_receiver)
@@ -1148,7 +1163,13 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
                          for ns,dev in [(names['sw'],transit),(names['eg'],gateway)]])
             before=retained_pair()
             for candidate,reason in [(dict(swcfg,num_ports=128,geneve_port_base=65409),'65535'),
-                                     (dict(swcfg,port_netns=''),'port netns')]:
+                                     (dict(swcfg,port_netns=''),'port netns'),
+                                     (dict(swcfg,mgmt_extracts=[':'+transit+':192.0.2.10/32']),'management device'),
+                                     (dict(swcfg,mgmt_extracts=[names['sw']+':'+switch+'-dummy:192.0.2.10/32']),'management device'),
+                                     (dict(swcfg,mgmt_extracts=[names['sw']+':'+switch+'-m0:192.0.2.10/32']),'management device'),
+                                     (dict(swcfg,mgmt_extracts=[names['sw']+':'+switch+'-n1:192.0.2.10/32']),'management device'),
+                                     (dict(swcfg,mgmt_extracts=[names['pn']+':'+switch+'-p2:192.0.2.10/32']),'management device'),
+                                     (dict(swcfg,mgmt_extracts=[names['eg']+':'+gateway+':192.0.2.10/32']),'management device')]:
                 write_json(output/'bad-switch.json',candidate)
                 bad=ctl('egress','link','repair','--config',link_file,'--switch-config',output/'bad-switch.json',
                         '--mode=veth',check=False)

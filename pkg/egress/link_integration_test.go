@@ -690,6 +690,52 @@ func TestLocalLinkRetainedPortBase(t *testing.T) {
 	must(UninstallLink(c))
 }
 
+func TestLocalLinkManagementNames(t *testing.T) {
+	c := testLink(t, "q")
+	borrowedNamespaces(t, c)
+	f, err := os.CreateTemp("/run/netns", c.GatewayNS+"-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := f.Name()
+	f.Close()
+	defer os.Remove(alias)
+	if err := unix.Mount(filepath.Join("/run/netns", c.GatewayNS), alias, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Unmount(alias, 0)
+	for _, tc := range []struct {
+		ns, dev string
+		ok      bool
+	}{
+		{"", c.Transit, false}, {c.OwnerNS, c.Transit, false}, {c.SwitchNS, c.Transit, false},
+		{c.GatewayNS, c.Gateway, false}, {filepath.Base(alias), c.Gateway, false},
+		{c.OwnerNS, c.Gateway, true}, {c.GatewayNS, c.Transit, true},
+		{c.SwitchNS, c.Switch + "-m0", false}, {c.SwitchNS, c.Switch + "-dummy", false},
+		{c.SwitchNS, c.Switch + "-t1", false}, {c.SwitchNS, c.Switch + "-n1", true},
+		{c.SwitchNS, c.Switch + "-t128", false}, {c.SwitchNS, c.Switch + "-t129", true},
+		{c.SwitchNS, c.Switch + "-t01", true}, {c.GatewayNS, c.Switch + "-m0", true},
+	} {
+		cfg := testLocalSender(c)
+		m, err := vswitch.ParseMgmtExtract(tc.ns + ":" + tc.dev + ":192.0.2.1/32")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.MgmtExtracts = []*vswitch.MgmtExtract{m}
+		if err := checkSwitchConfig(c, cfg, true); (err == nil) != tc.ok {
+			t.Errorf("management %v: %v", tc, err)
+		}
+	}
+	// Receiver validation also runs inside the Gateway. An unnamed
+	// owner is still distinct from that namespace.
+	c.OwnerNS = ""
+	cfg := testLocalSender(c)
+	cfg.MgmtExtracts = []*vswitch.MgmtExtract{{NetNS: c.GatewayNS, Dev: c.Transit}, {Dev: c.Gateway}}
+	if err := inNamespace(c.GatewayNS, func() error { return checkSwitchConfig(c, cfg, false) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLocalLinkValidatesSwitchBeforeMutation(t *testing.T) {
 	c := testLink(t, "z")
 	for _, op := range []func(LinkConfig, *vswitch.Config) (*vswitch.StartOutput, error){StartLocalSwitch, RepairLink} {
@@ -700,6 +746,7 @@ func TestLocalLinkValidatesSwitchBeforeMutation(t *testing.T) {
 			{func(s *vswitch.Config) { s.GenevePortBase++ }, "65535"},
 			{func(s *vswitch.Config) { s.DefaultMode = vswitch.PortKindVeth }, "port netns"},
 			{func(s *vswitch.Config) { s.TransitAddr = nil }, "transit_dev_addr"},
+			{func(s *vswitch.Config) { s.MgmtExtracts = []*vswitch.MgmtExtract{{Dev: c.Transit}} }, "management device"},
 		} {
 			sw := testLocalSender(c)
 			tc.edit(sw)
