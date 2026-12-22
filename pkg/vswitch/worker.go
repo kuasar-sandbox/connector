@@ -238,13 +238,22 @@ func (me MgmtExtractMeta) checkPeerRemoved(stamp workerLink) error {
 	})
 }
 
-func (m *SwitchMetadata) checkWorkerLinks(ns *netns.NetNS, name string, cfg *SwitchConfig, require bool) error {
-	return m.checkWorkerLinkRange(ns, name, cfg, require, 0, m.MgmtCount()+1)
+type linkCheck uint8
+
+const (
+	checkRemoval linkCheck = iota
+	checkReadiness
+	checkProvision
+)
+
+func (m *SwitchMetadata) checkWorkerLinks(ns *netns.NetNS, name string, cfg *SwitchConfig, check linkCheck) error {
+	return m.checkWorkerLinkRange(ns, name, cfg, check, 0, m.MgmtCount()+1)
 }
 
 // The anchor belongs to the port plane. Report its health independently
 // from the management devices, including on a switch without management.
-func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg *SwitchConfig, require bool, first, end int) error {
+func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg *SwitchConfig, check linkCheck, first, end int) error {
+	require := check != checkRemoval
 	if len(m.WorkerLinks) > m.MgmtCount()+1 || (require && len(m.WorkerLinks) < end) {
 		return fmt.Errorf("incomplete shared Worker link record")
 	}
@@ -323,14 +332,31 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 			continue
 		}
 		me := m.MgmtExtracts[i-1]
+		if link.Type() != "veth" || a.Group != MgmtLinkGroup {
+			return fmt.Errorf("management device %s changed", dev)
+		}
+		if require {
+			if a.Flags&net.FlagUp == 0 {
+				return fmt.Errorf("management device %s is down", dev)
+			}
+			if err := ns.Do(func() error { return netlink.CheckIngressProgram(link, m.IngressMX, "tc_ingress_mx") }); err != nil {
+				return err
+			}
+		}
+		// Managed port provisioning can run outside the original owner.
+		// Only the switch side is used to build the slot. Never interpret
+		// an unnamed peer relative to the provisioner's namespace.
+		if check == checkProvision && m.Shared == nil && me.NetNS == "" {
+			continue
+		}
 		peer, err := me.openPeerNamespace()
 		if err != nil {
 			return err
 		}
 		defer peer.Close()
 		inode, err := namespaceInode(peer)
-		if err != nil || (recorded && inode != stamp.Namespace) || a.Group != MgmtLinkGroup {
-			return fmt.Errorf("shared management peer %s changed", me.Dev)
+		if err != nil || (recorded && inode != stamp.Namespace) {
+			return fmt.Errorf("management peer %s namespace changed", me.Dev)
 		}
 		if err := checkWorkerPeer(ns, link, peer, me.Dev, MgmtMAC(cfg.SwitchMac[:], i-1), require); err != nil {
 			return err
@@ -338,11 +364,6 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 		if require {
 			if err := peer.Do(func() error {
 				return checkManagementRoutes(me.Dev, a.ParentIndex, i-1, cfg)
-			}); err != nil {
-				return err
-			}
-			if err := ns.Do(func() error {
-				return netlink.CheckIngressProgram(link, m.IngressMX, "tc_ingress_mx")
 			}); err != nil {
 				return err
 			}

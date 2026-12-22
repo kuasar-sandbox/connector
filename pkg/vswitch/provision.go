@@ -349,7 +349,7 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	defer switchNs.Close()
 	var w *workerPorts
 	if meta.LinkOwner != nil && meta.Shared == nil {
-		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, true); err != nil {
+		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, checkProvision); err != nil {
 			return nil, err
 		}
 	}
@@ -357,7 +357,7 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		if err := b.CheckWorkerNamespaces(switchNs); err != nil {
 			return nil, err
 		}
-		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, true); err != nil {
+		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, checkReadiness); err != nil {
 			return nil, err
 		}
 		w, err = inspectWorkerPorts(switchNs, switchName, meta, cfg)

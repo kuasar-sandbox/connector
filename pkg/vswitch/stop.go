@@ -261,7 +261,7 @@ func releasePorts(switchName string, opts ReleaseOptions, plan *managedStop) (*R
 			return nil, err
 		}
 		if ctx.meta.LinkOwner != nil {
-			if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+			if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, checkRemoval); err != nil {
 				return nil, err
 			}
 		} else if ctx.meta.MgmtCount() > 0 {
@@ -274,7 +274,7 @@ func releasePorts(switchName string, opts ReleaseOptions, plan *managedStop) (*R
 	}
 	var pending []portIfaceToDel
 	if ctx.meta.Shared != nil && switchNs != nil {
-		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, checkRemoval); err != nil {
 			return nil, err
 		}
 		w, err := inspectWorkerPorts(switchNs, switchName, ctx.meta, ctx.cfg)
@@ -369,7 +369,7 @@ func StopReleased(switchName string) error {
 	// A direct StopReleased can follow an interrupted provision before the
 	// first Slot write. Recover any marked but unpublished device as well.
 	if ctx.meta.Shared != nil && switchNs != nil {
-		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, checkRemoval); err != nil {
 			return err
 		}
 		w, err := inspectWorkerPorts(switchNs, switchName, ctx.meta, ctx.cfg)
@@ -566,7 +566,7 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 		}
 	}
 	if owner := ctx.meta.LinkOwner; owner != nil {
-		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, checkRemoval); err != nil {
 			return err
 		}
 		if err := removeWorkerLinks(switchNs, switchName, owner, ctx.meta.MgmtCount()); err != nil {

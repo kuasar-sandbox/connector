@@ -1426,6 +1426,20 @@ func TestLocalLinkManagedActivation(t *testing.T) {
 	must(start())
 	ready(true)
 	must(start())
+	// Provisioning uses the switch devices, even from outside OwnerNS.
+	// A same-named peer in the caller must not be used or modified.
+	dummy(t, "", me.Dev, false)
+	_, err = vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap})
+	must(err)
+	freeTaps(t, c)
+	ready(true)
+	if err := vswitch.Stop(c.Switch, vswitch.StopOptions{}); err == nil {
+		t.Fatal("cleanup accepted the wrong owner")
+	}
+	freeTaps(t, c)
+	_, err = vswitch.ReleasePorts(c.Switch, vswitch.ReleaseOptions{})
+	must(err)
+	dummy(t, "", me.Dev, true)
 	setPending(false) // all links recorded, services or Transit not yet committed
 	ready(false)
 	if start() == nil {
@@ -1487,7 +1501,7 @@ func TestLocalLinkManagedPortRoles(t *testing.T) {
 				if err == nil {
 					t.Fatalf("adopted management peer %s", dev)
 				}
-				if !strings.Contains(err.Error(), "managed port") {
+				if !strings.Contains(err.Error(), "cannot verify managed") && !strings.Contains(err.Error(), "not the expected managed port") {
 					t.Fatalf("unexpected rejection: %v", err)
 				}
 				sw, err := vswitch.Open(c.Switch)

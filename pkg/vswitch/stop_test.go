@@ -983,7 +983,7 @@ func TestSharedAnchorBeforeAndAfterActivation(t *testing.T) {
 		}
 		return anchor, nil
 	}
-	check := func() error { return meta.checkWorkerLinks(ns, "sw", &SwitchConfig{}, false) }
+	check := func() error { return meta.checkWorkerLinks(ns, "sw", &SwitchConfig{}, checkRemoval) }
 	if err := check(); err != nil {
 		t.Fatal("unrelated name before LinkAdd blocked rollback", err)
 	}

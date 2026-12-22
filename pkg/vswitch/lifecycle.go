@@ -861,7 +861,7 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 			return nil, err
 		}
 		defer ns.Close()
-		if err := meta.checkWorkerLinks(ns, switchName, cfg, true); err != nil {
+		if err := meta.checkWorkerLinks(ns, switchName, cfg, checkReadiness); err != nil {
 			return nil, err
 		}
 	}
