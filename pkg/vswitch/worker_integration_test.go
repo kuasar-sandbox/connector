@@ -26,6 +26,9 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		}
 		return
 	}
+	if os.Getpid() != 1 {
+		t.Fatal("worker fixture requires a private PID namespace")
+	}
 	defer resetDeps()
 	must := func(err error) {
 		t.Helper()

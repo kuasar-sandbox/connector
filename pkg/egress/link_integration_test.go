@@ -6,11 +6,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 )
@@ -414,8 +415,8 @@ func TestLocalLinkInstalledConflicts(t *testing.T) {
 			} else {
 				err = UninstallLink(c)
 			}
-			if err == nil {
-				t.Fatal("accepted conflicting installed pair")
+			if err == nil || (step == "repair" && !strings.Contains(err.Error(), "foreign alias")) {
+				t.Fatalf("expected installed pair conflict, got %v", err)
 			}
 			after, err := os.ReadFile(file)
 			if err != nil || !bytes.Equal(before, after) {
@@ -473,6 +474,56 @@ func TestLocalLinkBlockedRuntime(t *testing.T) {
 		t.Fatal("accepted running gateway")
 	}
 	lock.Close()
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalLinkReturnAfterLegacyUnpin(t *testing.T) {
+	c := testLink(t, "v")
+	borrowedNamespaces(t, c)
+	if _, err := PrepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := linkNamespace(c.SwitchNS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.Close()
+	var original []byte
+	if err := inNamespace(c.OwnerNS, func() error {
+		link, err := netlink.LinkByName(c.Transit)
+		if err != nil {
+			return err
+		}
+		original = bytes.Clone(link.Attrs().HardwareAddr)
+		return netlink.LinkSetNsFd(link, int(ns))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dummy(t, c.OwnerNS, c.Transit, false)
+	if err := StopLocalSwitch(c); err == nil {
+		t.Fatal("accepted return conflict")
+	}
+	dummy(t, c.OwnerNS, c.Transit, true)
+	if st, err := CheckLink(c); err != nil || !st.PairValid || !st.RecoveryRequired || st.SwitchRunning {
+		t.Fatalf("legacy state: %+v %v", st, err)
+	}
+	for range 2 {
+		if err := StopLocalSwitch(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link, err := findLink(c.OwnerNS, c.Transit)
+	if err != nil || link == nil || !bytes.Equal(original, link.Attrs().HardwareAddr) {
+		t.Fatalf("original endpoint did not return: %v", err)
+	}
+	if st, err := CheckLink(c); err != nil || !st.PairValid || st.RecoveryRequired || st.SwitchRunning {
+		t.Fatalf("returned state: %+v %v", st, err)
+	}
 	if err := UninstallLink(c); err != nil {
 		t.Fatal(err)
 	}
