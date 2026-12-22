@@ -386,9 +386,14 @@ func TestStopTransitDeviceMoveEEXIST(t *testing.T) {
 		return nil
 	}
 
-	err := Stop("sw0", StopOptions{})
-	if err != nil {
-		t.Fatalf("EEXIST should be tolerated, got: %v", err)
+	unpinned := false
+	bpfUnpinMaps = func(string) error { unpinned = true; return nil }
+	if err := Stop("sw0", StopOptions{}); !errors.Is(err, syscall.EEXIST) || unpinned {
+		t.Fatalf("lost retry after return collision: %v unpinned=%v", err, unpinned)
+	}
+	netnsMoveDevice = func(string, *netns.NetNS, *netns.NetNS) error { return nil }
+	if err := Stop("sw0", StopOptions{}); err != nil || !unpinned {
+		t.Fatalf("retry: %v unpinned=%v", err, unpinned)
 	}
 }
 
@@ -623,6 +628,29 @@ func TestStopForceWithUsedPorts(t *testing.T) {
 }
 
 // --- ReleasePorts tests ---
+
+func TestReleasePortsConcurrentClaim(t *testing.T) {
+	slots := newMmappedSlotsForTest(3)
+	for id := range uint32(3) {
+		slots.GetSlot(id).Ifindex = 10 + id
+	}
+	if !slots.TryReserve(0, InnerIPFree) || !slots.TryAllocate(2, 0x01020304) {
+		t.Fatal("setup")
+	}
+	if err := reserveFreeSlots(slots, 3, false); !errors.Is(err, ErrPortsInUse) {
+		t.Fatalf("safe release: %v", err)
+	}
+	if slots.GetInnerIP(0) != InnerIPReserved || slots.GetInnerIP(1) != InnerIPFree || slots.GetInnerIP(2) != 0x01020304 {
+		t.Fatal("failed to undo only the new reservations")
+	}
+	if err := reserveFreeSlots(slots, 3, true); err != nil {
+		t.Fatal(err)
+	}
+	first := collectPortInterfaces(slots, 3, nil)
+	if len(first) != 2 || first[0].slotID != 0 || first[1].slotID != 1 {
+		t.Fatalf("force included unreserved port: %+v", first)
+	}
+}
 
 func TestReleasePorts_SafeNoAllocated(t *testing.T) {
 	defer resetDeps()

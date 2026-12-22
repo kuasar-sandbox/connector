@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/cilium/ebpf"
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
@@ -70,6 +71,21 @@ func transitPorts(c *Config) []uint16 {
 	return ports
 }
 
+func sharedProgramID(prog *ebpf.Program) (int, error) {
+	if prog == nil {
+		return 0, fmt.Errorf("missing shared ingress program")
+	}
+	info, err := prog.Info()
+	if err != nil {
+		return 0, err
+	}
+	id, ok := info.ID()
+	if !ok || id == 0 {
+		return 0, fmt.Errorf("shared ingress program ID unavailable")
+	}
+	return int(id), nil
+}
+
 func activateShared(cfg *Config, ns *netns.NetNS, objects *bpf.Objects, b *uplink.Binding) (string, error) {
 	record := func() error {
 		return updateSwitchMetadataFields(objects.Maps.Metadata, func(m *SwitchMetadata) { m.Shared = b })
@@ -77,15 +93,11 @@ func activateShared(cfg *Config, ns *netns.NetNS, objects *bpf.Objects, b *uplin
 	if err := b.CreateWorkerPair(ns, record); err != nil {
 		return "", err
 	}
-	info, err := objects.Programs.IngressTransit.Info()
+	id, err := sharedProgramID(objects.Programs.IngressTransit)
 	if err != nil {
 		return "", err
 	}
-	id, ok := info.ID()
-	if !ok || id == 0 {
-		return "", fmt.Errorf("shared Transit ingress program ID unavailable")
-	}
-	b.TransitIngress = int(id)
+	b.TransitIngress = id
 	if err := ns.Do(func() error { return netlinkAttachTC(b.Private.Name, objects.Programs.IngressTransit, netlink.Ingress) }); err != nil {
 		return "", err
 	}

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
@@ -79,6 +80,45 @@ func (c *LinkConfig) Validate() error {
 	}
 	return nil
 }
+
+func containsPath(parent, path string) bool {
+	rel, err := filepath.Rel(parent, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// ValidateForPrepare rejects conflicts before creating a directory or a
+// namespace. Keep reading older records for check, stop and uninstall.
+func (c *LinkConfig) ValidateForPrepare() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	for _, set := range []struct {
+		dir, other string
+		files      []string
+	}{
+		{c.StateDir, c.GatewayRuntimeDir, []string{"lock", "state.json"}},
+		{c.GatewayRuntimeDir, c.StateDir, []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}},
+	} {
+		for _, name := range set.files {
+			path := filepath.Join(set.dir, name)
+			if containsPath(path, set.other) {
+				return fmt.Errorf("local link directory %s conflicts with file %s", set.other, path)
+			}
+			info, err := os.Lstat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("local link and gateway require a regular file at %s", path)
+			}
+		}
+	}
+	return nil
+}
+
 func LoadLink(path string) (LinkConfig, error) {
 	var c LinkConfig
 	f, e := os.Open(path)
@@ -303,6 +343,32 @@ func ownedLink(c LinkConfig, namespace, name, end string) (netlink.Link, error) 
 	}
 	return link, nil
 }
+
+// Compare nsfs identities, including an unnamed owner. The switch may
+// legitimately be absent until after the endpoints have been created.
+func (s *linkState) checkDistinctNamespaces() error {
+	same := func(a, b namespaceRecord) bool { return a.Dev == b.Dev && a.Inode == b.Inode }
+	if same(s.Owner, s.Gateway) {
+		return errors.New("owner and gateway require distinct network namespaces")
+	}
+	ns, err := linkNamespace(s.Config.SwitchNS)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+	sw, err := namespaceIdentity(ns)
+	if err != nil {
+		return err
+	}
+	if same(sw, s.Owner) || same(sw, s.Gateway) {
+		return errors.New("switch, owner and gateway require distinct network namespaces")
+	}
+	return nil
+}
+
 func inspectLink(s *linkState) (LinkStatus, error) {
 	c := s.Config
 	status := LinkStatus{Owned: true}
@@ -353,11 +419,11 @@ func inspectLink(s *linkState) (LinkStatus, error) {
 	} else if !vswitch.IsNotExist(err) {
 		return status, err
 	}
-	status.RecoveryRequired = !status.PairValid || (status.SwitchRunning && status.SwitchEndpoint != c.SwitchNS)
+	status.RecoveryRequired = !status.PairValid || status.SwitchRunning != (moved != nil)
 	return status, nil
 }
 func PrepareLink(c LinkConfig) (LinkStatus, error) {
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateForPrepare(); err != nil {
 		return LinkStatus{}, err
 	}
 	lock, err := linkLock(c)
@@ -378,7 +444,7 @@ func prepareLink(c LinkConfig) (result LinkStatus, retErr error) {
 	if !fresh && !s.Installed {
 		// Do not replace a pending plan before confirming that its
 		// devices are absent. A retry must not adopt renamed endpoints.
-		if _, err := pendingPair(s); err != nil {
+		if _, err := verifiedPair(s); err != nil {
 			return LinkStatus{}, err
 		}
 	}
@@ -412,6 +478,9 @@ func prepareLink(c LinkConfig) (result LinkStatus, retErr error) {
 	if err = ensureNamespace(c.GatewayNS, &s.Gateway, persist); err != nil {
 		return LinkStatus{}, err
 	}
+	if err = s.checkDistinctNamespaces(); err != nil {
+		return LinkStatus{}, err
+	}
 	if err = writeLinkState(s); err != nil {
 		return LinkStatus{}, err
 	}
@@ -420,6 +489,9 @@ func prepareLink(c LinkConfig) (result LinkStatus, retErr error) {
 		return status, err
 	}
 	if status.PairValid && s.Installed {
+		if status.RecoveryRequired {
+			return status, errors.New("local Transit is in the wrong namespace; retry link stop")
+		}
 		return status, nil
 	}
 	if s.Installed || status.SwitchRunning || status.SwitchEndpoint != "" || status.GatewayEndpoint {
@@ -499,7 +571,7 @@ func CheckLink(c LinkConfig) (LinkStatus, error) {
 		return LinkStatus{}, err
 	}
 	if !s.Installed {
-		_, err := pendingPair(s)
+		_, err := verifiedPair(s)
 		return LinkStatus{Owned: err == nil, RecoveryRequired: true}, err
 	}
 	return inspectLink(s)
@@ -511,7 +583,7 @@ func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
 	return nil
 }
 func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateForPrepare(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {
@@ -546,7 +618,11 @@ func StopLocalSwitch(c LinkConfig) error {
 	if err != nil {
 		return err
 	}
-	if err = verifyNamespace(c.OwnerNS, s.Owner); err != nil {
+	if !s.Installed {
+		return errors.New("incomplete local pair installation")
+	}
+	pair, err := verifiedPair(s)
+	if err != nil {
 		return err
 	}
 	if current, e := vswitch.Status(c.Switch); e == nil {
@@ -555,8 +631,30 @@ func StopLocalSwitch(c LinkConfig) error {
 		}
 	} else if !vswitch.IsNotExist(e) {
 		return e
+	} else {
+		if pair == nil || pair.location == c.OwnerNS {
+			return nil
+		}
+		// Older stops could unpin the switch after a failed return. Recover
+		// the still-owned pair without recreating the switch or either link.
+		owner, err := linkNamespace(c.OwnerNS)
+		if err != nil {
+			return err
+		}
+		defer owner.Close()
+		id, err := namespaceIdentity(owner)
+		if err != nil {
+			return err
+		}
+		if id.Dev != s.Owner.Dev || id.Inode != s.Owner.Inode {
+			return errors.New("owner namespace changed")
+		}
+		return pair.withTransit(s, func(link netlink.Link) error { return netlink.LinkSetNsFd(link, int(owner)) })
 	}
 	return inNamespace(c.OwnerNS, func() error {
+		if err := verifyNamespace("", s.Owner); err != nil {
+			return err
+		}
 		err := vswitch.Stop(c.Switch, vswitch.StopOptions{})
 		if vswitch.IsNotExist(err) {
 			return nil
@@ -568,13 +666,31 @@ func stoppedGateway(c LinkConfig) (*os.File, error) {
 	if err := privateDirectory(c.GatewayRuntimeDir); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(c.GatewayRuntimeDir, "owner.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	// A legacy prepare could create the pair directory at or below
+	// owner.lock. Only uninstall reaches this case, with matching state
+	// and the link lock held. Lock the existing directory itself. Never
+	// replace the directory, tolerate an unrelated one or skip flock.
+	if errors.Is(err, syscall.EISDIR) && containsPath(path, c.StateDir) {
+		resolved, e := filepath.EvalSymlinks(c.StateDir)
+		if e != nil || resolved != filepath.Clean(c.StateDir) || strings.Contains(c.StateDir+"/", "/../") {
+			return nil, errors.New("ambiguous legacy owner.lock directory")
+		}
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		f.Close()
 		return nil, errors.New("stop Egress before replacing or uninstalling its transit attachment")
+	}
+	info, err := f.Stat()
+	current, lookupErr := os.Lstat(path)
+	if err != nil || lookupErr != nil || !os.SameFile(info, current) {
+		f.Close()
+		return nil, errors.New("gateway owner.lock changed")
 	}
 	return f, nil
 }
@@ -587,12 +703,12 @@ func (s *linkState) pendingGatewayMAC() net.HardwareAddr {
 // Endpoints can be renamed without changing the peer relationship.
 // An original alias or planned address under another name is a conflict,
 // never authority to remove a device or to discard the record.
-func confirmPendingAbsent(s *linkState) error {
+func confirmPairAbsent(s *linkState) error {
 	c := s.Config
 	if s.PendingMAC != nil && len(s.PendingMAC) != 6 {
 		return errors.New("invalid partial local pair address")
 	}
-	for _, name := range []string{c.OwnerNS, c.GatewayNS} {
+	for _, name := range []string{c.OwnerNS, c.GatewayNS, c.SwitchNS} {
 		err := inNamespace(name, func() error {
 			devices, err := netlink.LinkList()
 			if err != nil {
@@ -602,7 +718,7 @@ func confirmPendingAbsent(s *linkState) error {
 				a := dev.Attrs()
 				if a.Alias == alias(c, "switch") || a.Alias == alias(c, "gateway") ||
 					(s.PendingMAC != nil && (bytes.Equal(a.HardwareAddr, s.PendingMAC) || bytes.Equal(a.HardwareAddr, s.pendingGatewayMAC()))) {
-					return fmt.Errorf("possible renamed partial pair endpoint %s/%s", name, a.Name)
+					return fmt.Errorf("possible renamed local pair endpoint %s/%s", name, a.Name)
 				}
 			}
 			return nil
@@ -614,9 +730,14 @@ func confirmPendingAbsent(s *linkState) error {
 	return nil
 }
 
-// pendingPair verifies both ends before allowing removal. Legacy records
+type localPair struct {
+	left, right netlink.Link
+	location    string
+}
+
+// Verify both ends before destructive operations. Legacy partial records
 // may predate the gateway snapshot or contain only the first alias.
-func pendingPair(s *linkState) (netlink.Link, error) {
+func verifiedPair(s *linkState) (*localPair, error) {
 	c := s.Config
 	if err := verifyNamespace(c.OwnerNS, s.Owner); err != nil && !(s.Owner.Created && errors.Is(err, os.ErrNotExist)) {
 		return nil, err
@@ -631,25 +752,36 @@ func pendingPair(s *linkState) (netlink.Link, error) {
 	if err != nil {
 		return nil, err
 	}
-	if moved != nil {
-		return nil, errors.New("unexpected switch endpoint during link installation")
-	}
 	left, err := findLink(c.OwnerNS, c.Transit)
 	if err != nil {
 		return nil, err
+	}
+	location := c.OwnerNS
+	if moved != nil {
+		if !s.Installed || left != nil {
+			return nil, errors.New("unexpected or conflicting switch endpoint")
+		}
+		left, location = moved, c.SwitchNS
 	}
 	right, err := findLink(c.GatewayNS, c.Gateway)
 	if err != nil {
 		return nil, err
 	}
 	if left == nil && right == nil {
-		return nil, confirmPendingAbsent(s)
+		return nil, confirmPairAbsent(s)
 	}
 	if !known || left == nil || right == nil || left.Type() != "veth" || right.Type() != "veth" ||
 		left.Attrs().ParentIndex != right.Attrs().Index || right.Attrs().ParentIndex != left.Attrs().Index {
-		return nil, errors.New("cannot verify partially installed local pair")
+		return nil, errors.New("cannot verify local pair endpoints")
 	}
 	l, r := left.Attrs(), right.Attrs()
+	pair := &localPair{left: left, right: right, location: location}
+	if s.Installed {
+		if l.Alias != alias(c, "switch") || r.Alias != alias(c, "gateway") {
+			return nil, errors.New("installed local pair has a foreign alias")
+		}
+		return pair, nil
+	}
 	if r.Alias != "" && r.Alias != alias(c, "gateway") || l.Alias != "" && l.Alias != alias(c, "switch") {
 		return nil, errors.New("partial local pair has a foreign alias")
 	}
@@ -660,27 +792,59 @@ func pendingPair(s *linkState) (netlink.Link, error) {
 	} else if l.Alias != alias(c, "switch") {
 		return nil, errors.New("partial local pair has no owner marker")
 	}
-	return left, nil
+	return pair, nil
 }
 
-func removePair(s *linkState) error {
+// Recheck the switch end and its peer namespace at the point of use.
+// If both links have been renamed, verifiedPair refuses to forget them.
+func (p *localPair) withTransit(s *linkState, change func(netlink.Link) error) error {
 	c := s.Config
-	for _, where := range []struct{ ns, device, end string }{{c.OwnerNS, c.Transit, "switch"}, {c.SwitchNS, c.Transit, "switch"}, {c.GatewayNS, c.Gateway, "gateway"}} {
-		link, err := ownedLink(c, where.ns, where.device, where.end)
+	gateway, err := linkNamespace(c.GatewayNS)
+	if err != nil {
+		return err
+	}
+	defer gateway.Close()
+	identity, err := namespaceIdentity(gateway)
+	if err != nil {
+		return err
+	}
+	if identity.Dev != s.Gateway.Dev || identity.Inode != s.Gateway.Inode {
+		return errors.New("gateway namespace changed")
+	}
+	return inNamespace(p.location, func() error {
+		if p.location == c.OwnerNS {
+			if err := verifyNamespace("", s.Owner); err != nil {
+				return err
+			}
+		}
+		current, err := netlink.LinkByName(c.Transit)
 		if err != nil {
 			return err
 		}
-		if link != nil {
-			return inNamespace(where.ns, func() error { return netlink.LinkDel(link) })
+		a, b := current.Attrs(), p.left.Attrs()
+		peerID, err := netlink.GetNetNsIdByFd(int(gateway))
+		if err != nil {
+			return err
 		}
+		if current.Type() != "veth" || a.Index != b.Index || a.ParentIndex != p.right.Attrs().Index || a.Alias != b.Alias || !bytes.Equal(a.HardwareAddr, b.HardwareAddr) || peerID < 0 || a.NetNsID != peerID {
+			return errors.New("local pair changed during cleanup")
+		}
+		return change(current)
+	})
+}
+
+func removePair(s *linkState) error {
+	pair, err := verifiedPair(s)
+	if err != nil || pair == nil {
+		return err
 	}
-	return nil
+	return pair.withTransit(s, netlink.LinkDel)
 }
 
 // Repair requires Egress to be stopped and uses vSwitch's atomic normal Stop
 // gate: it refuses allocated ports and reserves free ports before teardown.
 func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateForPrepare(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {
@@ -703,6 +867,9 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 	if !s.Installed {
 		return nil, errors.New("incomplete local pair installation: check, uninstall and prepare before starting the switch")
 	}
+	if err := s.checkDistinctNamespaces(); err != nil {
+		return nil, err
+	}
 	// Reserve/drain before rebuilding a lost namespace or endpoint. Release is
 	// independent of the caller namespace and atomically rejects active ports.
 	for _, entry := range []struct {
@@ -719,6 +886,9 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 		}
 	} else if !vswitch.IsNotExist(statusErr) {
 		return nil, statusErr
+	}
+	if _, err = verifiedPair(s); err != nil {
+		return nil, err
 	}
 	if _, err = vswitch.ReleasePorts(c.Switch, vswitch.ReleaseOptions{}); err != nil && !vswitch.IsNotExist(err) {
 		return nil, err
@@ -798,7 +968,51 @@ func removeOwnedNamespace(name string, record namespaceRecord) error {
 	}
 	return netns.DeleteNamed(name)
 }
-func UninstallLink(c LinkConfig) error {
+func UninstallLink(c LinkConfig) error { return uninstallLink(c, nil) }
+
+// UninstallLinkWithBlockedRuntime is for a stopped deployment whose own
+// retained regular file prevented GatewayRuntimeDir from ever being created.
+// The manager must hold its deployment lock, verify that consumers are gone
+// and pass the open file from that generation. An existing runtime directory
+// (including one with a busy owner.lock) is never accepted on this path.
+func UninstallLinkWithBlockedRuntime(c LinkConfig, blocker *os.File) error {
+	if blocker == nil {
+		return errors.New("missing deployment file")
+	}
+	return uninstallLink(c, blocker)
+}
+
+func verifyBlockedRuntime(dir string, blocker *os.File) error {
+	expected, err := blocker.Stat()
+	if err != nil {
+		return err
+	}
+	st, ok := expected.Sys().(*syscall.Stat_t)
+	if !ok || !expected.Mode().IsRegular() || st.Uid != uint32(os.Geteuid()) || expected.Mode().Perm()&0077 != 0 {
+		return errors.New("invalid deployment file")
+	}
+	if strings.Contains(dir+"/", "/../") {
+		return errors.New("ambiguous gateway runtime path")
+	}
+	path := "/"
+	for _, part := range strings.Split(filepath.Clean(dir), "/") {
+		path = filepath.Join(path, part)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			continue
+		}
+		if info.Mode().IsRegular() && os.SameFile(info, expected) {
+			return nil
+		}
+		break
+	}
+	return errors.New("gateway runtime is not blocked by the retained file")
+}
+
+func uninstallLink(c LinkConfig, blocker *os.File) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
@@ -814,11 +1028,15 @@ func UninstallLink(c LinkConfig) error {
 	if err != nil {
 		return err
 	}
-	gateway, err := stoppedGateway(c)
-	if err != nil {
+	if blocker == nil {
+		gateway, err := stoppedGateway(c)
+		if err != nil {
+			return err
+		}
+		defer gateway.Close()
+	} else if err := verifyBlockedRuntime(c.GatewayRuntimeDir, blocker); err != nil {
 		return err
 	}
-	defer gateway.Close()
 	status, err := vswitch.Status(c.Switch)
 	if err == nil {
 		return fmt.Errorf("stop managed vSwitch before uninstall (active ports %d)", status.PortsUsed)
@@ -826,45 +1044,8 @@ func UninstallLink(c LinkConfig) error {
 	if !vswitch.IsNotExist(err) {
 		return err
 	}
-	if !s.Installed {
-		left, err := pendingPair(s)
-		if err != nil {
-			return err
-		}
-		if left != nil {
-			if err := inNamespace(c.OwnerNS, func() error {
-				// The name might have been rebound after the two-end check.
-				if err := verifyNamespace("", s.Owner); err != nil {
-					return err
-				}
-				if err := verifyNamespace(c.GatewayNS, s.Gateway); err != nil {
-					return err
-				}
-				current, err := netlink.LinkByName(c.Transit)
-				if err != nil {
-					return err
-				}
-				a, b := current.Attrs(), left.Attrs()
-				if current.Type() != "veth" || a.Index != b.Index || a.ParentIndex != b.ParentIndex || a.Alias != b.Alias || !bytes.Equal(a.HardwareAddr, b.HardwareAddr) {
-					return errors.New("partial local pair changed during cleanup")
-				}
-				return netlink.LinkDel(current)
-			}); err != nil {
-				return err
-			}
-		}
-	} else {
-		for _, entry := range []struct {
-			name   string
-			record namespaceRecord
-		}{{c.OwnerNS, s.Owner}, {c.GatewayNS, s.Gateway}} {
-			if err = verifyNamespace(entry.name, entry.record); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		if err = removePair(s); err != nil {
-			return err
-		}
+	if err = removePair(s); err != nil {
+		return err
 	}
 	s.PendingMAC = nil
 	s.Installed = false

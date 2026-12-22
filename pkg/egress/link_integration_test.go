@@ -6,13 +6,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 )
 
 func testLink(t *testing.T, suffix string) LinkConfig {
@@ -132,6 +134,73 @@ func TestLocalLinkFailedPrepareReclaimsOnlyNewNamespace(t *testing.T) {
 
 // A node manager already owns a stable primary namespace. It must not need a
 // competing owner or a change to the existing vSwitch start/stop contract.
+func TestLocalLinkRejectsNamespaceAliases(t *testing.T) {
+	for _, pair := range []string{"owner-switch", "current-switch", "gateway-switch", "owner-gateway"} {
+		t.Run(pair, func(t *testing.T) {
+			c := testLink(t, "b")
+			borrowedNamespaces(t, c)
+			owner := c.OwnerNS
+			source := owner
+			if pair == "gateway-switch" {
+				source = c.GatewayNS
+			}
+			if pair == "current-switch" {
+				c.OwnerNS = ""
+			}
+			// All original names and the borrowed alias must survive rejection.
+			alias := filepath.Join("/var/run/netns", c.SwitchNS)
+			if err := os.WriteFile(alias, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mount(filepath.Join("/var/run/netns", source), alias, "", unix.MS_BIND, ""); err != nil {
+				t.Fatal(err)
+			}
+			attempt := c
+			if pair == "owner-gateway" {
+				attempt.SwitchNS, attempt.GatewayNS = c.GatewayNS, c.SwitchNS
+			}
+			err := inNamespace(owner, func() error {
+				if _, err := PrepareLink(attempt); err == nil || !strings.Contains(err.Error(), "distinct network namespaces") {
+					return fmt.Errorf("alias accepted or detected too late: %v", err)
+				}
+				for _, name := range []string{owner, c.GatewayNS, c.SwitchNS} {
+					if err := inNamespace(name, func() error {
+						for _, dev := range []string{c.Transit, c.Gateway} {
+							if _, err := netlink.LinkByName(dev); !errors.As(err, new(netlink.LinkNotFoundError)) {
+								return fmt.Errorf("unexpected device %s in %s: %v", dev, name, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readLinkState(attempt); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed prepare left state: %v", err)
+			}
+			if err := unix.Unmount(alias, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(alias); err != nil {
+				t.Fatal(err)
+			}
+			if err := inNamespace(owner, func() error {
+				if _, err := PrepareLink(c); err != nil {
+					return err
+				}
+				return UninstallLink(c)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestLocalLinkRetainedCurrentOwner(t *testing.T) {
 	c := testLink(t, "p")
 	originalOwner := c.OwnerNS
@@ -140,13 +209,16 @@ func TestLocalLinkRetainedCurrentOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.OwnerNS = ""
+	c.SwitchNS = "current-owner"
 	err := inNamespace(originalOwner, func() error {
-		status, err := PrepareLink(c)
-		if err != nil {
-			return err
-		}
-		if !status.PairValid || status.SwitchEndpoint != "current-owner" {
-			return fmt.Errorf("unexpected pair: %+v", status)
+		for range 2 {
+			status, err := PrepareLink(c)
+			if err != nil {
+				return err
+			}
+			if !status.PairValid || status.RecoveryRequired || status.SwitchEndpoint != "current-owner" {
+				return fmt.Errorf("unexpected pair: %+v", status)
+			}
 		}
 		return nil
 	})
@@ -369,5 +441,236 @@ func TestLocalLinkNamespacePublication(t *testing.T) {
 				t.Fatalf("leaked namespace %s: %v", name, err)
 			}
 		})
+	}
+}
+
+func TestLocalLinkInstalledConflicts(t *testing.T) {
+	for _, step := range []string{"renamed", "gateway-alias", "repair"} {
+		t.Run(step, func(t *testing.T) {
+			c := testLink(t, "f")
+			borrowedNamespaces(t, c)
+			if _, err := PrepareLink(c); err != nil {
+				t.Fatal(err)
+			}
+			change := func(ns, name, value string) {
+				t.Helper()
+				if err := inNamespace(ns, func() error {
+					link, err := netlink.LinkByName(name)
+					if err != nil {
+						return err
+					}
+					if step == "renamed" {
+						if err := netlink.LinkSetDown(link); err != nil {
+							return err
+						}
+						return netlink.LinkSetName(link, value)
+					}
+					return netlink.LinkSetAlias(link, value)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			file := filepath.Join(c.StateDir, "state.json")
+			before, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step == "renamed" {
+				change(c.OwnerNS, c.Transit, "moved1")
+				change(c.GatewayNS, c.Gateway, "moved2")
+			} else {
+				change(c.GatewayNS, c.Gateway, "foreign")
+			}
+			if step == "repair" {
+				_, err = RepairLink(c, &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit})
+			} else {
+				err = UninstallLink(c)
+			}
+			if err == nil || (step == "repair" && !strings.Contains(err.Error(), "foreign alias")) {
+				t.Fatalf("expected installed pair conflict, got %v", err)
+			}
+			after, err := os.ReadFile(file)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("changed installed record: %v", err)
+			}
+			if step == "renamed" {
+				change(c.OwnerNS, "moved1", c.Transit)
+				change(c.GatewayNS, "moved2", c.Gateway)
+			} else {
+				change(c.GatewayNS, c.Gateway, alias(c, "gateway"))
+			}
+			st, err := CheckLink(c)
+			if err != nil || !st.PairValid {
+				t.Fatalf("lost pair: %+v %v", st, err)
+			}
+			for range 2 {
+				if err := UninstallLink(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalLinkBlockedRuntime(t *testing.T) {
+	c := testLink(t, "u")
+	borrowedNamespaces(t, c)
+	c.GatewayRuntimeDir = filepath.Join(c.StateDir, "state.json", "gateway")
+	prepareLegacyLink(t, c)
+	if UninstallLink(c) == nil {
+		t.Fatal("ordinary uninstall accepted invalid runtime")
+	}
+	for _, file := range []string{"lock", "state.json"} {
+		f, err := os.Open(filepath.Join(c.StateDir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = UninstallLinkWithBlockedRuntime(c, f)
+		f.Close()
+		if (err == nil) != (file == "state.json") {
+			t.Fatalf("blocker %s: %v", file, err)
+		}
+	}
+	c.GatewayRuntimeDir = filepath.Join(c.StateDir, "service")
+	if _, err := PrepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := stoppedGateway(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if UninstallLinkWithBlockedRuntime(c, lock) == nil || UninstallLink(c) == nil {
+		t.Fatal("accepted running gateway")
+	}
+	lock.Close()
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalLinkReturnAfterLegacyUnpin(t *testing.T) {
+	c := testLink(t, "v")
+	borrowedNamespaces(t, c)
+	if _, err := PrepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := linkNamespace(c.SwitchNS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.Close()
+	var original []byte
+	if err := inNamespace(c.OwnerNS, func() error {
+		link, err := netlink.LinkByName(c.Transit)
+		if err != nil {
+			return err
+		}
+		original = bytes.Clone(link.Attrs().HardwareAddr)
+		return netlink.LinkSetNsFd(link, int(ns))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dummy(t, c.OwnerNS, c.Transit, false)
+	if err := StopLocalSwitch(c); err == nil {
+		t.Fatal("accepted return conflict")
+	}
+	dummy(t, c.OwnerNS, c.Transit, true)
+	if st, err := CheckLink(c); err != nil || !st.PairValid || !st.RecoveryRequired || st.SwitchRunning {
+		t.Fatalf("legacy state: %+v %v", st, err)
+	}
+	for range 2 {
+		if err := StopLocalSwitch(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link, err := findLink(c.OwnerNS, c.Transit)
+	if err != nil || link == nil || !bytes.Equal(original, link.Attrs().HardwareAddr) {
+		t.Fatalf("original endpoint did not return: %v", err)
+	}
+	if st, err := CheckLink(c); err != nil || !st.PairValid || st.RecoveryRequired || st.SwitchRunning {
+		t.Fatalf("returned state: %+v %v", st, err)
+	}
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Reproduce the pre-validation write order without forging the on-disk
+// record. Current entry points must reject the same config before any write.
+func prepareLegacyLink(t *testing.T, c LinkConfig) {
+	t.Helper()
+	if _, err := PrepareLink(c); err == nil {
+		t.Fatal("accepted conflicting directories")
+	}
+	if _, err := os.Lstat(c.StateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created state before validation", err)
+	}
+	lock, err := linkLock(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if _, err := prepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalLinkLegacyOwnerLockDirectory(t *testing.T) {
+	for _, suffix := range []string{"", "inner"} {
+		t.Run("owner.lock/"+suffix, func(t *testing.T) {
+			c := testLink(t, "b")
+			borrowedNamespaces(t, c)
+			path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
+			c.StateDir = filepath.Join(path, suffix)
+			prepareLegacyLink(t, c)
+			fd, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fd.Close()
+			if err := unix.Flock(int(fd.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			if err := UninstallLink(c); err == nil {
+				t.Fatal("ignored busy lock")
+			}
+			if st, err := CheckLink(c); err != nil || !st.PairValid {
+				t.Fatalf("lost pair: %+v %v", st, err)
+			}
+			if err := unix.Flock(int(fd.Fd()), unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := UninstallLink(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			info, err := os.Lstat(path)
+			prior, e := fd.Stat()
+			if err != nil || e != nil || !os.SameFile(info, prior) {
+				t.Fatal("replaced lock directory")
+			}
+		})
+	}
+	c := testLink(t, "z")
+	borrowedNamespaces(t, c)
+	if _, err := PrepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
+	if err := os.MkdirAll(foreign, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if UninstallLink(c) == nil {
+		t.Fatal("accepted foreign directory")
+	}
+	if err := os.Remove(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
 	}
 }

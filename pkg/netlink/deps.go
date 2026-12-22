@@ -44,9 +44,10 @@ var (
 	netlinkRouteAdd = netlink.RouteAdd
 
 	// Qdisc operations
-	netlinkQdiscList = netlink.QdiscList
-	netlinkQdiscAdd  = netlink.QdiscAdd
-	netlinkQdiscDel  = netlink.QdiscDel
+	netlinkQdiscList    = netlink.QdiscList
+	netlinkIngressBlock = clsactIngressBlock
+	netlinkQdiscAdd     = netlink.QdiscAdd
+	netlinkQdiscDel     = netlink.QdiscDel
 
 	// Filter operations
 	netlinkFilterList = netlink.FilterList

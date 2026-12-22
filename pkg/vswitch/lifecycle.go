@@ -653,6 +653,11 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 		rand.Read(cs.linkOwner)
 		cs.linkOwner[0] = cs.linkOwner[0]&0xfc | 2
 		meta.LinkOwner = cs.linkOwner
+		meta.IngressNX, err = sharedProgramID(objects.Programs.IngressNX)
+		if err != nil {
+			cs.cleanup(cfg, switchNs, objects)
+			return nil, fmt.Errorf("record port ingress: %w", err)
+		}
 		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
 			err = SaveMetadata(objects.Maps.Metadata, meta)
 		}

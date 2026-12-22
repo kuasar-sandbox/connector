@@ -367,6 +367,9 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		if b.Activating {
 			return nil, fmt.Errorf("shared Transit activation incomplete")
 		}
+		if err := switchNs.Do(meta.checkPortFilter); err != nil {
+			return nil, err
+		}
 		if err := switchNs.Do(b.CheckTransitIngress); err != nil {
 			return nil, err
 		}
@@ -470,6 +473,9 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			}
 			if err = netlinkSetMTUInNs(switchNs, name, b.PortMTU); err != nil {
 				return nil, fmt.Errorf("shared port MTU: %w", err)
+			}
+			if err := w.ensurePortUp(slotID, opts.Mode, newIfindex); err != nil {
+				return nil, err
 			}
 		}
 		// ── Unified tail: update slot and reverse index in correct order ──

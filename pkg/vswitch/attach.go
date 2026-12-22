@@ -174,7 +174,7 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 		}
 		defer toNs.Close()
 
-		if err := s.checkPortMove(slotID, portNs, portNs); err != nil {
+		if err := s.checkPortMove(slotID, portNs, portNs, false); err != nil {
 			rollbackClaim()
 			return nil, err
 		}
@@ -394,7 +394,19 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 
 	// Read current InnerIP atomically
 	currentIP := s.mmapSlots.GetInnerIP(slotID)
-	if IsSlotFreeOrReserved(currentIP) {
+	// A force reservation may have taken over after Attach moved the
+	// guest end. Only an explicit, verified return is allowed while Reserved.
+	returning := currentIP == InnerIPReserved && s.meta != nil && s.meta.Shared != nil && !opts.SkipDevice && opts.FromNetNS != ""
+	if returning {
+		lock, err := acquireCurrentSwitchControlLock(s)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
+		if s.mmapSlots.GetInnerIP(slotID) != InnerIPReserved || SlotPortKind(s.mmapSlots.GetSlot(slotID)) != PortKindVeth {
+			return fmt.Errorf("port %d: %w", opts.Port, ErrPortNotAttached)
+		}
+	} else if IsSlotFreeOrReserved(currentIP) {
 		return fmt.Errorf("port %d: %w", opts.Port, ErrPortNotAttached)
 	}
 	// Tap-mode ports never move between namespaces (the sandbox holds an fd,
@@ -417,7 +429,7 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 		_, alreadyInPortNs := netnsGetLinkInNs(portNs, portName)
 
 		if alreadyInPortNs == nil {
-			if err := s.checkPortMove(slotID, portNs, portNs); err != nil {
+			if err := s.checkPortMove(slotID, portNs, portNs, returning); err != nil {
 				return err
 			}
 		} else {
@@ -432,7 +444,7 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 			}
 			defer fromNs.Close()
 
-			if err := s.checkPortMove(slotID, portNs, fromNs); err != nil {
+			if err := s.checkPortMove(slotID, portNs, fromNs, returning); err != nil {
 				return err
 			}
 			if err := netnsMoveDevice(portName, fromNs, portNs); err != nil {
@@ -442,6 +454,10 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 		// else: device already in port namespace, skip move (idempotent)
 	}
 
+	if returning {
+		// Only Provision can publish this port again.
+		return nil
+	}
 	// Respect an observed administrative takeover without clearing its state.
 	// The management Reserved -> Free boundary is not crossed by this operation.
 	if observed := s.mmapSlots.GetInnerIP(slotID); observed != currentIP {

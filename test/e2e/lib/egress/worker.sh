@@ -134,6 +134,39 @@ ip -n plane link del other0
 baseline
 echo 'shared TAP and veth reject foreign devices, stale indices and peer changes'
 
+# The ingress program on the anchor does not prove that this port
+# actually uses its block. Neither an existing clsact nor a different
+# block authorizes publication or replacement of unrelated filters.
+"${ctl[@]}" start "${base[@]}" --mode=tap --reserved >/dev/null
+for port in 1 2; do "${ctl[@]}" provision sw --mode=tap --port="$port" >/dev/null; done
+for block in none 101; do
+    tc -n plane qdisc del dev sw-t1 clsact
+    if [[ $block == none ]]; then
+        tc -n plane qdisc add dev sw-t1 clsact
+    else
+        tc -n plane qdisc add dev sw-t1 ingress_block "$block" clsact
+    fi
+    tc -n plane filter add dev sw-t1 egress pref 91 protocol ip matchall action pass
+    if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
+    if "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=10.1.0.1 >/run/err 2>&1; then exit 1; fi
+    grep -q 'ingress block' /run/err
+    "${ctl[@]}" attach sw --port=2 --generation=1 --inner-ip=10.1.0.2 >/dev/null
+    "${ctl[@]}" detach sw --port=2
+    "${ctl[@]}" reserve sw --port=1 >/dev/null
+    if "${ctl[@]}" provision sw --mode=tap --port=1 >/run/err 2>&1; then exit 1; fi
+    grep -q 'ingress block' /run/err
+    tc -n plane filter show dev sw-t1 egress >/run/filters
+    grep -q 'pref 91' /run/filters
+    tc -n plane qdisc del dev sw-t1 clsact
+    "${ctl[@]}" provision sw --mode=tap --port=1 >/dev/null
+    "${ctl[@]}" status sw --ready >/dev/null
+    "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=10.1.0.1 >/dev/null
+    "${ctl[@]}" detach sw --port=1
+done
+"${ctl[@]}" stop sw
+baseline
+echo 'shared TAP publication and readiness require the actual ingress block'
+
 for device in sw-m0 sw-dummy; do
     "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
     mac=$(ip -n plane -j link show "$device" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')

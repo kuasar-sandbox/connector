@@ -352,6 +352,34 @@ except TimeoutError:print('timeout')'''
         through(4,'198.19.0.1')
         reload_area(initial)
         through(5,'192.0.2.1')
+        # Pause the independent Pool while retaining Linux ownership.
+        run(*ip,'route','del','203.0.113.0/24','dev',out)
+        run(*ip,'route','del','192.0.2.0/24','dev',out)
+        paused=wait_status(lambda st:st['shared_uplinks'][key]['mtu_error'])
+        def assert_paused(st):
+            private=st['shared_uplinks'][key]['pool_interface']
+            flags=json.loads(run(*ip,'-j','link','show',private).stdout)[0]['flags']
+            check('standalone exit stays paused without isolation',
+                  st['shared_uplinks'][key]['mtu_error'] and not st['disabled_interfaces'] and 'UP' not in flags,
+                  [flags,st['shared_uplinks'][key]])
+        assert_paused(paused)
+        migrated=reload_area(moved)
+        assert_paused(migrated)
+        state=migrated['shared_uplinks'][key]
+        check('paused exit stops allocating',state['udp']==0 and state['tcp']==0,state)
+        through(6,'198.19.0.1')
+        revoked=copy.deepcopy(moved)
+        revoked['acl']=[{'action':'deny'}]
+        assert_paused(reload_area(revoked))
+        wait_status(lambda st:st['shared_uplinks'][key]['draining']==0)
+        assert_paused(reload_area(moved))
+        through(7,'198.19.0.1')
+        denied=reload_area(initial,ok=False)
+        check('paused exit rejects new allocations',denied['shared_uplinks'][key]['udp']==0,denied)
+        write_json(areafile,moved)
+        run(*ip,'route','add','192.0.2.0/24','dev',out,'src','192.0.2.1')
+        run(*ip,'route','add','203.0.113.0/24','via','192.0.2.2','dev',out)
+        wait_status(lambda st:not st['shared_uplinks'][key]['mtu_error'])
     def fragment_handoff():
         for n,(order,values,want) in enumerate([((0,1),(0xa2,3),'163'),((1,0),(0xa2,3),'163'),
                                                 ((0,1),(0xa0,2),'no'),((1,0),(0xa0,2),'no')]):
@@ -637,6 +665,20 @@ except TimeoutError:print('timeout')'''
             check_policy_mac(args.shared_pool)
         if args.shared and not args.shared_pool:
             if args.locator=='port' and not fixed and not args.transit_offloads:
+                route=['ip','-n',names['eg'],'route']
+                run(*route,'del','default','dev',gateway)
+                paused=wait_status(lambda st:st['shared_uplinks'][gateway]['mtu_error'])
+                time.sleep(2.1)
+                paused=status()
+                run(*route,'add','default','via','198.18.0.2','dev',gateway,'onlink')
+                check('route loss pauses shared Geneve without isolation',
+                      paused['shared_uplinks'][gateway]['mtu_error'] and not paused['disabled_interfaces'],
+                      [paused['disabled_interfaces'],paused['shared_uplinks']])
+                restored=wait_status(lambda st:not st['shared_uplinks'][gateway]['mtu_error'])
+                resumed=call('ga','a1',31000,'203.0.113.11')
+                check('same Geneve instance resumes existing session after route recovery',
+                      not restored['disabled_interfaces'] and restored['native_pid']==paused['native_pid']
+                      and restored['pid']==paused['pid'] and resumed['ok'] and resumed['reply']['peer']==a1['reply']['peer'],resumed)
                 peer=['ip','-n',names['rt'],'link','set',tag+'rs']
                 run(*peer,'down')
                 check('lost transit carrier rejects readiness',
@@ -797,6 +839,18 @@ except ConnectionRefusedError:print("unreachable")''')
                 sample=call('gb','dnat',31300,'198.18.1.1',port=53,data='M'*1339)
                 state=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300)['shared_uplinks'][poolkey]
                 check('destination MTU rejection is counted independently',not sample['ok'] and state['mtu_egress_drops']>baseline and state['reload_egress_drops']==0,state)
+                # A miss is not confirmation that this path can carry a
+                # full datagram. Preserve the cached exception while the
+                # destination is unreachable and recover before new traffic.
+                policy=['ip','-n',names['eg'],'rule']
+                target=['priority','42','to','203.0.113.11/32','unreachable']
+                run(*policy,'add',*target)
+                wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1500)
+                run(*policy,'del',*target)
+                cached=run('ip','-n',names['eg'],'route','get','203.0.113.11').stdout
+                check('kernel exception survives temporary policy miss','mtu 1300' in cached,cached)
+                resumed=wait_status(lambda st:st['shared_uplinks'][poolkey]['uplink_mtu']==1300,timeout=4)['shared_uplinks'][poolkey]
+                check('destination exception restored before new traffic',resumed['mtu_egress_drops']==state['mtu_egress_drops'],resumed)
                 # A temporary ceiling from another policy table must not
                 # evict the destination exception before it expires.
                 other_path=['table','241','203.0.113.99/32','via','198.18.0.2','dev',gateway,'onlink','mtu',1200]
@@ -930,7 +984,7 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
             check('fresh Pool recovers after kill',call('ga','a1',31000,'203.0.113.11')['ok'])
             if args.workers==1 and not args.transit_offloads:
                 for role,field in [('Reinject','Tap'),('AfterPacket','Private'),('TapDown','Tap'),
-                                   ('HostDown','Host'),('HostMTU','Host')]:
+                                   ('PrivateDown','Private'),('HostDown','Host'),('HostMTU','Host')]:
                     healthy=call('ga','y1',31100,'203.0.113.12')
                     assert healthy['ok']
                     bindings=json.loads((runtime_dir/'shared.json').read_text())
@@ -940,7 +994,7 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
                     rules=run('ip','netns','exec',names['eg'],*ingress).stdout
                     program=pool[{'Tap':'Reinject','Private':'AfterPacket','Host':'Outbound'}[field]]
                     assert 'id '+str(program)+' ' in rules, rules
-                    if role in ('TapDown','HostDown','HostMTU'):
+                    if role in ('TapDown','PrivateDown','HostDown','HostMTU'):
                         change=['mtu','1300'] if role=='HostMTU' else ['down']
                         run('ip','-n',names['eg'],'link','set',dev,*change)
                         assert 'id '+str(program)+' ' in run('ip','netns','exec',names['eg'],*ingress).stdout
@@ -1040,6 +1094,15 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
         busy=stop_switch(check=False)
         check('normal stop refuses active sandboxes',busy.returncode!=0)
         for who,port in [('ga',1),('gb',2)]:ctl('vswitch','detach',switch,'--port='+str(port),'--from-netns='+names[who])
+        if not args.remote and args.locator=='port' and args.encap=='ether':
+            owner=['ip','-n',names['ow'],'link']
+            run(*owner,'add',transit,'type','dummy')
+            blocked=stop_switch(check=False)
+            check('occupied return name leaves managed Transit and switch intact',
+                  blocked.returncode!=0 and (Path('/sys/fs/bpf')/switch/'metadata').exists()
+                  and run('ip','-n',names['sw'],'link','show',transit,check=False).returncode==0,
+                  blocked.stderr)
+            run(*owner,'del',transit)
         stop_switch()
         state=switch_state()
         check('stop returns original pair to stable owner',state['pair_valid'] and state['switch_endpoint']==names['ow'],state)

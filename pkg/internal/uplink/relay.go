@@ -202,11 +202,15 @@ func (r *Relay) Isolate() error {
 	r.isolated = true
 	return nil
 }
-func (r *Relay) Check() error {
+func (r *Relay) Check() error { return r.CheckHealth(false) }
+
+// CheckHealth allows only the private receiver's expected admin-down state
+// while VPP has paused this path. Device identity and TC remain mandatory.
+func (r *Relay) CheckHealth(receiverPaused bool) error {
 	if r.isolated {
 		return fmt.Errorf("shared uplink %s isolated pending restart", r.Main.Name)
 	}
-	return r.Binding.Check()
+	return r.Binding.check(receiverPaused)
 }
 
 // Reserve acquires all additions before changing any live socket. On reload,

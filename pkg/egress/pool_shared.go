@@ -27,7 +27,13 @@ func poolUses(c *Config, name string) bool {
 }
 
 func (s *sharedGateways) outside(c *Config, next *Config, i Interface, r *uplink.Relay) error {
-	if err := r.Check(); err != nil {
+	used := poolUses(c, i.Name)
+	paused := s.paths[r.Private.Name].failure != ""
+	if used && paused {
+		return fmt.Errorf("shared Pool interface %s is paused", i.Name)
+	}
+	// Keep validating ownership and filters while draining a paused exit.
+	if err := r.CheckHealth(!used && paused); err != nil {
 		return err
 	}
 	var explicit []uint16
@@ -43,7 +49,7 @@ func (s *sharedGateways) outside(c *Config, next *Config, i Interface, r *uplink
 		}
 		entry.geneve = g.Private.Name
 	}
-	if poolUses(c, i.Name) {
+	if used {
 		ports, err := r.ReservePool(explicit, genevePorts(c, i.Name), i.ExclusiveProtocols)
 		if err != nil {
 			return err

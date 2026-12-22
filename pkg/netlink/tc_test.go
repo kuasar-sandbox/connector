@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // mockQdisc implements netlink.Qdisc interface for testing
@@ -27,6 +28,7 @@ func saveTCDeps() func() {
 	origLinkByName := netlinkLinkByName
 	origQdiscList := netlinkQdiscList
 	origQdiscAdd := netlinkQdiscAdd
+	origIngressBlock := netlinkIngressBlock
 	origQdiscDel := netlinkQdiscDel
 	origFilterList := netlinkFilterList
 	origFilterAdd := netlinkFilterAdd
@@ -36,6 +38,7 @@ func saveTCDeps() func() {
 		netlinkLinkByName = origLinkByName
 		netlinkQdiscList = origQdiscList
 		netlinkQdiscAdd = origQdiscAdd
+		netlinkIngressBlock = origIngressBlock
 		netlinkQdiscDel = origQdiscDel
 		netlinkFilterList = origFilterList
 		netlinkFilterAdd = origFilterAdd
@@ -441,12 +444,22 @@ func TestAddClsactWithBlock(t *testing.T) {
 		}
 	})
 
-	t.Run("already exists is ignored", func(t *testing.T) {
-		netlinkQdiscAdd = func(qdisc netlink.Qdisc) error {
-			return syscall.EEXIST
+	t.Run("existing qdisc must match", func(t *testing.T) {
+		netlinkQdiscAdd = func(netlink.Qdisc) error { return syscall.EEXIST }
+		for _, block := range []uint32{100, 0, 101} {
+			netlinkIngressBlock = func(index int) (uint32, error) {
+				if index != 42 {
+					t.Fatal("queried wrong link")
+				}
+				return block, nil
+			}
+			if err := AddClsactWithBlock(42, 100); (err == nil) != (block == 100) {
+				t.Errorf("block %d: %v", block, err)
+			}
 		}
-		if err := AddClsactWithBlock(42, 100); err != nil {
-			t.Errorf("expected no error for EEXIST, got: %v", err)
+		netlinkIngressBlock = func(int) (uint32, error) { return 0, syscall.EIO }
+		if !errors.Is(AddClsactWithBlock(42, 100), syscall.EIO) {
+			t.Error("ignored qdisc query failure")
 		}
 	})
 
@@ -489,6 +502,48 @@ func TestAddBlockFilter(t *testing.T) {
 		}()
 		_ = AddBlockFilter(100, nil)
 	})
+}
+
+func TestCheckBlockProgram(t *testing.T) {
+	defer saveTCDeps()()
+	var chain uint32
+	prog := netlink.BpfFilter{
+		FilterAttrs: netlink.FilterAttrs{Priority: TCFilterPriority, Protocol: unix.ETH_P_ALL},
+		Id:          17, DirectAction: true,
+	}
+	var active netlink.BpfFilter
+	netlinkFilterList = func(link netlink.Link, parent uint32) ([]netlink.Filter, error) {
+		if link.Attrs().Index != TCM_IFINDEX_MAGIC_BLOCK || parent != 100 {
+			t.Fatalf("wrong block query: %v %v", link, parent)
+		}
+		return []netlink.Filter{&netlink.BpfFilter{Id: 18}, &active}, nil
+	}
+	active = prog
+	if err := CheckBlockProgram(100, 17); err != nil {
+		t.Fatal(err)
+	}
+	active.Chain = &chain
+	if err := CheckBlockProgram(100, 17); err != nil {
+		t.Fatal(err)
+	}
+	chain = 1
+	for name, alter := range map[string]func(){
+		"program":  func() { active.Id++ },
+		"priority": func() { active.Priority++ },
+		"protocol": func() { active.Protocol = unix.ETH_P_IP },
+		"action":   func() { active.DirectAction = false },
+		"chain":    func() { active.Chain = &chain },
+	} {
+		active = prog
+		alter()
+		if err := CheckBlockProgram(100, 17); err == nil {
+			t.Errorf("accepted changed %s", name)
+		}
+	}
+	active = netlink.BpfFilter{}
+	if err := CheckBlockProgram(100, 0); err == nil {
+		t.Error("accepted unknown program ID")
+	}
 }
 
 func TestHasBlockFilter(t *testing.T) {
