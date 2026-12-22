@@ -18,7 +18,10 @@ type LocalReceiver struct {
 // ValidateActive also compares the candidate with retained switch pins.
 // Call Validate alone for offline checks and before initial preparation.
 func (r LocalReceiver) ValidateActive(gateway *Config) error {
-	if err := r.Validate(gateway); err != nil {
+	// Check the requested link first, but match attachments only against
+	// the effective sender. An omitted base can reuse a historical zero
+	// even though a newly created switch would use the default port.
+	if err := checkSwitchConfig(r.Link, r.Switch); err != nil {
 		return err
 	}
 	active, err := r.Switch.WithRetainedTransit()
@@ -83,12 +86,12 @@ func (a Attachment) acceptsSwitch(sw *vswitch.Config) bool {
 	}
 	// VNI and TLV use the standard port. A dedicated port locator with
 	// no explicit ranges accepts every non-zero destination port.
-	if len(a.GenevePorts) == 0 {
-		return true
-	}
 	base := uint32(sw.GenevePortBase)
-	first := vswitch.GeneveWirePort(sw.GeneveLocator, base, 0)
 	last := vswitch.GeneveWirePort(sw.GeneveLocator, base, sw.NumPorts-1)
+	if len(a.GenevePorts) == 0 {
+		return last != 0 // a historical one-slot switch may send only to port zero
+	}
+	first := vswitch.GeneveWirePort(sw.GeneveLocator, base, 0)
 	for _, p := range a.GenevePorts {
 		if p.first <= last && first <= p.last {
 			return true

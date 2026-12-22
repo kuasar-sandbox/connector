@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -604,6 +606,88 @@ func TestLocalLinkNestedBindMounts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLocalLinkRetainedPortBase(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root and network namespaces")
+	}
+	// Construct the historical wire layout only on a private switch.
+	if os.Getenv("CONNECTOR_LEGACY_BASE_FIXTURE") != "1" {
+		cmd := exec.Command("unshare", "--net", "--mount", "--pid", "--fork", "--mount-proc", os.Args[0], "-test.run=^TestLocalLinkRetainedPortBase$", "-test.v", "-test.timeout=45s")
+		cmd.Env = append(os.Environ(), "CONNECTOR_LEGACY_BASE_FIXTURE=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated switch: %v\n%s", err, out)
+		}
+		return
+	}
+	if os.Getpid() != 1 {
+		t.Fatal("expected private PID namespace")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
+	must(unix.Mount("tmpfs", "/run", "tmpfs", 0, ""))
+	must(unix.Mount("bpf", "/sys/fs/bpf", "bpf", 0, ""))
+	c := testLink(t, "p")
+	c.OwnerNS = ""
+	var ns namespaceRecord
+	must(ensureNamespace(c.SwitchNS, &ns, nil))
+	_, err := PrepareLink(c)
+	must(err)
+	cfg := testLocalSender(c)
+	cfg.GenevePortBase = 0 // omitted in the switch file
+	must(cfg.ValidateReserved())
+	r := LocalReceiver{Link: c, Switch: cfg}
+	g := &Config{
+		RuntimeDir:  c.GatewayRuntimeDir,
+		Interfaces:  []Interface{{Name: c.Gateway, Address: "198.18.0.1/24", MTU: 9000}},
+		Attachments: []Attachment{{Interface: c.Gateway, Locator: "port", GenevePorts: portSet{{1, 127}}}},
+	}
+	if r.Validate(g) == nil || r.ValidateActive(g) == nil {
+		t.Fatal("fresh switch accepted historical ports")
+	}
+	_, err = vswitch.StartReserved(cfg)
+	must(err)
+	sw, err := vswitch.Open(c.Switch)
+	must(err)
+	// The same file implies the new default until the switch is retained
+	// with a historical base. Neither direction may use a union of ranges.
+	g.Attachments[0].GenevePorts = portSet{{50000, 50127}}
+	must(r.ValidateActive(g))
+	g.Attachments[0].GenevePorts = portSet{{1, 127}}
+	if r.ValidateActive(g) == nil {
+		t.Fatal("modern switch accepted historical ports")
+	}
+	wire := *sw.Config()
+	wire.GenevePortBase = 0
+	must(sw.Maps().Config.Update(uint32(0), &wire, ebpf.UpdateAny))
+	must(sw.Close())
+
+	must(r.ValidateActive(g))
+	g.Attachments[0].Peer = StringSet{"198.18.0.3"}
+	if r.ValidateActive(g) == nil {
+		t.Fatal("legacy port match bypassed source selection")
+	}
+	g.Attachments[0].Peer = nil
+	if cfg.GenevePortBase != vswitch.DefaultGenevePortBase || r.Validate(g) == nil {
+		t.Fatal("resolving retained ports changed the offline configuration")
+	}
+	explicit := testLocalSender(c)
+	explicit.GenevePortBase = vswitch.DefaultGenevePortBase
+	if err := (LocalReceiver{Link: c, Switch: explicit}).ValidateActive(g); !vswitch.IsConfigMismatch(err) {
+		t.Fatalf("explicit default must not match legacy zero: %v", err)
+	}
+	g.Attachments[0].GenevePorts = portSet{{50000, 50127}}
+	if r.ValidateActive(g) == nil {
+		t.Fatal("retained switch accepted fresh ports")
+	}
+	must(StopLocalSwitch(c))
+	must(UninstallLink(c))
 }
 
 func TestLocalLinkValidatesSwitchBeforeMutation(t *testing.T) {

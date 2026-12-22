@@ -60,6 +60,23 @@ func TestLocalReceiver(t *testing.T) {
 	}
 }
 
+func TestRetainedPortZero(t *testing.T) {
+	// Historical port-locator switches can start at zero. Even a
+	// dedicated wildcard receiver accepts only ports 1 through 65535.
+	sw := &vswitch.Config{GeneveLocator: vswitch.GeneveLocatorPort}
+	for _, ports := range []portSet{nil, {{1, 1}}} {
+		a := Attachment{Locator: "port", GenevePorts: ports}
+		sw.NumPorts = 1
+		if a.acceptsSwitch(sw) {
+			t.Errorf("port 0 matched %v", ports)
+		}
+		sw.NumPorts = 2
+		if !a.acceptsSwitch(sw) {
+			t.Errorf("port 1 did not match %v", ports)
+		}
+	}
+}
+
 func TestLocalReceiverSource(t *testing.T) {
 	for _, tc := range []struct {
 		address string
