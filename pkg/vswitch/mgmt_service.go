@@ -64,6 +64,34 @@ func MgmtServiceInfosFromStrings(ss []string) []MgmtServiceInfo {
 	return out
 }
 
+// A translation owns one unique key in each direction. Check the entire
+// set before updating either map, including calls made directly by SDK users.
+func validateMgmtKeys(services []*MgmtService) error {
+	if len(services) == 0 {
+		return nil
+	}
+	type endpoint struct {
+		ip   string
+		port uint16
+	}
+	fronts, backs := make(map[endpoint]*MgmtService), make(map[endpoint]*MgmtService)
+	for _, svc := range services {
+		if svc == nil || svc.VIP.To4() == nil || svc.TargetIP.To4() == nil || svc.VPort == 0 || svc.TargetPort == 0 {
+			return fmt.Errorf("invalid mgmt-service IPv4 endpoint or port")
+		}
+		front := endpoint{svc.VIP.String(), svc.VPort}
+		back := endpoint{svc.TargetIP.String(), svc.TargetPort}
+		if prev := fronts[front]; prev != nil {
+			return fmt.Errorf("mgmt-service VIP %s:%d is used by both %q and %q (must be unique)", svc.VIP, svc.VPort, prev, svc)
+		}
+		if prev := backs[back]; prev != nil {
+			return fmt.Errorf("mgmt-service target %s:%d is used by both %q and %q (must be unique)", svc.TargetIP, svc.TargetPort, prev, svc)
+		}
+		fronts[front], backs[back] = svc, svc
+	}
+	return nil
+}
+
 // WriteMgmtServices populates the egress (fwd) and ingress (rev) management
 // service NAT maps from the configured services. Keys and values are stored in
 // host byte order (matching the mgmt_cidr convention); the datapath converts at
@@ -72,6 +100,9 @@ func MgmtServiceInfosFromStrings(ss []string) []MgmtServiceInfo {
 // fwd: {VIP, vport, proto}        -> {targetIP, targetPort}
 // rev: {targetIP, targetPort, proto} -> {VIP, vport}
 func WriteMgmtServices(fwd, rev BPFMap, services []*MgmtService) error {
+	if err := validateMgmtKeys(services); err != nil {
+		return err
+	}
 	for _, svc := range services {
 		vip := bpf.IPToUint32(svc.VIP)
 		target := bpf.IPToUint32(svc.TargetIP)

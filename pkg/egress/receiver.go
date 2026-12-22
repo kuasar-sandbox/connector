@@ -80,6 +80,11 @@ func (a Attachment) acceptsSwitch(sw *vswitch.Config) bool {
 	if a.Locator != sw.GeneveLocator.String() {
 		return false
 	}
+	// With an unknown lease a direct return hop fixes the only possible
+	// sender address. It must also satisfy this attachment's peer selector.
+	if a.NextHop != "" && !sourcesOverlap(a.Peer, []string{a.NextHop}) {
+		return false
+	}
 	if sw.TransitAddr != nil && !sw.TransitAddrAuto {
 		sender := sw.TransitAddr.IP.String()
 		if (a.NextHop != "" && a.NextHop != sender) || !sourcesOverlap(a.Peer, []string{sender}) {

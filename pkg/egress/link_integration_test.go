@@ -690,6 +690,38 @@ func TestLocalLinkRetainedPortBase(t *testing.T) {
 	must(UninstallLink(c))
 }
 
+func TestLocalLinkRequiredNamespaces(t *testing.T) {
+	c := testLink(t, "n")
+	sw := testLocalSender(c)
+	if err := ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netns.DeleteNamed(c.SwitchNS) })
+	sw.PortNetNS = c.Switch + "absent"
+	sw.MgmtExtracts = []*vswitch.MgmtExtract{{NetNS: c.OwnerNS, Dev: "mg0"}, {NetNS: c.GatewayNS, Dev: "mg1"}}
+	if err := checkExternalNamespaces(c, sw); err != nil {
+		t.Fatalf("TAP and managed namespaces: %v", err)
+	}
+	sw.DefaultMode = vswitch.PortKindVeth
+	if err := checkExternalNamespaces(c, sw); err == nil {
+		t.Error("absent veth namespace")
+	}
+	sw.PortNetNS = c.SwitchNS
+	if err := checkExternalNamespaces(c, sw); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.CreateTemp("/run/netns", "regular-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	defer os.Remove(f.Name())
+	sw.MgmtExtracts[0].NetNS = filepath.Base(f.Name())
+	if err := checkExternalNamespaces(c, sw); err == nil {
+		t.Error("ordinary file accepted as a namespace")
+	}
+}
+
 func TestLocalLinkManagementNames(t *testing.T) {
 	c := testLink(t, "q")
 	borrowedNamespaces(t, c)

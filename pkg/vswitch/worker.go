@@ -1,6 +1,7 @@
 package vswitch
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -100,7 +101,7 @@ func matchWorkerPeer(link, p nl.Link, name string, mac net.HardwareAddr, id int,
 // A free veth must be available by name in the recorded port namespace.
 // Allocated peers may already be inside guests. Take one snapshot per
 // namespace and retry only a mismatch that could have raced a handoff.
-func (m *SwitchMetadata) checkFreeWorkerPeers(ns *netns.NetNS, name string, cfg *SwitchConfig, slots *MmappedSlots, ports []portCheck, links map[int]nl.Link) error {
+func (m *SwitchMetadata) checkFreeWorkerPeers(metadata BPFMap, ns *netns.NetNS, name string, cfg *SwitchConfig, slots *MmappedSlots, ports []portCheck, links map[int]nl.Link) error {
 	var free []portCheck
 	for _, p := range ports {
 		if slots.GetInnerIP(p.slotID) == InnerIPFree && SlotPortKind(slots.GetSlot(p.slotID)) == PortKindVeth {
@@ -110,7 +111,13 @@ func (m *SwitchMetadata) checkFreeWorkerPeers(ns *netns.NetNS, name string, cfg 
 	if len(free) == 0 {
 		return nil
 	}
-	w := workerPorts{meta: m}
+	local := *m
+	var err error
+	local.PortNamespace, err = m.portNamespaceInode(metadata)
+	if err != nil {
+		return err
+	}
+	w := workerPorts{meta: &local}
 	defer w.close()
 	peer, err := w.portNS(nil)
 	var id int
@@ -121,7 +128,9 @@ func (m *SwitchMetadata) checkFreeWorkerPeers(ns *netns.NetNS, name string, cfg 
 	if err == nil {
 		err = peer.Do(func() error {
 			items, err := netlinkLinkList()
-			if err != nil {
+			// As in the switch dump, retain usable entries. Missing or
+			// inconsistent ones get an individual lookup below.
+			if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
 				return err
 			}
 			peers = make(map[string]nl.Link, len(items))
@@ -645,22 +654,29 @@ func sharedEndpoint(sw Interface, ns *netns.NetNS, id uint32, returning bool) (n
 	return link, nil
 }
 
+// Open can predate the first veth provision. Only read our own generation
+// and never update the snapshot shared by concurrent SDK calls.
+func (m *SwitchMetadata) portNamespaceInode(metadata BPFMap) (uint64, error) {
+	if m.PortNamespace != 0 {
+		return m.PortNamespace, nil
+	}
+	current, err := getSwitchMetadataFn(metadata)
+	if err != nil {
+		return 0, fmt.Errorf("read port namespace: %w", err)
+	}
+	if !slices.Equal(current.LinkOwner, m.LinkOwner) || current.PortNetNS != m.PortNetNS {
+		return 0, fmt.Errorf("shared port owner changed")
+	}
+	return current.PortNamespace, nil
+}
+
 func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS, returning bool) error {
 	if s.meta == nil || s.meta.Shared == nil {
 		return nil
 	}
-	// Open may predate the first veth provision. Read our own pinned
-	// generation, without mutating metadata shared by concurrent Attach calls.
-	expected := s.meta.PortNamespace
-	if expected == 0 {
-		m, err := getSwitchMetadataFn(s.maps.Metadata)
-		if err != nil {
-			return fmt.Errorf("read port namespace: %w", err)
-		}
-		if !slices.Equal(m.LinkOwner, s.meta.LinkOwner) || m.PortNetNS != s.meta.PortNetNS {
-			return fmt.Errorf("shared port owner changed")
-		}
-		expected = m.PortNamespace
+	expected, err := s.meta.portNamespaceInode(s.maps.Metadata)
+	if err != nil {
+		return err
 	}
 	inode, err := namespaceInode(ports)
 	if err != nil || expected != inode {

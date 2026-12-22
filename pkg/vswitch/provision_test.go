@@ -342,6 +342,29 @@ func TestProvisionPortsNetnsError(t *testing.T) {
 	}
 }
 
+func TestProvisionRetainedManagementRoutes(t *testing.T) {
+	for _, routes := range [][]string{{"2001:db8::/64"}, {"192.0.2.1/32", "192.0.2.2/32", "192.0.2.3/32", "192.0.2.4/32"}, {"0.0.0.0/0"}} {
+		t.Run(routes[0], func(t *testing.T) {
+			defer resetDeps()
+			sw := newProvisionTestSwitch("sw0", []uint32{InnerIPReserved})
+			defer sw.mmapSlots.Close()
+			sw.meta.MgmtExtracts = []MgmtExtractMeta{{Dev: "mg0", ServiceRoutes: routes}}
+			mockProvisionDeps(sw, nil, nil)
+			netlinkGetLinkIndexInNs = func(ns netlink.NetNS, name string) (int, error) {
+				if name == "sw0-m0" {
+					return 100, nil
+				}
+				return 0, errors.New("not found")
+			}
+			_, err := ProvisionPorts("sw0", ProvisionOptions{})
+			ok := routes[0] == "0.0.0.0/0"
+			if (err == nil) != ok || (sw.mmapSlots.GetInnerIP(0) == InnerIPFree) != ok {
+				t.Errorf("routes %v, err=%v, slot=%+v", routes, err, sw.mmapSlots.GetSlot(0))
+			}
+		})
+	}
+}
+
 func TestProvisionPortsWithMgmtAndTransit(t *testing.T) {
 	defer resetDeps()
 

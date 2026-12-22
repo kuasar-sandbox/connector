@@ -255,9 +255,26 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 	// must not report the guest-owned endpoint as missing.
 	sw = start()
 	provision(PortKindVeth)
+	_, err = ProvisionPorts(cfg.Name, ProvisionOptions{Mode: PortKindVeth, Port: 2})
+	must(err)
+	checkRetained := func() {
+		t.Helper()
+		retained, err := sw.Status()
+		must(err)
+		if !retained.IsReady() {
+			t.Errorf("retained handle: %+v", retained.Conditions)
+		}
+	}
+	checkRetained()
 	moved := false
+	dumps := 0
 	netlinkLinkList = func() ([]nl.Link, error) {
 		links, err := list()
+		dumps++
+		if dumps == 2 {
+			// Require a fresh lookup of the missing second peer.
+			return nil, netlink.ErrDumpInterrupted
+		}
 		if !moved {
 			moved = true
 			done := make(chan error, 1)
@@ -272,14 +289,32 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 	st, err = Status(cfg.Name)
 	netlinkLinkList = list
 	must(err)
-	if !moved || !st.IsReady() {
-		t.Fatalf("concurrent handoff: %+v", st.Conditions)
+	if !moved || dumps < 2 || !st.IsReady() {
+		t.Errorf("concurrent handoff, dumps=%d: %+v", dumps, st.Conditions)
 	}
 	must(sw.Detach(DetachOptions{Port: 1, FromNetNS: "guest"}))
 	st, err = Status(cfg.Name)
 	must(err)
 	if !st.IsReady() {
 		t.Fatalf("after return: %+v", st.Conditions)
+	}
+	checkRetained()
+	for _, failure := range []error{netlink.ErrDumpInterrupted, errors.New("peer inventory unavailable")} {
+		dumps = 0
+		netlinkLinkList = func() ([]nl.Link, error) {
+			rows, err := list()
+			dumps++
+			if dumps == 2 {
+				return rows, failure
+			}
+			return rows, err
+		}
+		st, err = Status(cfg.Name)
+		netlinkLinkList = list
+		must(err)
+		if dumps < 2 || st.IsReady() != errors.Is(failure, netlink.ErrDumpInterrupted) {
+			t.Errorf("peer dump %v: %+v", failure, st.Conditions)
+		}
 	}
 	must(Stop(cfg.Name, StopOptions{}))
 

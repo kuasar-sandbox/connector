@@ -330,8 +330,14 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	}
 
 	// Pre-query mgmt info for slot writes
+	// Existing switches can carry metadata written before validation.
 	var mgmtInfos []mgmtInfo
+	routes := 0
 	for i, me := range meta.MgmtExtracts {
+		routes += len(me.ServiceRoutes)
+		if routes > int(MaxMgmtCIDRPerSlot) || i >= int(MaxMgmtCIDRPerSlot) {
+			return nil, fmt.Errorf("too many retained mgmt-extract CIDRs or entries (max %d)", MaxMgmtCIDRPerSlot)
+		}
 		mgmtName := fmt.Sprintf("%s-m%d", switchName, i)
 		mgmtIfindex, err := netlinkGetLinkIndexInNs(switchNs, mgmtName)
 		if err != nil {
@@ -344,6 +350,9 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			_, ipnet, err := net.ParseCIDR(routeStr)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse mgmt service route %s: %w", routeStr, err)
+			}
+			if err := validateMgmtRoute(ipnet); err != nil {
+				return nil, fmt.Errorf("invalid retained mgmt service route %s: %w", routeStr, err)
 			}
 			cidr := MgmtCIDR{
 				Ip:      bpf.IPToUint32(ipnet.IP),
