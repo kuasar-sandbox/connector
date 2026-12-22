@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"syscall"
 
 	"github.com/cilium/ebpf"
@@ -279,6 +280,31 @@ func AddBlockFilter(blockIndex uint32, prog *ebpf.Program) error {
 	return netlinkFilterAdd(filter)
 }
 
+func directIngress(p *netlink.BpfFilter) bool {
+	return p.Priority == TCFilterPriority && p.Protocol == unix.ETH_P_ALL &&
+		p.DirectAction && (p.Chain == nil || *p.Chain == 0)
+}
+
+// CheckIngressProgram verifies the expected direct-action classifier on a device.
+// Older metadata lacks an ID. Only in that case check the program name
+// recorded by newBpfFilter, without relying on its process-local fd.
+func CheckIngressProgram(link netlink.Link, id int, legacyName string) error {
+	filters, err := netlinkFilterList(link, tcParent(Ingress))
+	if err != nil {
+		return fmt.Errorf("list ingress on %s: %w", link.Attrs().Name, err)
+	}
+	for _, f := range filters {
+		p, ok := f.(*netlink.BpfFilter)
+		if !ok || !directIngress(p) || p.Id <= 0 {
+			continue
+		}
+		if p.Id == id || (id == 0 && legacyName != "" && strings.HasPrefix(p.Name, "SchedCLS("+legacyName+")#")) {
+			return nil
+		}
+	}
+	return fmt.Errorf("ingress program %d not attached to %s as expected", id, link.Attrs().Name)
+}
+
 // CheckBlockProgram verifies the classifier installed by AddBlockFilter on
 // this block. A different program or a different attachment cannot substitute.
 func CheckBlockProgram(blockIndex uint32, id int) error {
@@ -292,8 +318,7 @@ func CheckBlockProgram(blockIndex uint32, id int) error {
 	}
 	for _, f := range filters {
 		p, ok := f.(*netlink.BpfFilter)
-		if ok && p.Id == id && p.Priority == TCFilterPriority && p.Protocol == unix.ETH_P_ALL &&
-			p.DirectAction && (p.Chain == nil || *p.Chain == 0) {
+		if ok && p.Id == id && directIngress(p) {
 			return nil
 		}
 	}

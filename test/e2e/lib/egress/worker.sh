@@ -53,7 +53,7 @@ reject_worker_change() {
     local slots
     slots=$("${ctl[@]}" show slots sw)
     if "${ctl[@]}" "$@" >/run/err 2>&1; then return 1; fi
-    grep -E 'shared (port|peer|link)' /run/err >/dev/null
+    grep -E 'shared (port|peer|link|management)|Link not found|ingress program' /run/err >/dev/null
     [[ -e /sys/fs/bpf/sw/metadata ]]
     [[ $("${ctl[@]}" show slots sw) == "$slots" ]]
 }
@@ -101,6 +101,17 @@ reject_worker_change stop sw
 ip -n ports link set hidden name sw-p1
 "${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
 ip netns add guest
+# One free veth and three reserved slots exercise both selection paths.
+for port in 1 0; do
+    if TAPFD_SOCKET=/run/unused "${ctl[@]}" attach sw --port="$port" --generation=1 \
+        --inner-ip=10.1.0.1 --to-netns=guest --open-port >/run/reject 2>&1; then exit 1; fi
+    grep -q 'tap-mode slot required' /run/reject
+    ip -n ports link show sw-p1 >/dev/null
+    if ip -n guest link show sw-p1 2>/dev/null; then exit 1; fi
+    "${ctl[@]}" status sw --ready >/dev/null
+    "${ctl[@]}" status sw | python3 -c 'import json,sys; s=json.load(sys.stdin); assert (s["ports_available"],s["ports_reserved"]) == (1,3),s'
+done
+echo 'open-port rejects veth before movement and releases both claims'
 "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=10.1.0.1 --to-netns=guest >/dev/null
 ip -n guest link show sw-p1 >/dev/null
 rc=0
@@ -203,11 +214,37 @@ for target in plane ports; do
 done
 echo 'shared port and management peers accept identical namespace handles and aliases'
 
+check_management() {
+    "${ctl[@]}" status sw | python3 -c '
+import json,sys
+c={i["type"]:i["status"] for i in json.load(sys.stdin)["conditions"]}
+assert c["Ready"] == c["MgmtDevicesReady"] == sys.argv[1], c' "$1"
+}
 # Management exists before Provision has filled any Slot.
 for round in first restart; do
     "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
     ip -n plane link show sw-m0 >/dev/null
     ip route show dev mgmt0 | grep 100.100.96
+    check_management True
+    for ns_dev in "-n plane link set sw-m0" "link set mgmt0"; do
+        read -ra change <<< "$ns_dev"
+        ip "${change[@]}" down
+        check_management False
+        reject_worker_change provision sw --mode=tap --port=1
+        ip "${change[@]}" up
+        check_management True
+    done
+    if [[ $round == first ]]; then
+        ip -n plane link del sw-m0
+    else
+        "${ctl[@]}" provision sw --mode=tap --port=1 >/dev/null
+        check_management True
+        tc -n plane filter del dev sw-m0 ingress
+        check_management False
+        tc -n plane filter add dev sw-m0 ingress pref 1 protocol all matchall action pass
+    fi
+    check_management False
+    reject_worker_change provision sw --mode=tap --port=2
     "${ctl[@]}" stop sw
     if ip -n plane link show sw-m0 2>/dev/null || ip link show mgmt0 2>/dev/null; then exit 1; fi
     if ip route show | grep -q 'dev mgmt0'; then exit 1; fi

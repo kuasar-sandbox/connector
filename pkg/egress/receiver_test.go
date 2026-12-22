@@ -1,0 +1,61 @@
+package egress
+
+import (
+	"net"
+	"testing"
+
+	"github.com/kuasar-sandbox/connector/pkg/vswitch"
+)
+
+func TestLocalReceiver(t *testing.T) {
+	port := Attachment{Interface: "rx", Locator: "port"}
+	fixed := &net.IPNet{IP: net.ParseIP("198.18.0.2"), Mask: net.CIDRMask(24, 32)}
+	rule := func(peer string, first, last uint16) Attachment {
+		a := port
+		if peer != "" {
+			a.Peer = StringSet{peer}
+		}
+		a.GenevePorts = portSet{{first, last}}
+		return a
+	}
+	last := rule("198.18.0.0/24", 50007, 50100)
+	other := rule("198.18.0.3/32", 50000, 50007)
+	miss := rule("198.18.0.2", 6081, 6081)
+	vni := Attachment{Interface: "rx", Locator: "vni"}
+	tlv := Attachment{Interface: "rx", Locator: "tlv", TLVClass: 123, TLVType: 0x81}
+	for _, tc := range []struct {
+		name        string
+		source      *net.IPNet
+		mode        vswitch.GeneveLocator
+		attachments []Attachment
+		ok          bool
+	}{
+		{"none", fixed, 0, nil, false},
+		{"all", fixed, 0, []Attachment{port}, true},
+		{"first", fixed, 0, []Attachment{rule("", 50000, 50000)}, true},
+		{"last", fixed, 0, []Attachment{last}, true},
+		{"after", fixed, 0, []Attachment{rule("", 50008, 51000)}, false},
+		{"before", fixed, 0, []Attachment{rule("", 1, 49999)}, false},
+		{"standard-only", fixed, 0, []Attachment{miss}, false},
+		{"wrong-peer", fixed, 0, []Attachment{other}, false},
+		{"different-rules", fixed, 0, []Attachment{other, miss}, false},
+		{"second-rule", fixed, 0, []Attachment{miss, last}, true},
+		{"unknown-source", nil, 0, []Attachment{other}, true},
+		{"unknown-source-wrong-port", nil, 0, []Attachment{miss}, false},
+		{"vni", fixed, vswitch.GeneveLocatorVNI, []Attachment{vni}, true},
+		{"vni-wrong-decoder", fixed, vswitch.GeneveLocatorVNI, []Attachment{miss}, false},
+		{"tlv", fixed, vswitch.GeneveLocatorTLV, []Attachment{tlv}, true},
+		{"wrong-option", fixed, vswitch.GeneveLocatorTLV, []Attachment{{Interface: "rx", Locator: "tlv", TLVClass: 123, TLVType: 1}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := LocalReceiver{Link: LinkConfig{Gateway: "rx", MTU: 9000}, Switch: &vswitch.Config{NumPorts: 8, TransitAddr: tc.source, GeneveLocator: tc.mode, GenevePortBase: 50000}}
+			if tc.mode == vswitch.GeneveLocatorTLV {
+				r.Switch.GeneveTLVLocator = &vswitch.GeneveTLVLocator{Class: 123, Type: 0x81}
+			}
+			g := &Config{Interfaces: []Interface{{Name: "rx", Address: "198.18.0.1/24", MTU: 9000}}, Attachments: tc.attachments}
+			if err := r.Validate(g); (err == nil) != tc.ok {
+				t.Fatalf("receiver validation: %v, want accepted=%v", err, tc.ok)
+			}
+		})
+	}
+}

@@ -14,19 +14,42 @@ import (
 func newEgressCommand() *cobra.Command {
 	root := &cobra.Command{Use: "egress", Short: "Manage the unified Geneve Egress gateway"}
 	for _, mode := range []string{"validate", "serve"} {
-		var path, state string
+		var path, state, linkPath, switchPath string
 		cmd := &cobra.Command{Use: mode, Short: map[string]string{"validate": "Validate gateway configuration", "serve": "Run Egress in the gateway interface network namespace"}[mode], Args: cobra.NoArgs}
 		cmd.Flags().StringVar(&path, "config", "", "Gateway JSON/YAML configuration")
 		_ = cmd.MarkFlagRequired("config")
+		cmd.Flags().StringVar(&linkPath, "local-link", "", "Managed local link configuration")
+		cmd.Flags().StringVar(&switchPath, "switch-config", "", "Sending vSwitch configuration for the managed link")
+		cmd.MarkFlagsRequiredTogether("local-link", "switch-config")
 		if mode == "serve" {
 			cmd.Flags().StringVar(&state, "shared-state", "", "Prepared shared gateway recovery file")
 		}
 		cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-			c, err := egress.LoadConfig(path)
-			if err != nil {
-				return err
+			var local *egress.LocalReceiver
+			if cmd.Flags().Changed("local-link") {
+				link, err := egress.LoadLink(linkPath)
+				if err != nil {
+					return err
+				}
+				sw, err := vswitch.LoadConfigFile(switchPath)
+				if err != nil {
+					return err
+				}
+				if err := sw.ValidateReserved(); err != nil {
+					return err
+				}
+				local = &egress.LocalReceiver{Link: link, Switch: sw}
 			}
 			if mode == "validate" {
+				c, err := egress.LoadConfig(path)
+				if err != nil {
+					return err
+				}
+				if local != nil {
+					if err := local.Validate(c); err != nil {
+						return err
+					}
+				}
 				result := map[string]any{"valid": true}
 				if names := c.SharedInterfaces(); len(names) > 0 {
 					result["shared_interfaces"] = names
@@ -35,6 +58,9 @@ func newEgressCommand() *cobra.Command {
 			}
 			ctx, cancel := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer cancel()
+			if local != nil {
+				return local.Serve(ctx, path, cmd.ErrOrStderr(), state)
+			}
 			return egress.ServeWithSharedState(ctx, path, cmd.ErrOrStderr(), state)
 		}
 		root.AddCommand(cmd)

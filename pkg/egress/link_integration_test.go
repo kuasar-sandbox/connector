@@ -512,6 +512,55 @@ func TestLocalLinkInstalledConflicts(t *testing.T) {
 	}
 }
 
+func bindLinkDirectory(t *testing.T, source string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := unix.Mount(source, dir, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(dir, 0); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+func TestLocalLinkBindMounts(t *testing.T) {
+	c := testLink(t, "m")
+	root := t.TempDir()
+	left, right := bindLinkDirectory(t, root), bindLinkDirectory(t, root)
+	for _, pair := range [][2]string{
+		{"pair", "pair/state.json"},
+		{"pair", "pair/lock/nested"},
+		{"pair/owner.lock/inner", "pair"},
+		{"pair/status.json", "pair"},
+	} {
+		c.StateDir, c.GatewayRuntimeDir = filepath.Join(left, pair[0]), filepath.Join(right, pair[1])
+		if _, err := PrepareLink(c); err == nil || !strings.Contains(err.Error(), "conflict") {
+			t.Fatalf("aliases %v: %v", pair, err)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+			t.Fatalf("refusal left files: %v, %v", entries, err)
+		}
+		for _, name := range []string{c.OwnerNS, c.GatewayNS} {
+			if _, err := os.Stat(filepath.Join("/run/netns", name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refusal left namespace %s: %v", name, err)
+			}
+		}
+	}
+	c.StateDir = filepath.Join(left, "pair")
+	c.GatewayRuntimeDir = filepath.Join(right, "pair/state.json-sibling")
+	for range 2 {
+		if st, err := PrepareLink(c); err != nil || !st.PairValid {
+			t.Fatalf("adjacent path: %+v %v", st, err)
+		}
+	}
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLocalLinkPreparePaths(t *testing.T) {
 	for _, kind := range []string{"state", "state-child", "owner", "owner-child", "public", "gateway-name", "owner-name", "switch-name", "dangling", "dotdot"} {
 		t.Run(kind, func(t *testing.T) {
@@ -689,12 +738,16 @@ func prepareLegacyLink(t *testing.T, c LinkConfig) {
 }
 
 func TestLocalLinkLegacyOwnerLockDirectory(t *testing.T) {
-	for _, suffix := range []string{"", "inner", "alias"} {
+	for _, suffix := range []string{"", "inner", "alias", "bind"} {
 		t.Run("owner.lock/"+suffix, func(t *testing.T) {
 			c := testLink(t, "b")
 			borrowedNamespaces(t, c)
 			path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
 			c.StateDir = filepath.Join(path, suffix)
+			if suffix == "bind" {
+				alias := bindLinkDirectory(t, filepath.Dir(c.GatewayRuntimeDir))
+				c.StateDir = filepath.Join(alias, "runtime", "owner.lock", "inner")
+			}
 			if suffix == "alias" {
 				root := filepath.Dir(c.GatewayRuntimeDir)
 				if err := os.Symlink(root, filepath.Join(root, "alias")); err != nil {

@@ -20,6 +20,7 @@ type SwitchMetadata struct {
 	PortNetNS         string            `json:"port_netns"`
 	LinkOwner         net.HardwareAddr  `json:"link_owner,omitempty"`
 	IngressNX         int               `json:"ingress_nx,omitempty"`
+	IngressMX         int               `json:"ingress_mx,omitempty"`
 	WorkerLinks       []workerLink      `json:"worker_links,omitempty"`
 	PortNamespace     uint64            `json:"port_namespace,omitempty"`
 	Shared            *uplink.Binding   `json:"-"`

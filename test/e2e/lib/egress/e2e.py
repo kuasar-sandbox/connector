@@ -1088,10 +1088,27 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
         else: service.terminate()
         service.wait(timeout=5)
         check('stopped Egress has no uncontrolled fallback',not call('ga','y1',31100,'203.0.113.12')['ok'])
-        service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile)],'gateway-restart.log')
+        receiver=[] if args.remote else ['--local-link',str(link_file),'--switch-config',str(swfile)]
+        service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile),*receiver],'gateway-restart.log')
         wait_status(lambda st: st['configuration_generation']==1)
         check('file ACL revocation survives restart',not call('ga','a1',31000,'203.0.113.11')['ok'])
         check('first packet after restart automatically restores forwarding',call('ga','y1',31100,'203.0.113.12')['ok'])
+        if not args.remote:
+            empty_receiver=dict(cfg,attachments=[])
+            generation=status()['configuration_generation']
+            write_json(cfgfile,empty_receiver)
+            service.send_signal(signal.SIGHUP)
+            rejected=wait_status(lambda st:bool(st['reload_error']) or st['configuration_generation']!=generation)
+            check('local receiver rejects last attachment removal and preserves traffic',
+                  rejected['configuration_generation']==generation and 'attachment' in rejected['reload_error']
+                  and call('ga','y1',31100,'203.0.113.12')['ok'],rejected.get('reload_error'))
+            extra=dict(cfg['attachments'][0],name='extra',peer=['198.18.0.3'])
+            reload_config(dict(cfg,attachments=cfg['attachments']+[extra]))
+            check('local receiver accepts partial removal',not reload_config(cfg)['reload_error']
+                  and call('ga','y1',31100,'203.0.113.12')['ok'])
+        elif dedicated_gre:
+            check('independent gateway can remove last attachment',not reload_config(dict(cfg,attachments=[]))['reload_error'])
+            reload_config(cfg)
         cfg['timeouts']={'udp':2,'icmp':2,'tcp_transitory':2,'tcp_established':2}
         cfg['context_idle_seconds']=1
         reload_config(cfg)

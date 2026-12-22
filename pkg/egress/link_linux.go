@@ -81,9 +81,51 @@ func (c *LinkConfig) Validate() error {
 	return nil
 }
 
-func containsPath(parent, path string) bool {
-	rel, err := filepath.Rel(parent, path)
-	return err == nil && filepath.IsLocal(rel)
+// PlannedChild returns the first component below root, "." for root itself,
+// or "" for a path outside it. Both absolute paths may have missing tails.
+// Callers validate directory permissions and symlinks separately. Compare
+// existing ancestors by identity because EvalSymlinks cannot see bind mounts.
+func PlannedChild(root, path string) (string, error) {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return "", errors.New("expected absolute paths")
+	}
+	root, path = filepath.Clean(root), filepath.Clean(path)
+	child := func(base, target string) string {
+		rel, err := filepath.Rel(base, target)
+		if err != nil || !filepath.IsLocal(rel) {
+			return ""
+		}
+		first, _, _ := strings.Cut(rel, "/")
+		return first
+	}
+	if name := child(root, path); name != "" {
+		return name, nil
+	}
+	base := root
+	info, err := os.Stat(base)
+	for errors.Is(err, os.ErrNotExist) && base != "/" {
+		base = filepath.Dir(base)
+		info, err = os.Stat(base)
+	}
+	if err != nil {
+		return "", err
+	}
+	for dir := path; ; dir = filepath.Dir(dir) {
+		cur, err := os.Stat(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", err
+		}
+		if err == nil && os.SameFile(info, cur) {
+			tail, err := filepath.Rel(dir, path)
+			if err != nil {
+				return "", err
+			}
+			return child(root, filepath.Join(base, tail)), nil
+		}
+		if dir == "/" {
+			return "", nil
+		}
+	}
 }
 
 // Resolve the existing parent even when the last several components
@@ -144,19 +186,22 @@ func (c *LinkConfig) ValidateForPrepare() error {
 		{state, runtimeDir, []string{"lock", "state.json"}},
 		{runtimeDir, state, []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}},
 	} {
-		for _, ns := range []string{c.OwnerNS, c.GatewayNS, c.SwitchNS} {
-			if ns == "" {
-				continue
+		for _, root := range []string{"/run/netns", "/var/run/netns"} {
+			name, err := PlannedChild(root, set.dir)
+			if err != nil {
+				return err
 			}
-			for _, root := range []string{"/run/netns", "/var/run/netns"} {
-				if set.dir == root || containsPath(filepath.Join(root, ns), set.dir) {
-					return fmt.Errorf("local link directory %s conflicts with namespace %s", set.dir, ns)
-				}
+			if name != "" && (name == "." || name == c.OwnerNS || name == c.GatewayNS || name == c.SwitchNS) {
+				return fmt.Errorf("local link directory %s conflicts with namespace %s", set.dir, name)
 			}
+		}
+		first, err := PlannedChild(set.dir, set.other)
+		if err != nil {
+			return err
 		}
 		for _, name := range set.files {
 			path := filepath.Join(set.dir, name)
-			if containsPath(path, set.other) {
+			if first == name {
 				return fmt.Errorf("local link directory %s conflicts with file %s", set.other, path)
 			}
 			info, err := os.Lstat(path)
@@ -632,10 +677,10 @@ func CheckLink(c LinkConfig) (LinkStatus, error) {
 	return inspectLink(s)
 }
 func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
-	if sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
+	if sw == nil || sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
 		return errors.New("switch config does not match managed link")
 	}
-	return nil
+	return sw.ValidateTransitLimit(c.MTU)
 }
 func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
 	if err := c.ValidateForPrepare(); err != nil {
@@ -733,7 +778,11 @@ func stoppedGateway(c LinkConfig) (*os.File, error) {
 			return nil, e
 		}
 		gateway, e := plannedDirectory(c.GatewayRuntimeDir)
-		if e != nil || !containsPath(filepath.Join(gateway, "owner.lock"), state) {
+		if e != nil {
+			return nil, e
+		}
+		child, e := PlannedChild(filepath.Join(gateway, "owner.lock"), state)
+		if e != nil || child == "" {
 			return nil, errors.New("ambiguous legacy owner.lock directory")
 		}
 		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)

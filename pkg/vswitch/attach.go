@@ -129,6 +129,10 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 	// real ifindex) before attach because attach does not create devices. For
 	// veth this is enforced implicitly by the netns move below failing.
 	portKind := SlotPortKind(s.mmapSlots.GetSlot(slotID))
+	if opts.RequireTap && portKind != PortKindTap {
+		rollbackClaim()
+		return nil, fmt.Errorf("port %d: tap-mode slot required", slotID+1)
+	}
 	if portKind == PortKindTap && s.mmapSlots.GetSlot(slotID).Ifindex == 0 {
 		rollbackClaim()
 		return nil, fmt.Errorf("port %d: %w (tap mode requires provision first)", slotID+1, ErrPortNotProvisioned)

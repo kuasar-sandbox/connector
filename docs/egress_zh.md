@@ -30,7 +30,8 @@ Egress 是通过文件配置的 IPv4 Geneve 转发网关，提供有序 ACL、TC
 2. 启动前修改整套配置，校验策略并准备自有 pair：
 
    ```bash
-   /opt/connector/bin/connector-ctl egress validate --config /etc/connector-egress/egress-local.yaml
+   /opt/connector/bin/connector-ctl egress validate --config /etc/connector-egress/egress-local.yaml \
+     --local-link /etc/connector-egress/link.json --switch-config /etc/connector-egress/switch.json
    /opt/connector/bin/connector-ctl egress link prepare --config /etc/connector-egress/link.json
    ip netns add switch
    ip netns add ports
@@ -227,7 +228,9 @@ connector-ctl egress status --runtime-dir /var/lib/connector-egress/egress-local
 
 ### 接线与修复
 
-链路的 `state_dir` 与网关的 `gateway_runtime_dir` 不能占用对方的文件路径。例如，运行目录内名为 `owner.lock` 的目录会阻止网关加锁。准备阶段先解析已有父目录及 /var/run 等别名，再双向检查。两个目录均须为服务用户拥有的私有目录，并避开本次使用的命名空间文件。保存配置时保留原路径写法。旧版若已将链路状态放在 `owner.lock` 目录中，应先停服，按原配置卸载。卸载会锁定并保留该目录。再次启动前应选用无冲突的路径。
+本地成对部署可给 `egress validate` 和 `egress serve` 同时传入 `--local-link` 和 `--switch-config`。启动时固定发送端配置，每次重载都检查候选配置。交换机端 MTU 不能超过链路上限，网关端 MTU 必须等于上限。至少一条接入规则须能接收某个槽位发出的封装，同时匹配定位方式、端口和已知源地址。允许仅覆盖部分槽位。修改发送端配置后需重启服务。未传这两个参数的独立网关仍可清空接入规则，通用服务模板默认按独立方式运行。
+
+链路的 `state_dir` 与网关的 `gateway_runtime_dir` 不能占用对方的文件路径。例如，运行目录内名为 `owner.lock` 的目录会阻止网关加锁。准备阶段按已有父目录的设备号和 inode 识别软链接和绑定挂载别名，再双向检查。两个目录均须为服务用户拥有的私有目录，并避开本次使用的命名空间文件。保存配置时保留原路径写法。旧版若已将链路状态放在 `owner.lock` 目录中，应先停服，按原配置卸载。卸载会锁定并保留该目录。再次启动前应选用无冲突的路径。
 
 `egress link check --config link.json` 报告 pair 归属、位置和既有 vSwitch 状态。运行时检查覆盖网关进程、配置、部署拥有的接线和接口状态。Geneve 双向转发及 Pool 回程通过受控端到端测试验收。本部署能力不包含外部网络或目标探测、探测目标配置，也不以外部可达性作为启动门槛。
 

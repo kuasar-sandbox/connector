@@ -56,6 +56,7 @@ type DetachOptions struct {
 
 // AttachOptions holds options for the attach command.
 type AttachOptions struct {
+	RequireTap        bool             `json:"require_tap,omitempty"` // Reject a non-TAP slot before moving a device
 	Port              int              // Requested port number (0 for auto)
 	Generation        uint32           // Caller-supplied attachment generation
 	ToNetNS           string           // Target namespace

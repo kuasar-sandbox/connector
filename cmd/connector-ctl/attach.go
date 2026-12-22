@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -83,6 +84,7 @@ func runAttach(cmd *cobra.Command, args []string) error {
 
 	opts := vswitch.AttachOptions{
 		Port:             attachPort,
+		RequireTap:       attachOpenPort,
 		Generation:       attachGeneration,
 		ToNetNS:          attachToNetNS,
 		InnerIP:          innerIP,
@@ -124,23 +126,18 @@ func runAttach(cmd *cobra.Command, args []string) error {
 	// when spinning up a sandbox. Only valid on tap slots; the attach core
 	// has already verified the slot is provisioned.
 	if attachOpenPort {
-		if output.Mode != "tap" {
-			// Roll back the slot allocation so the caller can retry cleanly.
-			_ = vswitchDetach(switchName, vswitch.DetachOptions{
-				Port:       int(output.Port),
-				SkipDevice: true,
-			})
-			return fmt.Errorf("--open-port is only valid for tap-mode slots (port %d is %s)", output.Port, output.Mode)
-		}
 		fdInfo, err := attachSendTapFd(switchName, output, tapSocketSpec, wantNetnsFD())
 		if err != nil {
 			// SCM_RIGHTS failed — undo the slot allocation so the caller's
 			// retry sees a clean state. The tap device stays (it was created
 			// by provision, not by us).
-			_ = vswitchDetach(switchName, vswitch.DetachOptions{
+			rollback := vswitchDetach(switchName, vswitch.DetachOptions{
 				Port:       int(output.Port),
 				SkipDevice: true,
 			})
+			if rollback != nil {
+				err = errors.Join(err, fmt.Errorf("release tap port %d: %w", output.Port, rollback))
+			}
 			return fmt.Errorf("attach succeeded but tap fd transfer failed: %w", err)
 		}
 		// Fold the open-port result into the attach output so callers get a

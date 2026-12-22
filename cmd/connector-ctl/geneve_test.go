@@ -77,23 +77,28 @@ func TestRunAttachOpenPortFailureUsesAbortRollback(t *testing.T) {
 	attachInnerIP = "10.0.0.1"
 	attachOpenPort = true
 	vswitchAttach = func(_ string, opts vswitch.AttachOptions) (*vswitch.AttachOutput, error) {
+		if !opts.RequireTap {
+			t.Fatal("--open-port must require a tap before Attach")
+		}
 		return &vswitch.AttachOutput{Port: 1, Mode: "tap", InnerIP: opts.InnerIP.String()}, nil
 	}
 	defer func() { attachOpenPort = false }()
 	detached := 0
+	rollback := errors.New("injected rollback failure")
+	open := errors.New("injected FD open failure")
 	vswitchDetach = func(name string, opts vswitch.DetachOptions) error {
 		if name != "sw0" || opts.Port != 1 || !opts.SkipDevice {
 			t.Fatalf("detach %s/%#v", name, opts)
 		}
 		detached++
-		return nil
+		return rollback
 	}
 	vswitchOpen = func(string) (vswitch.Interface, error) {
-		return nil, errors.New("injected FD open failure")
+		return nil, open
 	}
 
 	err := runAttach(nil, []string{"sw0"})
-	if err == nil || detached != 1 {
+	if !errors.Is(err, open) || !errors.Is(err, rollback) || detached != 1 {
 		t.Fatalf("error=%v detached=%d", err, detached)
 	}
 }

@@ -30,7 +30,8 @@ Use [link.json](../dist/egress/link.json), [switch.json](../dist/egress/switch.j
 2. Edit the whole set before starting. Validate policy and prepare the owned pair:
 
    ```bash
-   /opt/connector/bin/connector-ctl egress validate --config /etc/connector-egress/egress-local.yaml
+   /opt/connector/bin/connector-ctl egress validate --config /etc/connector-egress/egress-local.yaml \
+     --local-link /etc/connector-egress/link.json --switch-config /etc/connector-egress/switch.json
    /opt/connector/bin/connector-ctl egress link prepare --config /etc/connector-egress/link.json
    ip netns add switch
    ip netns add ports
@@ -227,7 +228,9 @@ Provide exactly one nonempty selector. `--config` loads the whole candidate file
 
 ### Wiring and repair
 
-Keep the pair's `state_dir` and the Gateway's `gateway_runtime_dir` clear of each other's files. For example, a directory named `owner.lock` under the runtime directory prevents the Gateway from taking its lock. Preparation resolves existing parents, including the /var/run alias, before comparing both paths. Use private directories owned by the service user. Keep both paths away from the named namespace files. The saved configuration retains the original spelling. For an older pair under `owner.lock`, stop the services and uninstall with the original configuration. Uninstall locks the existing directory and preserves it. Select a non-conflicting directory before starting again.
+For a local pair, pass `--local-link` and `--switch-config` together to `egress validate` and `egress serve`. The server pins the sending configuration at startup and checks each reload. The switch MTU must fit the link and the Gateway MTU must equal its ceiling. At least one attachment must accept a possible slot, matching the locator, port and any known source together. Partial coverage is allowed. Restart the service after changing the sender. Independent Gateways, including the generic service template without these flags, can still remove all attachments.
+
+Keep the pair's `state_dir` and the Gateway's `gateway_runtime_dir` clear of each other's files. For example, a directory named `owner.lock` under the runtime directory prevents the Gateway from taking its lock. Preparation resolves existing parents, including symlinks and bind mounts by device and inode, before comparing both paths. Use private directories owned by the service user. Keep both paths away from the named namespace files. The saved configuration retains the original spelling. For an older pair under `owner.lock`, stop the services and uninstall with the original configuration. Uninstall locks the existing directory and preserves it. Select a non-conflicting directory before starting again.
 
 `egress link check --config link.json` reports pair ownership/placement and existing vSwitch conditions. Runtime checks cover the gateway process, configuration, deployment-owned wiring and interface state. Controlled end-to-end tests verify bidirectional Geneve forwarding and Pool return. External network/target probes, probe-target configuration and external-reachability startup gates are outside this deployment capability.
 

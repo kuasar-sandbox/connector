@@ -82,6 +82,29 @@ func resolveTransitMTU(cfg *Config, portMTU int) error {
 	return nil
 }
 
+// ValidateTransitLimit checks a managed pair before the device exists.
+// Resolve on a copy so auto still adapts at activation. A zero configured
+// port MTU uses the same default as a reserved switch without devices.
+func (cfg Config) ValidateTransitLimit(limit int) error {
+	port := cfg.MTU
+	if port == 0 {
+		port = defaultPortMTU
+	}
+	if !cfg.TransitDevMTUAuto && cfg.TransitDevMTU == 0 {
+		cfg.TransitDevMTU = limit // the pair starts at its ceiling
+	}
+	if cfg.TransitDevMTU < 0 || limit <= 0 {
+		return fmt.Errorf("invalid transit MTU %d or link MTU %d", cfg.TransitDevMTU, limit)
+	}
+	if err := resolveTransitMTU(&cfg, port); err != nil {
+		return err
+	}
+	if cfg.TransitDevMTU > limit {
+		return fmt.Errorf("transit MTU %d exceeds link MTU %d", cfg.TransitDevMTU, limit)
+	}
+	return nil
+}
+
 // validateTransitDeviceEarly validates transit device state and MTU before resource creation.
 // This is the "fast path" validation when --mtu is specified.
 func validateTransitDeviceEarly(cfg *Config) error {
@@ -657,6 +680,13 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 		if err != nil {
 			cs.cleanup(cfg, switchNs, objects)
 			return nil, fmt.Errorf("record port ingress: %w", err)
+		}
+		if meta.MgmtCount() > 0 {
+			meta.IngressMX, err = sharedProgramID(objects.Programs.IngressMX)
+			if err != nil {
+				cs.cleanup(cfg, switchNs, objects)
+				return nil, fmt.Errorf("record management ingress: %w", err)
+			}
 		}
 		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
 			err = SaveMetadata(objects.Maps.Metadata, meta)
