@@ -2,6 +2,7 @@ package egress
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
@@ -67,11 +68,11 @@ func TestRetainedPortZero(t *testing.T) {
 	for _, ports := range []portSet{nil, {{1, 1}}} {
 		a := Attachment{Locator: "port", GenevePorts: ports}
 		sw.NumPorts = 1
-		if a.acceptsSwitch(sw) {
+		if a.acceptsSwitch(sw, netip.Addr{}) {
 			t.Errorf("port 0 matched %v", ports)
 		}
 		sw.NumPorts = 2
-		if !a.acceptsSwitch(sw) {
+		if !a.acceptsSwitch(sw, netip.Addr{}) {
 			t.Errorf("port 1 did not match %v", ports)
 		}
 	}
@@ -146,6 +147,35 @@ func TestLocalReceiverNextHop(t *testing.T) {
 			Attachments: []Attachment{{Interface: "rx", Locator: "port", NextHop: tc.reply}}}
 		if err := r.Validate(g); (err == nil) != tc.ok {
 			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestLocalReceiverAutoNeedsDistinctSource(t *testing.T) {
+	r := LocalReceiver{Link: LinkConfig{Gateway: "rx", MTU: 9000}, Switch: &vswitch.Config{NumPorts: 8, GenevePortBase: 50000, TransitAddrAuto: true}}
+	g := &Config{Interfaces: []Interface{{Name: "rx", Address: "198.18.0.1/24", MTU: 9000}}}
+	bad := Attachment{Interface: "rx", Locator: "port", Peer: StringSet{"198.18.0.1"}}
+	for _, tc := range []struct {
+		peers StringSet
+		ok    bool
+	}{
+		{nil, true}, {StringSet{"198.18.0.1"}, false}, {StringSet{"198.18.0.1/32"}, false},
+		{StringSet{"198.18.0.1-198.18.0.1"}, false},
+		{StringSet{"198.18.0.1", "198.18.0.3"}, true}, {StringSet{"198.18.0.0/24"}, true},
+	} {
+		alt := bad
+		if len(tc.peers) > 0 {
+			p, err := addressPrefixes(tc.peers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alt.Peer = p
+		} else {
+			alt.Peer = nil
+		}
+		g.Attachments = []Attachment{bad, alt}
+		if err := r.Validate(g); (err == nil) != tc.ok {
+			t.Errorf("peers %v: %v", tc.peers, err)
 		}
 	}
 }

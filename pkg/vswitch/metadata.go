@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 
 	"github.com/cilium/ebpf"
@@ -117,18 +118,48 @@ func (m *SwitchMetadata) MgmtServiceInfos() []MgmtServiceInfo {
 	return MgmtServiceInfosFromStrings(m.MgmtServices)
 }
 
-// SaveMetadata serializes metadata as JSON and writes it to the BPF metadata map.
-func SaveMetadata(metadataMap BPFMap, meta *SwitchMetadata) error {
+// Reject an unrepresentable managed replacement before releasing any
+// ports. Link indices, namespace inodes and leases are not known yet.
+// Reserve their maximum encoded widths, including the block anchor.
+func (cfg *Config) validateMetadataSize() error {
+	meta := initialMetadata(cfg)
+	if cfg.TransitDevMode != "shared" {
+		if len(cfg.MgmtExtracts) != 0 {
+			meta.LinkOwner = make(net.HardwareAddr, 6)
+			meta.WorkerLinks = []workerLink{{Index: math.MaxInt32}}
+			for range cfg.MgmtExtracts {
+				meta.WorkerLinks = append(meta.WorkerLinks, workerLink{Index: math.MaxInt32, Peer: math.MaxInt32, Namespace: math.MaxUint64})
+			}
+		}
+		if cfg.TransitAddrAuto {
+			meta.TransitDevAddr = "255.255.255.255/32"
+			meta.TransitDevNexthop = "255.255.255.255"
+		}
+	}
+	_, err := encodeMetadata(meta)
+	return err
+}
+
+func encodeMetadata(meta *SwitchMetadata) ([]byte, error) {
 	var value any = meta
 	if meta.Shared != nil {
 		value = sharedMetadata{meta, meta.Shared}
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
-		return fmt.Errorf("failed to marshal metadata: %w", err)
+		return nil, fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 	if len(data) > bpf.MetadataMaxSize {
-		return fmt.Errorf("metadata too large: %d bytes exceeds max %d", len(data), bpf.MetadataMaxSize)
+		return nil, fmt.Errorf("metadata too large: %d bytes exceeds max %d", len(data), bpf.MetadataMaxSize)
+	}
+	return data, nil
+}
+
+// SaveMetadata serializes metadata as JSON and writes it to the BPF metadata map.
+func SaveMetadata(metadataMap BPFMap, meta *SwitchMetadata) error {
+	data, err := encodeMetadata(meta)
+	if err != nil {
+		return err
 	}
 	if meta.Version == 0 {
 		meta.Version = 1

@@ -608,18 +608,18 @@ func TestLocalLinkNestedBindMounts(t *testing.T) {
 	}
 }
 
-func TestLocalLinkRetainedPortBase(t *testing.T) {
+func privateSwitch(t *testing.T) func(error) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root and network namespaces")
 	}
-	// Construct the historical wire layout only on a private switch.
+	// Keep production bpffs and network namespace handles out of these tests.
 	if os.Getenv("CONNECTOR_LEGACY_BASE_FIXTURE") != "1" {
-		cmd := exec.Command("unshare", "--net", "--mount", "--pid", "--fork", "--mount-proc", os.Args[0], "-test.run=^TestLocalLinkRetainedPortBase$", "-test.v", "-test.timeout=45s")
+		cmd := exec.Command("unshare", "--net", "--mount", "--pid", "--fork", "--mount-proc", os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=45s")
 		cmd.Env = append(os.Environ(), "CONNECTOR_LEGACY_BASE_FIXTURE=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("isolated switch: %v\n%s", err, out)
 		}
-		return
+		return nil
 	}
 	if os.Getpid() != 1 {
 		t.Fatal("expected private PID namespace")
@@ -633,6 +633,138 @@ func TestLocalLinkRetainedPortBase(t *testing.T) {
 	must(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
 	must(unix.Mount("tmpfs", "/run", "tmpfs", 0, ""))
 	must(unix.Mount("bpf", "/sys/fs/bpf", "bpf", 0, ""))
+	return must
+}
+
+func TestLocalLinkReservedManagement(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "m")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	_, err := PrepareLink(c)
+	must(err)
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 4
+	me, err := vswitch.ParseMgmtExtract(":mg0:169.254.169.254")
+	must(err)
+	cfg.MgmtExtracts = []*vswitch.MgmtExtract{me}
+	start := func() {
+		must(inNamespace(c.OwnerNS, func() error { _, err := vswitch.StartReserved(cfg); return err }))
+	}
+	check := func(want bool) {
+		t.Helper()
+		for ns, dev := range map[string]string{c.SwitchNS: cfg.MgmtDeviceName(0), c.OwnerNS: me.Dev} {
+			l, err := findLink(ns, dev)
+			must(err)
+			if (l != nil) != want {
+				t.Fatalf("%s/%s present=%t", ns, dev, l != nil)
+			}
+		}
+		must(inNamespace(c.OwnerNS, func() error {
+			routes, err := netlink.RouteList(nil, netlink.FAMILY_V4)
+			if err != nil {
+				return err
+			}
+			for _, r := range routes {
+				if r.Dst != nil && r.Dst.Contains(cfg.FloatingIPBase) {
+					if !want {
+						return fmt.Errorf("stale route %v", r)
+					}
+					return nil
+				}
+			}
+			if want {
+				return errors.New("no management return route")
+			}
+			return nil
+		}))
+	}
+	start()
+	check(true)
+	must(StopLocalSwitch(c))
+	check(false)
+	start()
+	check(true)
+	// Invalid replacements must not even release the original links.
+	before, err := findLink(c.SwitchNS, c.Transit)
+	must(err)
+	for _, dev := range []string{"lo", "mgmt-12345678901", "mg1"} {
+		candidate := *cfg
+		bad := *me
+		bad.Dev = dev
+		candidate.MgmtExtracts = []*vswitch.MgmtExtract{&bad}
+		if dev == "mg1" {
+			for i := 0; i < 97; i++ {
+				svc, err := vswitch.ParseMgmtService(fmt.Sprintf("169.254.169.254:%d:192.0.2.1:%d", 10000+i, 20000+i))
+				must(err)
+				candidate.MgmtServices = append(candidate.MgmtServices, svc)
+			}
+		}
+		if _, err := RepairLink(c, &candidate); err == nil {
+			t.Fatalf("accepted %s", dev)
+		}
+		after, err := findLink(c.SwitchNS, c.Transit)
+		must(err)
+		if after == nil || after.Attrs().Index != before.Attrs().Index {
+			t.Fatal("lost original transit")
+		}
+		check(true)
+	}
+	_, err = RepairLink(c, cfg)
+	must(err)
+	check(true)
+	must(StopLocalSwitch(c))
+	check(false)
+	start()
+	// Moving just the switch end also removes it from the original
+	// namespace and index. The return route and peer are still live.
+	other, err := linkNamespace(c.GatewayNS)
+	must(err)
+	defer other.Close()
+	must(inNamespace(c.SwitchNS, func() error {
+		l, err := netlink.LinkByName(cfg.MgmtDeviceName(0))
+		if err != nil {
+			return err
+		}
+		return netlink.LinkSetNsFd(l, int(other))
+	}))
+	if err := StopLocalSwitch(c); err == nil {
+		t.Fatal("silently left the moved management link in place")
+	}
+	if p, err := findLink(c.OwnerNS, me.Dev); err != nil || p == nil {
+		t.Fatalf("lost original management peer: %v", err)
+	}
+	dummy(t, c.GatewayNS, cfg.MgmtDeviceName(0), true)
+	must(StopLocalSwitch(c))
+	check(false)
+	start()
+	// A foreign link must neither be removed nor cause the switch to
+	// discard its recovery evidence.
+	dummy(t, c.SwitchNS, cfg.MgmtDeviceName(0), true)
+	dummy(t, c.SwitchNS, cfg.MgmtDeviceName(0), false)
+	if err := StopLocalSwitch(c); err == nil {
+		t.Fatal("ignored management replacement")
+	}
+	foreign, err := findLink(c.SwitchNS, cfg.MgmtDeviceName(0))
+	must(err)
+	if foreign == nil || foreign.Type() != "dummy" {
+		t.Fatal("removed foreign link")
+	}
+	sw, err := vswitch.Open(c.Switch)
+	must(err)
+	must(sw.Close())
+	dummy(t, c.SwitchNS, cfg.MgmtDeviceName(0), true)
+	must(StopLocalSwitch(c))
+	must(UninstallLink(c))
+}
+
+func TestLocalLinkRetainedPortBase(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
 	c := testLink(t, "p")
 	c.OwnerNS = ""
 	var ns namespaceRecord
@@ -651,8 +783,29 @@ func TestLocalLinkRetainedPortBase(t *testing.T) {
 	if r.Validate(g) == nil || r.ValidateActive(g) == nil {
 		t.Fatal("fresh switch accepted historical ports")
 	}
+	auto := *cfg
+	auto.TransitAddr, auto.TransitNexthop, auto.TransitAddrAuto = nil, nil, true
+	receiver := LocalReceiver{Link: c, Switch: &auto}
+	if lease := receiver.checkLease(g); lease.Error == "" {
+		t.Fatal("accepted unknown lease")
+	}
 	_, err = vswitch.StartReserved(cfg)
 	must(err)
+	g.Attachments[0].GenevePorts = portSet{{50000, 50127}}
+	g.Attachments[0].Peer = StringSet{"198.18.0.2"}
+	if lease := receiver.checkLease(g); lease.Error != "" || lease.Address != "198.18.0.2/24" || lease.NextHop != "198.18.0.1" {
+		t.Fatalf("matching lease: %+v", lease)
+	}
+	g.Attachments[0].Peer = StringSet{"198.18.0.3"}
+	if lease := receiver.checkLease(g); !strings.Contains(lease.Error, "attachment") {
+		t.Fatalf("wrong peer: %+v", lease)
+	}
+	g.Attachments[0].Peer = nil
+	g.Interfaces[0].Address = "198.18.0.4/24"
+	if lease := receiver.checkLease(g); !strings.Contains(lease.Error, "next hop") {
+		t.Fatalf("wrong hop: %+v", lease)
+	}
+	g.Interfaces[0].Address = "198.18.0.1/24"
 	sw, err := vswitch.Open(c.Switch)
 	must(err)
 	// The same file implies the new default until the switch is retained

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 )
 
@@ -333,6 +335,12 @@ func (c *Config) validateBase() error {
 		if me == nil {
 			return fmt.Errorf("missing mgmt-extract entry")
 		}
+		// Linux checks interface names in bytes. lo belongs to the
+		// namespace itself, and a percent template would change the name.
+		if me.Dev == "" || len(me.Dev) >= unix.IFNAMSIZ || me.Dev == "lo" || me.Dev == "." || me.Dev == ".." ||
+			strings.ContainsAny(me.Dev, "/:% \t\n\r\v\f\x00") {
+			return fmt.Errorf("invalid management device name %q", me.Dev)
+		}
 		for _, route := range me.ServiceRoutes {
 			if err := validateMgmtRoute(route); err != nil {
 				return err
@@ -352,7 +360,7 @@ func (c *Config) validateBase() error {
 	if c.MTU < 0 || c.MTU > 65535 {
 		return fmt.Errorf("MTU must be between 0 and 65535")
 	}
-	return nil
+	return c.validateMetadataSize()
 }
 
 // applyGeneveDefaults keeps CLI, file, and directly-constructed Config values

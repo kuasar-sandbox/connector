@@ -127,6 +127,11 @@ func mockStartControlDeps() {
 	}
 	netnsDoFn = func(ns *netns.NetNS, f func() error) error { return f() }
 	netlinkCreateDummyLink = func(name string) error { return nil }
+	netlinkCreateOwnedAnchor = func(string, net.HardwareAddr) error { return nil }
+	saveMetadataFn = func(BPFMap, *SwitchMetadata) error { return nil }
+	recordWorkerLinkFn = func(BPFMap, vnetlink.Link, *netns.NetNS) error { return nil }
+	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (vnetlink.Link, error) { return netlinkLinkByName(name) }
+	netlinkLinkList = func() ([]netlink.Link, error) { return nil, nil }
 	netlinkAddClsactWithBlock = func(ifIndex int, blockIndex uint32) error { return nil }
 	netlinkAddBlockFilter = func(blockIndex uint32, prog *ebpf.Program) error { return nil }
 	netlinkDeleteLinkByNameInNs = func(ns netlink.NetNS, name string) error { return nil }

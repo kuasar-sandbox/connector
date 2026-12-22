@@ -409,6 +409,19 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 	if ctx.meta.Shared != nil && switchNs != nil && len(ctx.meta.LinkOwner) != 6 {
 		return errors.New("missing shared Worker owner")
 	}
+	// A legacy managed switch can predate both the ownership stamps
+	// and the first slot write. Never infer ownership from a name or
+	// discard the only recovery record while that link is still present.
+	if switchNs != nil && ctx.meta.LinkOwner == nil && len(mgmtIfaceSet) == 0 {
+		for i := range ctx.meta.MgmtExtracts {
+			name := fmt.Sprintf("%s-m%d", switchName, i)
+			if _, err := netnsGetLinkInNs(switchNs, name); err == nil {
+				return fmt.Errorf("cannot confirm ownership of legacy management device %s, verify it before retrying stop", name)
+			} else if !netlink.IsLinkNotExist(err) {
+				return err
+			}
+		}
+	}
 	if owner := ctx.meta.LinkOwner; owner != nil {
 		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
 			return err
@@ -418,7 +431,7 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 		}
 		mgmtIfaceSet = nil
 	}
-	// Legacy and managed records use the published management indexes.
+	// Previously provisioned legacy switches use the published indexes.
 	for ifindex := range mgmtIfaceSet {
 		if err := delLinkByIndex(int(ifindex)); err != nil {
 			if !netlink.IsLinkNotExist(err) {

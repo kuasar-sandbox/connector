@@ -274,6 +274,15 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	defer sw.Close()
 
 	cfg := sw.Config()
+	if opts.Port < 0 || uint64(opts.Port) > uint64(cfg.N_ports) {
+		return nil, fmt.Errorf("port %d: %w (max %d)", opts.Port, ErrPortOutOfRange, cfg.N_ports)
+	}
+	if opts.Count < 0 {
+		return nil, fmt.Errorf("count must be non-negative")
+	}
+	if opts.Port != 0 && opts.Count != 0 {
+		return nil, fmt.Errorf("count and port are mutually exclusive")
+	}
 	meta := sw.Metadata()
 	mmapSlots := sw.MmapSlots()
 

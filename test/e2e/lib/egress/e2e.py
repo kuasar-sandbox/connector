@@ -1166,6 +1166,11 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
                                      (dict(swcfg,port_netns=''),'port netns'),
                                      (dict(swcfg,port_netns=tag+'absent'),'required external network namespace'),
                                      (dict(swcfg,mgmt_extracts=[tag+'absent:mg0:192.0.2.10/32']),'required external network namespace'),
+                                     (dict(swcfg,mgmt_extracts=[':lo:192.0.2.10/32']),'management device'),
+                                     (dict(swcfg,mgmt_extracts=[':mgmt-12345678901:192.0.2.10/32']),'management device'),
+                                     (dict(swcfg,mgmt_extracts=[':mg0:169.254.169.254'],
+                                           mgmt_services=[f'169.254.169.254:{10000+i}:192.0.2.1:{20000+i}'
+                                                          for i in range(97)]),'metadata too large'),
                                      (dict(swcfg,mgmt_extracts=[':'+transit+':192.0.2.10/32']),'management device'),
                                      (dict(swcfg,mgmt_extracts=[names['sw']+':'+switch+'-dummy:192.0.2.10/32']),'management device'),
                                      (dict(swcfg,mgmt_extracts=[names['sw']+':'+switch+'-m0:192.0.2.10/32']),'management device'),

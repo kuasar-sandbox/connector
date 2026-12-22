@@ -32,6 +32,31 @@ func (r LocalReceiver) ValidateActive(gateway *Config) error {
 	return r.Validate(gateway)
 }
 
+// The Gateway can load before the first DHCP lease exists. Report the
+// result for the accepted in-memory generation, including after a rejected
+// reload. Bind success to the actual sender, not just the switch name.
+type receiverLease struct {
+	Address string `json:"address,omitempty"`
+	NextHop string `json:"next_hop,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func (r LocalReceiver) checkLease(gateway *Config) receiverLease {
+	sw, err := r.Switch.WithRetainedTransit()
+	if err != nil {
+		return receiverLease{Error: err.Error()}
+	}
+	if sw.TransitAddrAuto || sw.TransitAddr == nil {
+		return receiverLease{Error: "waiting for a retained transit lease"}
+	}
+	r.Switch = sw
+	result := receiverLease{Address: sw.TransitAddr.String(), NextHop: sw.TransitNexthop.String()}
+	if err := r.Validate(gateway); err != nil {
+		result.Error = err.Error()
+	}
+	return result
+}
+
 // Validate checks the actual candidate before preparation, startup or reload.
 // Partial coverage is intentional. Require one possible match, keeping the
 // source and port predicates of each attachment together.
@@ -67,7 +92,7 @@ func (r LocalReceiver) Validate(gateway *Config) error {
 			return fmt.Errorf("local Egress sender next hop must be the receiver address %s", local.Addr())
 		}
 		for _, a := range gateway.Attachments {
-			if a.Interface == iface.Name && a.acceptsSwitch(sw) {
+			if a.Interface == iface.Name && a.acceptsSwitch(sw, local.Addr()) {
 				return nil
 			}
 		}
@@ -76,13 +101,28 @@ func (r LocalReceiver) Validate(gateway *Config) error {
 	return fmt.Errorf("local Egress receiver %s missing from gateway interfaces", link.Gateway)
 }
 
-func (a Attachment) acceptsSwitch(sw *vswitch.Config) bool {
+// A lease cannot use the receiver's own address. Peers have already
+// been normalized into individual addresses or prefixes.
+func (a Attachment) allowsOtherSource(receiver netip.Addr) bool {
+	if a.NextHop != "" {
+		return a.NextHop != receiver.String() && sourcesOverlap(a.Peer, []string{a.NextHop})
+	}
+	for _, source := range a.Peer {
+		p, err := peerPrefix(source)
+		if err == nil && (p.Bits() < 32 || p.Addr() != receiver) {
+			return true
+		}
+	}
+	return len(a.Peer) == 0
+}
+
+func (a Attachment) acceptsSwitch(sw *vswitch.Config, receiver netip.Addr) bool {
 	if a.Locator != sw.GeneveLocator.String() {
 		return false
 	}
 	// With an unknown lease a direct return hop fixes the only possible
 	// sender address. It must also satisfy this attachment's peer selector.
-	if a.NextHop != "" && !sourcesOverlap(a.Peer, []string{a.NextHop}) {
+	if sw.TransitAddrAuto && !a.allowsOtherSource(receiver) {
 		return false
 	}
 	if sw.TransitAddr != nil && !sw.TransitAddrAuto {

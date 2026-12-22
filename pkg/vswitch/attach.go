@@ -38,7 +38,10 @@ func (s *switchContext) requireAttachmentABI() error {
 // Only read a slot's mode after acquiring it. Skip incompatible slots
 // without changing attachment fields, and never retry the same slot.
 func (s *switchContext) claimAttachment(opts AttachOptions, innerIP uint32) (uint32, error) {
-	if opts.Port <= 0 && !opts.RequireTap {
+	if opts.Port < 0 {
+		return 0, fmt.Errorf("port %d: %w", opts.Port, ErrPortOutOfRange)
+	}
+	if opts.Port == 0 && !opts.RequireTap {
 		return s.mmapSlots.FindFreeSlot(innerIP)
 	}
 	first, end := uint32(0), s.cfg.N_ports
@@ -333,10 +336,10 @@ func (s *switchContext) Reserve(opts ReserveOptions) (*ReserveOutput, error) {
 	if opts.Port <= 0 {
 		return nil, fmt.Errorf("--port is required for reserve operations")
 	}
-	slotID := uint32(opts.Port - 1)
-	if slotID >= s.cfg.N_ports {
+	if uint64(opts.Port) > uint64(s.cfg.N_ports) {
 		return nil, fmt.Errorf("port %d: %w (max %d)", opts.Port, ErrPortOutOfRange, s.cfg.N_ports)
 	}
+	slotID := uint32(opts.Port - 1)
 	hasGeneveOptsMap := s.maps != nil && s.maps.GeneveOpts != nil
 	if hasGeneveOptsMap {
 		lock, err := acquireCurrentSwitchControlLock(s)
@@ -405,10 +408,10 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 	}
 
 	cfg := s.cfg
-	slotID := uint32(opts.Port - 1) // Convert to 0-based
-	if slotID >= cfg.N_ports {
+	if uint64(opts.Port) > uint64(cfg.N_ports) {
 		return fmt.Errorf("port %d: %w", opts.Port, ErrPortOutOfRange)
 	}
+	slotID := uint32(opts.Port - 1)
 	if err := s.requireAttachmentABI(); err != nil {
 		return err
 	}

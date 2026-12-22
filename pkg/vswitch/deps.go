@@ -47,6 +47,9 @@ var (
 	newStatsManagerFn            = NewStatsManager
 	updateSwitchConfigFn         = UpdateSwitchConfig
 	updateSwitchMetadataFn       = UpdateSwitchMetadata
+	saveMetadataFn               = SaveMetadata
+	recordWorkerLinkFn           = recordWorkerLink
+	netlinkCreateOwnedAnchor     = netlink.CreateOwnedAnchor
 	writeMgmtServicesFn          = WriteMgmtServices
 	writeGeneveOptsFn            = writeGeneveOpts
 	validateAttachMTUFn          = validateAttachMTU

@@ -557,3 +557,24 @@ func TestProvisionPortsMgmtInvalidRoute(t *testing.T) {
 		t.Errorf("expected route parse error, got: %v", err)
 	}
 }
+
+func TestInvalidProvisionDoesNotChangeAnySlot(t *testing.T) {
+	for _, opts := range []ProvisionOptions{
+		{Port: -1}, {Count: -1}, {Port: 1, Count: 1}, {Port: 5}, {Port: 1<<32 + 1},
+	} {
+		t.Run(fmt.Sprint(opts), func(t *testing.T) {
+			defer resetDeps()
+			sw := newProvisionTestSwitch("sw0", []uint32{InnerIPReserved, InnerIPReserved, InnerIPReserved, InnerIPReserved})
+			defer sw.mmapSlots.Close()
+			mockProvisionDeps(sw, nil, nil)
+			if _, err := ProvisionPorts("sw0", opts); err == nil {
+				t.Fatal("invalid selector accepted")
+			}
+			for i := uint32(0); i < 4; i++ {
+				if got := sw.mmapSlots.GetInnerIP(i); got != InnerIPReserved {
+					t.Errorf("slot %d changed to %d", i, got)
+				}
+			}
+		})
+	}
+}

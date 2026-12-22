@@ -243,6 +243,23 @@ func TestStopUnpinMapsError(t *testing.T) {
 	}
 }
 
+func TestStopReleasedLegacyManagementNeedsEvidence(t *testing.T) {
+	defer resetDeps()
+	mockStartControlDeps()
+	meta := &SwitchMetadata{SwitchNetNS: "switch", MgmtExtracts: []MgmtExtractMeta{{Dev: "mg0"}}}
+	mockStopSwitchWithMeta(2, meta, func(slots *MmappedSlots) {
+		for i := uint32(0); i < 2; i++ {
+			slots.TryReserve(i, InnerIPFree)
+		}
+	})
+	netnsGetByName = func(string) (*netns.NetNS, error) { return &netns.NetNS{}, nil }
+	netnsGetLinkInNs = func(*netns.NetNS, string) (nl.Link, error) { return &nl.Veth{}, nil }
+	bpfUnpinMaps = func(string) error { t.Fatal("unpin without evidence"); return nil }
+	if err := StopReleased("sw0"); err == nil || !containsSubstring(err.Error(), "legacy management") {
+		t.Fatalf("stop: %v", err)
+	}
+}
+
 func TestStopGetCurrentNSFailure(t *testing.T) {
 	defer resetDeps()
 	mockStartControlDeps()

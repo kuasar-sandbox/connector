@@ -311,9 +311,9 @@ func createMgmtPlanes(cfg *Config, switchNs *netns.NetNS, objects *bpf.Objects, 
 		if cs.linkOwner == nil {
 			cs.mgmtIfindexes = append(cs.mgmtIfindexes, mgmtIfindex)
 		} else {
-			link, err := netns.GetLinkInNs(switchNs, mgmtName)
+			link, err := netnsGetLinkInNs(switchNs, mgmtName)
 			if err == nil {
-				err = recordWorkerLink(objects.Maps.Metadata, link, mgmtNs)
+				err = recordWorkerLinkFn(objects.Maps.Metadata, link, mgmtNs)
 			}
 			if err != nil {
 				mgmtNs.Close()
@@ -673,29 +673,31 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 	cs.mapsPinned = true
 
-	// A shared switch records its recovery plan in the pinned maps,
-	// before creating the block anchor or any management veth.
-	if shared != nil {
+	// The block anchor and management pairs exist before any slot
+	// contains an index. Pin the ownership plan before creating them.
+	if shared != nil || len(cfg.MgmtExtracts) > 0 {
 		meta := initialMetadata(cfg)
 		meta.Shared = shared
 		cs.linkOwner = make(net.HardwareAddr, 6)
 		rand.Read(cs.linkOwner)
 		cs.linkOwner[0] = cs.linkOwner[0]&0xfc | 2
 		meta.LinkOwner = cs.linkOwner
-		meta.IngressNX, err = sharedProgramID(objects.Programs.IngressNX)
-		if err != nil {
-			cs.cleanup(cfg, switchNs, objects)
-			return nil, fmt.Errorf("record port ingress: %w", err)
-		}
-		if meta.MgmtCount() > 0 {
-			meta.IngressMX, err = sharedProgramID(objects.Programs.IngressMX)
+		if shared != nil {
+			meta.IngressNX, err = sharedProgramID(objects.Programs.IngressNX)
 			if err != nil {
 				cs.cleanup(cfg, switchNs, objects)
-				return nil, fmt.Errorf("record management ingress: %w", err)
+				return nil, fmt.Errorf("record port ingress: %w", err)
+			}
+			if meta.MgmtCount() > 0 {
+				meta.IngressMX, err = sharedProgramID(objects.Programs.IngressMX)
+				if err != nil {
+					cs.cleanup(cfg, switchNs, objects)
+					return nil, fmt.Errorf("record management ingress: %w", err)
+				}
 			}
 		}
 		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
-			err = SaveMetadata(objects.Maps.Metadata, meta)
+			err = saveMetadataFn(objects.Maps.Metadata, meta)
 		}
 		if err != nil {
 			cs.cleanup(cfg, switchNs, objects)
@@ -707,8 +709,8 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	dummyDevName := cfg.DummyDeviceName()
 	if err := netnsDoFn(switchNs, func() error {
 		var err error
-		if shared != nil {
-			err = netlink.CreateOwnedAnchor(dummyDevName, cs.linkOwner)
+		if cs.linkOwner != nil {
+			err = netlinkCreateOwnedAnchor(dummyDevName, cs.linkOwner)
 		} else {
 			err = netlinkCreateDummyLink(dummyDevName)
 		}
@@ -719,8 +721,8 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 		if err != nil {
 			return fmt.Errorf("get block anchor device: %w", err)
 		}
-		if shared != nil {
-			if err := recordWorkerLink(objects.Maps.Metadata, link, nil); err != nil {
+		if cs.linkOwner != nil {
+			if err := recordWorkerLinkFn(objects.Maps.Metadata, link, nil); err != nil {
 				return err
 			}
 		}
@@ -737,8 +739,8 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 	cs.dummyDevCreated = true
 
-	// 7. Initialize managed switches after the block is available.
-	if shared == nil {
+	// 7. Switches without owned links still need configuration and metadata.
+	if cs.linkOwner == nil {
 		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
 			err = updateSwitchMetadataFn(objects.Maps.Metadata, cfg)
 		}
@@ -1054,7 +1056,7 @@ func (cs *cleanupState) cleanup(cfg *Config, switchNs *netns.NetNS, objects *bpf
 	// Tagged links may exist even if setup failed before returning an index.
 	if cs.linkOwner != nil && cs.mapsPinned {
 		if err := removeWorkerLinks(switchNs, cfg.Name, cs.linkOwner, len(cfg.MgmtExtracts)); err != nil {
-			fmt.Fprintf(os.Stderr, "[cleanup] keep shared switch pins for retry: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[cleanup] keep switch pins for retry: %v\n", err)
 			objects.Close()
 			return
 		}

@@ -156,10 +156,11 @@ func validateOpenPort(sw vswitch.Interface, port int) (uint32, error) {
 		return 0, fmt.Errorf("--port must be a positive integer")
 	}
 	cfg := sw.Config()
-	slotID := uint32(port - 1)
-	if slotID >= cfg.N_ports {
+	if uint64(port) > uint64(cfg.N_ports) {
 		return 0, fmt.Errorf("port %d: %w (max %d)", port, vswitch.ErrPortOutOfRange, cfg.N_ports)
 	}
+
+	slotID := uint32(port - 1)
 
 	// Gate checks:
 	//   (1) port must be tap-mode (open-port is meaningless for veth)

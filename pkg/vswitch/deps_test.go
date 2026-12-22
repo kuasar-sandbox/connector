@@ -34,6 +34,9 @@ func resetDeps() {
 	newStatsManagerFn = NewStatsManager
 	updateSwitchConfigFn = UpdateSwitchConfig
 	updateSwitchMetadataFn = UpdateSwitchMetadata
+	saveMetadataFn = SaveMetadata
+	recordWorkerLinkFn = recordWorkerLink
+	netlinkCreateOwnedAnchor = netlink.CreateOwnedAnchor
 	writeGeneveOptsFn = writeGeneveOpts
 	validateAttachMTUFn = validateAttachMTU
 	updateSwitchConfigFieldsFn = updateSwitchConfigFields
