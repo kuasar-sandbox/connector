@@ -7,9 +7,11 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
 	nl "github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // The anchor comes first, followed by each management veth. Unlike ports,
@@ -77,17 +79,54 @@ func checkWorkerPeer(ns *netns.NetNS, link nl.Link, peer *netns.NetNS, name stri
 	})
 }
 
+// An administrative DOWN removes direct routes. Restoring UP alone does
+// not restore the path back to the management ingress program.
+func checkManagementRoutes(dev string, index, plane int, cfg *SwitchConfig) error {
+	routes, err := nl.RouteListFiltered(nl.FAMILY_V4, &nl.Route{LinkIndex: index}, nl.RT_FILTER_OIF)
+	if err != nil {
+		return fmt.Errorf("list shared management routes for %s: %w", dev, err)
+	}
+	metric := managementRouteMetric(plane)
+	nets := floatingReturnNets(bpf.Uint32ToIP(cfg.FloatingIpBase), cfg.GenerationBits)
+	if len(nets) == 0 {
+		return fmt.Errorf("invalid shared management return range for %s", dev)
+	}
+	for _, dst := range nets {
+		found := false
+		for _, r := range routes {
+			if r.Table != unix.RT_TABLE_MAIN || r.LinkIndex != index || r.Priority != metric || r.Type != unix.RTN_UNICAST ||
+				len(r.Gw) != 0 || r.Via != nil || len(r.MultiPath) != 0 || r.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) != 0 {
+				continue
+			}
+			if (r.Dst == nil && dst.String() == "0.0.0.0/0") || (r.Dst != nil && r.Dst.String() == dst.String()) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("shared management return route %s dev %s metric %d missing", dst, dev, metric)
+		}
+	}
+	return nil
+}
+
 func (m *SwitchMetadata) checkWorkerLinks(ns *netns.NetNS, name string, cfg *SwitchConfig, require bool) error {
+	return m.checkWorkerLinkRange(ns, name, cfg, require, 0, m.MgmtCount()+1)
+}
+
+// The anchor belongs to the port plane. Report its health independently
+// from the management devices, including on a switch without management.
+func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg *SwitchConfig, require bool, first, end int) error {
 	if ns == nil {
 		return nil
 	}
-	if len(m.WorkerLinks) > m.MgmtCount()+1 || (require && len(m.WorkerLinks) != m.MgmtCount()+1) {
+	if len(m.WorkerLinks) > m.MgmtCount()+1 || (require && len(m.WorkerLinks) < end) {
 		return fmt.Errorf("incomplete shared Worker link record")
 	}
 	// Active older switches have the planned address but no saved index.
 	// During activation an unrecorded name may still be an unrelated link
 	// that predates LinkAdd. The rollback scan handles marked links only.
-	for i := 0; i <= m.MgmtCount(); i++ {
+	for i := first; i < end; i++ {
 		recorded := i < len(m.WorkerLinks)
 		if !recorded && m.Shared != nil && m.Shared.Activating {
 			break
@@ -152,6 +191,11 @@ func (m *SwitchMetadata) checkWorkerLinks(ns *netns.NetNS, name string, cfg *Swi
 			return err
 		}
 		if require {
+			if err := peer.Do(func() error {
+				return checkManagementRoutes(me.Dev, a.ParentIndex, i-1, cfg)
+			}); err != nil {
+				return err
+			}
 			if err := ns.Do(func() error {
 				return netlink.CheckIngressProgram(link, m.IngressMX, "tc_ingress_mx")
 			}); err != nil {

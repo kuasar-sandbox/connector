@@ -160,9 +160,41 @@ func (j *sharedJournal) owns(b *uplink.Binding) bool {
 	return err == nil && slices.Contains(j.Owners, owner)
 }
 
+// A deployment journal must survive a crash independently of runtime
+// snapshots, even when the same directory has several mount points.
+func checkJournalPath(c *Config, path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return errors.New("shared state needs an absolute clean path")
+	}
+	runtime, err := plannedDirectory(c.RuntimeDir)
+	if err != nil {
+		return err
+	}
+	parent, err := plannedDirectory(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	journal := filepath.Join(parent, filepath.Base(path))
+	first, err := PlannedChild(runtime, journal)
+	if err != nil {
+		return err
+	}
+	child, err := PlannedChild(journal, runtime)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(gatewayRuntimeFiles, first) || child != "" {
+		return fmt.Errorf("shared state %s conflicts with gateway runtime %s", path, c.RuntimeDir)
+	}
+	return nil
+}
+
 // PrepareShared captures the original interfaces in the actual gateway
 // namespace before the first service launch. Never adopt a replacement.
 func PrepareShared(c *Config, path string) error {
+	if err := checkJournalPath(c, path); err != nil {
+		return err
+	}
 	lock, err := lockJournal(path)
 	if err != nil {
 		return err
@@ -185,6 +217,9 @@ func PrepareShared(c *Config, path string) error {
 }
 
 func CheckShared(c *Config, path string) error {
+	if err := checkJournalPath(c, path); err != nil {
+		return err
+	}
 	j, err := loadJournal(path)
 	if err != nil {
 		return err

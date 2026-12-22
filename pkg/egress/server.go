@@ -177,13 +177,18 @@ func serve(ctx context.Context, path string, log io.Writer, state string, receiv
 	load := func() (*Config, error) {
 		c, err := LoadConfig(path)
 		if err == nil && receiver != nil {
-			err = receiver.Validate(c)
+			err = receiver.ValidateActive(c)
 		}
 		return c, err
 	}
 	c, err := load()
 	if err != nil {
 		return err
+	}
+	if state != "" {
+		if err := checkJournalPath(c, state); err != nil {
+			return err
+		}
 	}
 	dataplane, err := dataplaneExecutable(c.VPP)
 	if err != nil {

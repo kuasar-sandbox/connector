@@ -400,7 +400,7 @@ TAPFD_SOCKET=fd=3 connector-ctl vswitch open-port sw0 --port=3      # 继承 fd 
 `start --reserved` 之后)还会出现 `PortReserved`。
 
 `PortReserved` 是信息项。设备检查跳过 Reserved slot,所以即使全部端口仍 Reserved,
-`Ready` 与 `PortDevicesReady` 也可能为 True。共享交换机在首次预置前仍检查公共入口程序。配置管理链路后，`MgmtDevicesReady` 同时检查两端身份和 UP 状态以及管理入口程序。预置和指定网关的挂接还要求私有 Transit 接收端的管理状态为 UP。判断可分配容量须检查
+`Ready` 与 `PortDevicesReady` 也可能为 True。共享交换机在首次预置前仍检查公共入口程序。`PortDevicesReady` 检查公共锚点身份。`MgmtDevicesReady` 检查管理链路两端身份和 UP 状态、管理入口程序及浮动地址回程路由。管理设备重新 UP 后若路由已丢失，按原前缀和 metric 恢复直连路由再预置。预置和指定网关的挂接还要求私有 Transit 接收端的管理状态为 UP。判断可分配容量须检查
 `ports_available`/`ports_reserved` 或目标 slot;不能只凭 `status --ready`。
 见 [status 实现](../pkg/vswitch/status.go)。
 

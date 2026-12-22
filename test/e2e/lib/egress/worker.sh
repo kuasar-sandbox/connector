@@ -220,9 +220,28 @@ import json,sys
 c={i["type"]:i["status"] for i in json.load(sys.stdin)["conditions"]}
 assert c["Ready"] == c["MgmtDevicesReady"] == sys.argv[1], c' "$1"
 }
+# A valid classifier alone cannot establish ownership of its block anchor.
+for management in no yes; do
+    opts=()
+    if [[ $management == yes ]]; then opts+=(--mgmt-extract=:mgmt0:169.254.169.254/32); fi
+    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap "${opts[@]}" >/dev/null
+    mac=$(ip -n plane -j link show sw-dummy | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["address"])')
+    ip -n plane link set sw-dummy address 02:00:11:22:33:44
+    "${ctl[@]}" status sw | python3 -c '
+import json,sys
+c={i["type"]:i["status"] for i in json.load(sys.stdin)["conditions"]}
+assert c["Ready"] == c["PortDevicesReady"] == "False" and c.get("MgmtDevicesReady","True")=="True",c'
+    reject_worker_change provision sw --mode=tap --port=1
+    ip -n plane link set sw-dummy address "$mac"
+    "${ctl[@]}" status sw --ready >/dev/null
+    "${ctl[@]}" stop sw
+    baseline
+done
+echo 'anchor drift belongs to port readiness with or without management'
+
 # Management exists before Provision has filled any Slot.
 for round in first restart; do
-    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
+    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --port-netns=ports --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
     ip -n plane link show sw-m0 >/dev/null
     ip route show dev mgmt0 | grep 100.100.96
     check_management True
@@ -232,9 +251,29 @@ for round in first restart; do
         check_management False
         reject_worker_change provision sw --mode=tap --port=1
         ip "${change[@]}" up
+        if [[ $ns_dev == "link set mgmt0" ]]; then
+            # A DOWN can already have removed the route. Force absence
+            # on kernels which retained it, then verify both decisions.
+            ip route del 100.100.96.0/19 dev mgmt0 metric 100 2>/dev/null || true
+            check_management False
+            reject_worker_change provision sw --mode=tap --port=1
+            ip route replace 100.100.96.0/19 dev mgmt0 metric 100
+        fi
         check_management True
     done
     if [[ $round == first ]]; then
+        "${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
+        ip netns add guest
+        "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=169.254.1.1 --to-netns=guest >/dev/null
+        ip addr add 169.254.169.254/32 dev mgmt0
+        ip -n guest link set sw-p1 up
+        ip -n guest address add 169.254.1.1/32 dev sw-p1
+        ip -n guest route add default dev sw-p1
+        ip netns exec guest ping -c 2 -W 2 169.254.169.254
+        "${ctl[@]}" detach sw --port=1 --from-netns=guest
+        ip netns del guest
+        "${ctl[@]}" reserve sw --port=1 >/dev/null
+        echo 'management replies return through the restored floating route'
         ip -n plane link del sw-m0
     else
         "${ctl[@]}" provision sw --mode=tap --port=1 >/dev/null

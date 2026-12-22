@@ -228,7 +228,7 @@ Provide exactly one nonempty selector. `--config` loads the whole candidate file
 
 ### Wiring and repair
 
-For a local pair, pass `--local-link` and `--switch-config` together to `egress validate` and `egress serve`. The server pins the sending configuration at startup and checks each reload. The switch MTU must fit the link and the Gateway MTU must equal its ceiling. At least one attachment must accept a possible slot, matching the locator, port and any known source together. Partial coverage is allowed. Restart the service after changing the sender. Independent Gateways, including the generic service template without these flags, can still remove all attachments.
+For a local pair, pass `--local-link` and `--switch-config` together to `egress validate` and `egress serve`. Set `transit_dev_addr` to a static IPv4 configuration or explicit `auto`. The sender and receiver addresses must differ. Startup and reload check the retained switch and its actual source. Use `nsenter --net=/run/netns/egress-local` to preserve the switch bpffs mount when entering the Gateway network namespace. Drain and rebuild the switch before changing the sender address or wire format. Both `link start` and `link repair` check the port range, device mode and namespaces before changing resources. The switch MTU must fit the link and the Gateway MTU must equal its ceiling. At least one attachment must accept a possible slot, matching the locator, port and any known source together. Partial coverage is allowed. Restart the service after changing the sender. Independent Gateways, including the generic service template without these flags, can still remove all attachments.
 
 Keep the pair's `state_dir` and the Gateway's `gateway_runtime_dir` clear of each other's files. For example, a directory named `owner.lock` under the runtime directory prevents the Gateway from taking its lock. Preparation resolves existing parents, including symlinks and bind mounts by device and inode, before comparing both paths. Use private directories owned by the service user. Keep both paths away from the named namespace files. The saved configuration retains the original spelling. For an older pair under `owner.lock`, stop the services and uninstall with the original configuration. Uninstall locks the existing directory and preserves it. Select a non-conflicting directory before starting again.
 
@@ -255,6 +255,8 @@ connector-ctl egress shared cleanup --state "$state"
 ```
 
 Preparation records the namespace, interface name, ifindex, MAC and IPv4 prefix. Each service start verifies these before reclaiming old bindings or attaching programs. Cleanup checks the recorded program ID, TC priority and device identities and works without the old configuration or runtime directory. It keeps the original owners for the next restart. Retire the file only after successful cleanup of the generation. If identity changed or creation stopped before the pair was fully recorded, preserve the file and inspect the original devices. Never remove devices by name alone.
+
+Use a separate journal file such as `record.json`. The Gateway reserves `owner.lock`, `status.json`, `pid`, `startup.conf`, `shared.json` and their descendants. This also covers paths through bind mounts and symlink aliases.
 
 Without `--shared-state` the service uses runtime-local ownership. Retain that runtime directory if the borrowed network namespace can outlive the service.
 

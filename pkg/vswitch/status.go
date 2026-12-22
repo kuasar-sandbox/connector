@@ -260,8 +260,13 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	if meta.Shared != nil {
 		// Start creates these links before any slot is provisioned. Resolve
 		// unnamed peers in the owner namespace, outside the switch callback.
+		if portCond.Status == ConditionTrue {
+			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, true, 0, 1); err != nil {
+				portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "SharedAnchorUnavailable", Message: err.Error()}
+			}
+		}
 		if hasMgmt && mgmtCond.Status == ConditionTrue {
-			if err := meta.checkWorkerLinks(switchNs, switchName, cfg, true); err != nil {
+			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, true, 1, meta.MgmtCount()+1); err != nil {
 				mgmtCond = Condition{Type: ConditionMgmtDevicesReady, Status: ConditionFalse, Reason: "SharedManagementUnavailable", Message: err.Error()}
 			}
 		}

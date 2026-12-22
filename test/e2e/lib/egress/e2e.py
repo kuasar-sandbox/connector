@@ -1088,8 +1088,19 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
         else: service.terminate()
         service.wait(timeout=5)
         check('stopped Egress has no uncontrolled fallback',not call('ga','y1',31100,'203.0.113.12')['ok'])
+        gateway_exec=['ip','netns','exec',names['eg']] if args.remote else ['nsenter','--net=/run/netns/'+names['eg']]
+        if not args.remote and args.locator=='port' and args.encap=='ether':
+            # Both files agree, but the actual sender still has its first address.
+            edited=copy.deepcopy(cfg)
+            edited['attachments'][0]['peer']=['198.18.0.3']
+            write_json(output/'edited.json',edited)
+            write_json(output/'new-switch.json',dict(swcfg,transit_dev_addr='198.18.0.3/24:198.18.0.1'))
+            changed=run(*gateway_exec,args.ctl,'egress','serve','--config',output/'edited.json',
+                        '--local-link',link_file,'--switch-config',output/'new-switch.json',check=False,timeout=5)
+            check('matching files cannot replace the retained sender',changed.returncode!=0 and
+                  'retained transit address' in changed.stderr,changed.stderr)
         receiver=[] if args.remote else ['--local-link',str(link_file),'--switch-config',str(swfile)]
-        service=spawn(['ip','netns','exec',names['eg'],args.ctl,'egress','serve','--config',str(cfgfile),*receiver],'gateway-restart.log')
+        service=spawn([*gateway_exec,args.ctl,'egress','serve','--config',str(cfgfile),*receiver],'gateway-restart.log')
         wait_status(lambda st: st['configuration_generation']==1)
         check('file ACL revocation survives restart',not call('ga','a1',31000,'203.0.113.11')['ok'])
         check('first packet after restart automatically restores forwarding',call('ga','y1',31100,'203.0.113.12')['ok'])
@@ -1127,6 +1138,25 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
         check('normal stop refuses active sandboxes',busy.returncode!=0)
         for who,port in [('ga',1),('gb',2)]:ctl('vswitch','detach',switch,'--port='+str(port),'--from-netns='+names[who])
         if not args.remote and args.locator=='port' and args.encap=='ether':
+            service.terminate()
+            service.wait(timeout=5)
+            def retained_pair():
+                pins=Path('/sys/fs/bpf')/switch
+                return (sorted((p.name,p.stat().st_ino) for p in pins.iterdir()),
+                        ctl('vswitch','show','slots',switch).stdout,
+                        [json.loads(run('ip','-n',ns,'-j','link','show',dev).stdout)[0]['ifindex']
+                         for ns,dev in [(names['sw'],transit),(names['eg'],gateway)]])
+            before=retained_pair()
+            for candidate,reason in [(dict(swcfg,num_ports=128,geneve_port_base=65409),'65535'),
+                                     (dict(swcfg,port_netns=''),'port netns')]:
+                write_json(output/'bad-switch.json',candidate)
+                bad=ctl('egress','link','repair','--config',link_file,'--switch-config',output/'bad-switch.json',
+                        '--mode=veth',check=False)
+                check('invalid repair preserves pins slots and both devices '+reason,
+                      bad.returncode!=0 and reason in bad.stderr and retained_pair()==before,bad.stderr)
+            service=spawn([*gateway_exec,args.ctl,'egress','serve','--config',str(cfgfile),*receiver],
+                          'gateway-preserved.log')
+            wait_status(lambda st: st['configuration_generation']==1)
             owner=['ip','-n',names['ow'],'link']
             run(*owner,'add',transit,'type','dummy')
             blocked=stop_switch(check=False)

@@ -161,6 +161,9 @@ func plannedDirectory(path string) (string, error) {
 	}
 }
 
+// These names are written or locked by the Gateway supervisor.
+var gatewayRuntimeFiles = []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}
+
 // ValidateForPrepare rejects conflicts before creating a directory or a
 // namespace. Keep reading older records for check, stop and uninstall.
 func (c *LinkConfig) ValidateForPrepare() error {
@@ -180,7 +183,7 @@ func (c *LinkConfig) ValidateForPrepare() error {
 		files      []string
 	}{
 		{state, runtimeDir, []string{"lock", "state.json"}},
-		{runtimeDir, state, []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}},
+		{runtimeDir, state, gatewayRuntimeFiles},
 	} {
 		for _, root := range []string{"/run/netns", "/var/run/netns"} {
 			name, err := PlannedChild(root, set.dir)
@@ -676,10 +679,30 @@ func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
 	if sw == nil || sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
 		return errors.New("switch config does not match managed link")
 	}
+	if sw.TransitAddr == nil && !sw.TransitAddrAuto {
+		return errors.New("managed local link requires transit_dev_addr or explicit auto")
+	}
+	if sw.TransitAddr != nil {
+		if sw.TransitAddrAuto {
+			return errors.New("managed local link requires exactly one transit address mode")
+		}
+		if _, err := ipv4(sw.TransitAddr.IP.String()); err != nil {
+			return fmt.Errorf("invalid transit_dev_addr: %w", err)
+		}
+		if _, err := ipv4(sw.TransitNexthop.String()); err != nil || sw.TransitNexthop.Equal(sw.TransitAddr.IP) {
+			return fmt.Errorf("invalid managed transit next hop %s", sw.TransitNexthop)
+		}
+	}
 	return sw.ValidateTransitLimit(c.MTU)
 }
 func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
 	if err := c.ValidateForPrepare(); err != nil {
+		return nil, err
+	}
+	if sw == nil {
+		return nil, errors.New("missing switch config")
+	}
+	if err := sw.Validate(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {
@@ -949,6 +972,12 @@ func removePair(s *linkState) error {
 // gate: it refuses allocated ports and reserves free ports before teardown.
 func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
 	if err := c.ValidateForPrepare(); err != nil {
+		return nil, err
+	}
+	if sw == nil {
+		return nil, errors.New("missing switch config")
+	}
+	if err := sw.Validate(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {

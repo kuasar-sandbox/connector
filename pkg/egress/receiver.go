@@ -2,6 +2,7 @@ package egress
 
 import (
 	"fmt"
+	"net/netip"
 
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 )
@@ -12,6 +13,20 @@ import (
 type LocalReceiver struct {
 	Link   LinkConfig
 	Switch *vswitch.Config
+}
+
+// ValidateActive also compares the candidate with retained switch pins.
+// Call Validate alone for offline checks and before initial preparation.
+func (r LocalReceiver) ValidateActive(gateway *Config) error {
+	if err := r.Validate(gateway); err != nil {
+		return err
+	}
+	active, err := r.Switch.WithRetainedTransit()
+	if err != nil {
+		return fmt.Errorf("local Egress cannot reuse switch, check its identity and drain before replacement: %w", err)
+	}
+	r.Switch = active
+	return r.Validate(gateway)
 }
 
 // Validate checks the actual candidate before preparation, startup or reload.
@@ -37,6 +52,13 @@ func (r LocalReceiver) Validate(gateway *Config) error {
 		}
 		if int(iface.MTU) != link.MTU {
 			return fmt.Errorf("local Egress receiver %s MTU %d differs from link MTU %d", iface.Name, iface.MTU, link.MTU)
+		}
+		local, err := netip.ParsePrefix(iface.Address)
+		if err != nil {
+			return fmt.Errorf("invalid local Egress receiver address: %w", err)
+		}
+		if sw.TransitAddr != nil && sw.TransitAddr.IP.String() == local.Addr().String() {
+			return fmt.Errorf("local Egress receiver and sender share address %s", local.Addr())
 		}
 		for _, a := range gateway.Attachments {
 			if a.Interface == iface.Name && a.acceptsSwitch(sw) {

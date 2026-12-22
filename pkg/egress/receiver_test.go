@@ -48,7 +48,7 @@ func TestLocalReceiver(t *testing.T) {
 		{"wrong-option", fixed, vswitch.GeneveLocatorTLV, []Attachment{{Interface: "rx", Locator: "tlv", TLVClass: 123, TLVType: 1}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := LocalReceiver{Link: LinkConfig{Gateway: "rx", MTU: 9000}, Switch: &vswitch.Config{NumPorts: 8, TransitAddr: tc.source, GeneveLocator: tc.mode, GenevePortBase: 50000}}
+			r := LocalReceiver{Link: LinkConfig{Gateway: "rx", MTU: 9000}, Switch: &vswitch.Config{NumPorts: 8, TransitAddr: tc.source, TransitAddrAuto: tc.source == nil, TransitNexthop: net.ParseIP("198.18.0.1"), GeneveLocator: tc.mode, GenevePortBase: 50000}}
 			if tc.mode == vswitch.GeneveLocatorTLV {
 				r.Switch.GeneveTLVLocator = &vswitch.GeneveTLVLocator{Class: 123, Type: 0x81}
 			}
@@ -57,5 +57,32 @@ func TestLocalReceiver(t *testing.T) {
 				t.Fatalf("receiver validation: %v, want accepted=%v", err, tc.ok)
 			}
 		})
+	}
+}
+
+func TestLocalReceiverSource(t *testing.T) {
+	for _, tc := range []struct {
+		address string
+		ok      bool
+	}{
+		{"", false}, {"auto", true}, {"198.18.0.1/24:198.18.0.2", false},
+		{"198.18.0.2/24:198.18.0.1", true}, {"0.0.0.0/24:198.18.0.1", false},
+		{"198.18.0.2/24:198.18.0.2", false},
+	} {
+		sw := &vswitch.Config{NumPorts: 8, GenevePortBase: 50000, TransitAddrAuto: tc.address == "auto"}
+		if tc.address != "" && !sw.TransitAddrAuto {
+			var err error
+			sw.TransitAddr, sw.TransitNexthop, err = vswitch.ParseTransitDevAddr(tc.address)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := LocalReceiver{Link: LinkConfig{Gateway: "rx", MTU: 9000}, Switch: sw}
+		for _, peers := range []StringSet{nil, {"198.18.0.0/24"}} {
+			g := &Config{Interfaces: []Interface{{Name: "rx", Address: "198.18.0.1/24", MTU: 9000}}, Attachments: []Attachment{{Interface: "rx", Locator: "port", Peer: peers}}}
+			if err := r.Validate(g); (err == nil) != tc.ok {
+				t.Errorf("source %s, peer %v: %v", tc.address, peers, err)
+			}
+		}
 	}
 }

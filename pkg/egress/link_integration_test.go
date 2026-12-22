@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,12 @@ func testLink(t *testing.T, suffix string) LinkConfig {
 	})
 	return c
 }
+func testLocalSender(c LinkConfig) *vswitch.Config {
+	return &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit,
+		NumPorts: 128, MACAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DefaultMode: vswitch.PortKindTap,
+		FloatingIPBase: net.ParseIP("100.100.96.0"), TransitAddr: &net.IPNet{IP: net.ParseIP("198.18.0.2"), Mask: net.CIDRMask(24, 32)}, TransitNexthop: net.ParseIP("198.18.0.1"), TransitDevMTUAuto: true, GenevePortBase: 65408}
+}
+
 func borrowedNamespaces(t *testing.T, c LinkConfig) {
 	t.Helper()
 	for _, name := range []string{c.OwnerNS, c.GatewayNS} {
@@ -301,7 +308,7 @@ func TestLocalLinkInterruptedInstall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sw := &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit}
+			sw := testLocalSender(c)
 			if step == "renamed" || step == "renamed-legacy" {
 				rename := func(ns, old, next string) {
 					t.Helper()
@@ -482,7 +489,7 @@ func TestLocalLinkInstalledConflicts(t *testing.T) {
 				change(c.GatewayNS, c.Gateway, "foreign")
 			}
 			if step == "repair" {
-				_, err = RepairLink(c, &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit})
+				_, err = RepairLink(c, testLocalSender(c))
 			} else {
 				err = UninstallLink(c)
 			}
@@ -596,6 +603,31 @@ func TestLocalLinkNestedBindMounts(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestLocalLinkValidatesSwitchBeforeMutation(t *testing.T) {
+	c := testLink(t, "z")
+	for _, op := range []func(LinkConfig, *vswitch.Config) (*vswitch.StartOutput, error){StartLocalSwitch, RepairLink} {
+		for _, tc := range []struct {
+			edit  func(*vswitch.Config)
+			match string
+		}{
+			{func(s *vswitch.Config) { s.GenevePortBase++ }, "65535"},
+			{func(s *vswitch.Config) { s.DefaultMode = vswitch.PortKindVeth }, "port netns"},
+			{func(s *vswitch.Config) { s.TransitAddr = nil }, "transit_dev_addr"},
+		} {
+			sw := testLocalSender(c)
+			tc.edit(sw)
+			if _, err := op(c, sw); err == nil || !strings.Contains(err.Error(), tc.match) {
+				t.Fatalf("expected %s: %v", tc.match, err)
+			}
+			for _, path := range []string{c.StateDir, c.GatewayRuntimeDir, filepath.Join("/run/netns", c.OwnerNS), filepath.Join("/run/netns", c.GatewayNS)} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("resource %s left after rejection: %v", path, err)
+				}
+			}
+		}
 	}
 }
 
