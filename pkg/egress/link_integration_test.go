@@ -512,9 +512,8 @@ func TestLocalLinkInstalledConflicts(t *testing.T) {
 	}
 }
 
-func bindLinkDirectory(t *testing.T, source string) string {
+func bindLinkDirectory(t *testing.T, source, dir string) string {
 	t.Helper()
-	dir := t.TempDir()
 	if err := unix.Mount(source, dir, "", unix.MS_BIND, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +528,7 @@ func bindLinkDirectory(t *testing.T, source string) string {
 func TestLocalLinkBindMounts(t *testing.T) {
 	c := testLink(t, "m")
 	root := t.TempDir()
-	left, right := bindLinkDirectory(t, root), bindLinkDirectory(t, root)
+	left, right := bindLinkDirectory(t, root, t.TempDir()), bindLinkDirectory(t, root, t.TempDir())
 	for _, pair := range [][2]string{
 		{"pair", "pair/state.json"},
 		{"pair", "pair/lock/nested"},
@@ -558,6 +557,45 @@ func TestLocalLinkBindMounts(t *testing.T) {
 	}
 	if err := UninstallLink(c); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLocalLinkNestedBindMounts(t *testing.T) {
+	for _, suffix := range []string{"alias", "dir/alias"} {
+		t.Run(suffix, func(t *testing.T) {
+			c := testLink(t, "n")
+			root := filepath.Dir(c.StateDir)
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			alias := filepath.Join(root, suffix)
+			if err := os.MkdirAll(alias, 0700); err != nil {
+				t.Fatal(err)
+			}
+			bindLinkDirectory(t, root, alias)
+			for _, pair := range [][2]string{
+				{root, filepath.Join(alias, "state.json")},
+				{filepath.Join(alias, "owner.lock", "inner"), root},
+				{filepath.Join(root, "pair"), filepath.Join(alias, "pair", "lock")},
+			} {
+				c.StateDir, c.GatewayRuntimeDir = pair[0], pair[1]
+				if _, err := PrepareLink(c); err == nil || !strings.Contains(err.Error(), "conflict") {
+					t.Fatalf("nested alias %v: %v", pair, err)
+				}
+			}
+			for _, name := range []string{"owner.lock", "lock", "pair", "state.json"} {
+				if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected change at %s: %v", name, err)
+				}
+			}
+			c.StateDir, c.GatewayRuntimeDir = root, filepath.Join(alias, "state.json-other")
+			if st, err := PrepareLink(c); err != nil || !st.PairValid {
+				t.Fatalf("adjacent path: %+v %v", st, err)
+			}
+			if err := UninstallLink(c); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -745,7 +783,7 @@ func TestLocalLinkLegacyOwnerLockDirectory(t *testing.T) {
 			path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
 			c.StateDir = filepath.Join(path, suffix)
 			if suffix == "bind" {
-				alias := bindLinkDirectory(t, filepath.Dir(c.GatewayRuntimeDir))
+				alias := bindLinkDirectory(t, filepath.Dir(c.GatewayRuntimeDir), t.TempDir())
 				c.StateDir = filepath.Join(alias, "runtime", "owner.lock", "inner")
 			}
 			if suffix == "alias" {

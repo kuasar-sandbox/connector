@@ -90,17 +90,8 @@ func PlannedChild(root, path string) (string, error) {
 		return "", errors.New("expected absolute paths")
 	}
 	root, path = filepath.Clean(root), filepath.Clean(path)
-	child := func(base, target string) string {
-		rel, err := filepath.Rel(base, target)
-		if err != nil || !filepath.IsLocal(rel) {
-			return ""
-		}
-		first, _, _ := strings.Cut(rel, "/")
-		return first
-	}
-	if name := child(root, path); name != "" {
-		return name, nil
-	}
+	// Even a lexical descendant can cross a bind mount back to root.
+	// Start from the leaf and prefer the closest matching directory.
 	base := root
 	info, err := os.Stat(base)
 	for errors.Is(err, os.ErrNotExist) && base != "/" {
@@ -120,7 +111,12 @@ func PlannedChild(root, path string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			return child(root, filepath.Join(base, tail)), nil
+			rel, err := filepath.Rel(root, filepath.Join(base, tail))
+			if err != nil || !filepath.IsLocal(rel) {
+				return "", err
+			}
+			first, _, _ := strings.Cut(rel, "/")
+			return first, nil
 		}
 		if dir == "/" {
 			return "", nil
