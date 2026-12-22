@@ -332,21 +332,16 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 			continue
 		}
 		me := m.MgmtExtracts[i-1]
-		if link.Type() != "veth" || a.Group != MgmtLinkGroup {
-			return fmt.Errorf("management device %s changed", dev)
-		}
-		if require {
-			if a.Flags&net.FlagUp == 0 {
-				return fmt.Errorf("management device %s is down", dev)
+		// Managed port provisioning can run outside the original owner.
+		// The slot only uses the switch device. An unnamed management
+		// peer cannot be resolved relative to the host provisioner.
+		if check == checkProvision && m.Shared == nil && me.NetNS == "" {
+			if link.Type() != "veth" || a.Group != MgmtLinkGroup || a.Flags&net.FlagUp == 0 {
+				return fmt.Errorf("management device %s changed or down", dev)
 			}
 			if err := ns.Do(func() error { return netlink.CheckIngressProgram(link, m.IngressMX, "tc_ingress_mx") }); err != nil {
 				return err
 			}
-		}
-		// Managed port provisioning can run outside the original owner.
-		// Only the switch side is used to build the slot. Never interpret
-		// an unnamed peer relative to the provisioner's namespace.
-		if check == checkProvision && m.Shared == nil && me.NetNS == "" {
 			continue
 		}
 		peer, err := me.openPeerNamespace()
@@ -355,8 +350,8 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 		}
 		defer peer.Close()
 		inode, err := namespaceInode(peer)
-		if err != nil || (recorded && inode != stamp.Namespace) {
-			return fmt.Errorf("management peer %s namespace changed", me.Dev)
+		if err != nil || (recorded && inode != stamp.Namespace) || a.Group != MgmtLinkGroup {
+			return fmt.Errorf("shared management peer %s changed", me.Dev)
 		}
 		if err := checkWorkerPeer(ns, link, peer, me.Dev, MgmtMAC(cfg.SwitchMac[:], i-1), require); err != nil {
 			return err
@@ -364,6 +359,11 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 		if require {
 			if err := peer.Do(func() error {
 				return checkManagementRoutes(me.Dev, a.ParentIndex, i-1, cfg)
+			}); err != nil {
+				return err
+			}
+			if err := ns.Do(func() error {
+				return netlink.CheckIngressProgram(link, m.IngressMX, "tc_ingress_mx")
 			}); err != nil {
 				return err
 			}
