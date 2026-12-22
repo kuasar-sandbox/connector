@@ -174,6 +174,10 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 		}
 		defer toNs.Close()
 
+		if err := s.checkPortMove(slotID, portNs, portNs); err != nil {
+			rollbackClaim()
+			return nil, err
+		}
 		if err := netnsMoveDevice(portName, portNs, toNs); err != nil {
 			// Rollback: release the slot
 			rollbackClaim()
@@ -412,7 +416,11 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 		// Check if device is already in port namespace (idempotent check)
 		_, alreadyInPortNs := netnsGetLinkInNs(portNs, portName)
 
-		if alreadyInPortNs != nil {
+		if alreadyInPortNs == nil {
+			if err := s.checkPortMove(slotID, portNs, portNs); err != nil {
+				return err
+			}
+		} else {
 			// Device not in port namespace, need to move it
 			if opts.FromNetNS == "" {
 				return fmt.Errorf("port device %s not found in %s (use --from-netns if the device was moved): %w", portName, portNsName, alreadyInPortNs)
@@ -424,6 +432,9 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 			}
 			defer fromNs.Close()
 
+			if err := s.checkPortMove(slotID, portNs, fromNs); err != nil {
+				return err
+			}
 			if err := netnsMoveDevice(portName, fromNs, portNs); err != nil {
 				return fmt.Errorf("failed to move %s back to %s: %w", portName, portNsName, err)
 			}

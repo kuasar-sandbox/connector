@@ -1,6 +1,7 @@
 package vswitch
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -45,17 +46,25 @@ func writeSlotDeviceInfo(mmapSlots *MmappedSlots, slotID uint32, ifindex int, mg
 
 // provisionVethSlot creates (or reuses) a veth pair for a single slot in the
 // switch namespace and attaches the shared TC ingress block. Returns the switch-
-// side peer ifindex. Idempotent: if the peer device already exists with the
-// expected name, the existing ifindex is reused and clsact is ensured.
+// side peer ifindex. Shared reuse also verifies both endpoints.
 //
 // Requires the port netns to exist; caller must have set it up via openPortNetns.
-func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID uint32, cfg *SwitchConfig) (int, error) {
+func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID uint32, cfg *SwitchConfig, w *workerPorts) (int, error) {
 	portName := fmt.Sprintf("%s-p%d", switchName, slotID+1)
 	peerName := fmt.Sprintf("%s-n%d", switchName, slotID+1)
 	peerMAC := GetPortMAC(cfg.SwitchMac[:], cfg.PortMac[:], slotID)
 
 	// Idempotent: reuse existing peer if present.
+	var mac net.HardwareAddr
+	if w != nil {
+		mac = workerVethMAC(w.meta.LinkOwner, slotID)
+	}
 	if existing, err := netlinkGetLinkIndexInNs(switchNs, peerName); err == nil {
+		if w != nil {
+			if err := w.recheck(slotID, PortKindVeth, existing); err != nil {
+				return 0, err
+			}
+		}
 		if err := netnsDoFn(switchNs, func() error {
 			return netlinkAddClsactWithBlock(existing, PortIngressBlockID)
 		}); err != nil {
@@ -66,6 +75,7 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID 
 
 	spec := netlink.VethSpec{
 		Name:        peerName,
+		MACAddr:     mac,
 		PeerName:    portName,
 		PeerNsFd:    int(portNs.Handle()),
 		PeerMACAddr: peerMAC,
@@ -83,6 +93,11 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID 
 		if err != nil {
 			return err
 		}
+		if w != nil {
+			if err := checkWorkerPort(switchName, w.meta, cfg, slotID, PortKindVeth, link); err != nil {
+				return err
+			}
+		}
 		newIfindex = link.Attrs().Index
 		return netlinkAddClsactWithBlock(newIfindex, PortIngressBlockID)
 	}); err != nil {
@@ -96,14 +111,22 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID 
 // Returns the tap's ifindex. The tap is created persistent so that
 // connector-ctl vswitch owns its lifecycle (provision creates, stop deletes).
 //
-// Idempotent: if the tap already exists with the expected name, the existing
-// ifindex is reused and clsact is ensured.
-func provisionTapSlot(switchNs *netns.NetNS, switchName string, slotID uint32, cfg *SwitchConfig) (int, error) {
+// Shared ports verify the current generation before touching clsact.
+func provisionTapSlot(switchNs *netns.NetNS, switchName string, slotID uint32, cfg *SwitchConfig, w *workerPorts) (int, error) {
 	tapName := fmt.Sprintf("%s-t%d", switchName, slotID+1)
 	portMAC := GetPortMAC(cfg.SwitchMac[:], cfg.PortMac[:], slotID)
 
 	// Idempotent: reuse existing tap if present.
+	alias := ""
+	if w != nil {
+		alias = portMarker(w.meta.LinkOwner, slotID, PortKindTap)
+	}
 	if existing, err := netlinkGetLinkIndexInNs(switchNs, tapName); err == nil {
+		if w != nil {
+			if err := w.recheck(slotID, PortKindTap, existing); err != nil {
+				return 0, err
+			}
+		}
 		if err := netnsDoFn(switchNs, func() error {
 			return netlinkAddClsactWithBlock(existing, PortIngressBlockID)
 		}); err != nil {
@@ -114,6 +137,7 @@ func provisionTapSlot(switchNs *netns.NetNS, switchName string, slotID uint32, c
 
 	ifindex, err := netlinkCreateTapInNs(switchNs, netlink.TapSpec{
 		Name:    tapName,
+		Alias:   alias,
 		MACAddr: portMAC,
 		// MTU intentionally not set here: SwitchConfig (BPF map) does not carry
 		// the user-facing MTU. The tap inherits the kernel default
@@ -126,12 +150,19 @@ func provisionTapSlot(switchNs *netns.NetNS, switchName string, slotID uint32, c
 	if err != nil {
 		return 0, fmt.Errorf("create tap: %w", err)
 	}
+	if w != nil {
+		if err := w.recheck(slotID, PortKindTap, ifindex); err != nil {
+			return 0, err
+		}
+	}
 	if err := netnsDoFn(switchNs, func() error {
 		return netlinkAddClsactWithBlock(ifindex, PortIngressBlockID)
 	}); err != nil {
 		// Tap was created but we couldn't attach clsact — clean up so the next
 		// retry sees a clean state instead of a half-provisioned device.
-		_ = netlinkDeleteTapInNs(switchNs, tapName)
+		if w == nil {
+			_ = netlinkDeleteTapInNs(switchNs, tapName)
+		}
 		return 0, fmt.Errorf("add clsact on tap: %w", err)
 	}
 	return ifindex, nil
@@ -174,6 +205,50 @@ func deleteOldSlotDeviceByIfindex(sw Interface, switchNs *netns.NetNS, slotID, o
 	return nil
 }
 
+// reverseSlot checks the map used by the TC ingress classifier. The control
+// lock serializes provisioning and release, but a previous process may have
+// stopped after writing the Slot and before inserting the reverse key.
+func reverseSlot(m *ebpf.Map, idx, slot uint32) (bool, error) {
+	if m == nil || idx == 0 {
+		return false, fmt.Errorf("slot %d has no reverse index", slot)
+	}
+	var owner uint32
+	if err := m.Lookup(idx, &owner); err != nil {
+		if bpf.IsKeyNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lookup ifindex_to_slot[%d]: %w", idx, err)
+	}
+	if owner != slot {
+		return false, fmt.Errorf("ifindex_to_slot[%d] points to slot %d, expected %d", idx, owner, slot)
+	}
+	return true, nil
+}
+
+func requireReverseSlot(m *ebpf.Map, idx, slot uint32) error {
+	found, err := reverseSlot(m, idx, slot)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("ifindex_to_slot[%d] missing for slot %d", idx, slot)
+	}
+	return nil
+}
+
+func ensureReverseSlot(m *ebpf.Map, idx, slot uint32) error {
+	if found, err := reverseSlot(m, idx, slot); err != nil || found {
+		return err
+	}
+	if err := m.Update(idx, slot, ebpf.UpdateNoExist); err != nil {
+		if errors.Is(err, ebpf.ErrKeyExist) {
+			return requireReverseSlot(m, idx, slot)
+		}
+		return fmt.Errorf("update ifindex_to_slot for slot %d: %w", slot, err)
+	}
+	return nil
+}
+
 // ProvisionPorts creates veth devices for Reserved slots and transitions them to Free.
 // It operates incrementally: successfully provisioned slots remain Free even if a later
 // slot fails. Failed slots stay Reserved and can be retried by calling ProvisionPorts again.
@@ -208,10 +283,19 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		return nil, fmt.Errorf("failed to get switch netns: %w", err)
 	}
 	defer switchNs.Close()
+	var w *workerPorts
 	if b := meta.Shared; b != nil {
 		if err := b.CheckWorkerNamespaces(switchNs); err != nil {
 			return nil, err
 		}
+		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, true); err != nil {
+			return nil, err
+		}
+		w, err = inspectWorkerPorts(switchNs, switchName, meta, cfg)
+		if err != nil {
+			return nil, err
+		}
+		defer w.close()
 	}
 
 	// Port namespace is only required for veth mode. Open it lazily so that
@@ -221,7 +305,7 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	portNsName := meta.PortNetnsName()
 	var portNs *netns.NetNS
 	defer func() {
-		if portNs != nil {
+		if portNs != nil && w == nil {
 			portNs.Close()
 		}
 	}()
@@ -231,6 +315,11 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		}
 		if portNsName == "" {
 			return fmt.Errorf("port-netns is required for veth-mode provision but switch has none configured")
+		}
+		if w != nil {
+			var err error
+			portNs, err = w.portNS(sw.Maps().Metadata)
+			return err
 		}
 		ns, err := netnsGetByName(portNsName)
 		if err != nil {
@@ -331,6 +420,20 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		existingMode := SlotPortKind(existingSlot)
 		oldIfindex := existingSlot.Ifindex
 		isModeSwitch := oldIfindex != 0 && existingMode != opts.Mode
+		stale := oldIfindex
+		staleMode := existingMode
+		if w != nil {
+			devices, err := w.inspectSlot(sw.Maps(), slotID, existingSlot, &opts.Mode)
+			if err != nil {
+				return nil, err
+			}
+			isModeSwitch = false
+			for _, d := range devices {
+				if d.kind != opts.Mode {
+					stale, staleMode, isModeSwitch = d.index, d.kind, true
+				}
+			}
+		}
 
 		// Create (or reuse, if idempotent) the device for the requested mode.
 		// Names of veth (<sw>-pX/-nX) and tap (<sw>-tX) don't collide, so the
@@ -342,9 +445,9 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			if err := openPortNetns(); err != nil {
 				return nil, err
 			}
-			newIfindex, err = provisionVethSlot(switchNs, portNs, switchName, slotID, cfg)
+			newIfindex, err = provisionVethSlot(switchNs, portNs, switchName, slotID, cfg, w)
 		case PortKindTap:
-			newIfindex, err = provisionTapSlot(switchNs, switchName, slotID, cfg)
+			newIfindex, err = provisionTapSlot(switchNs, switchName, slotID, cfg, w)
 		default:
 			return nil, fmt.Errorf("slot %d: unsupported mode %s", slotID, opts.Mode)
 		}
@@ -355,6 +458,9 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		}
 
 		if b := meta.Shared; b != nil {
+			if err := w.recheck(slotID, opts.Mode, newIfindex); err != nil {
+				return nil, err
+			}
 			name := TapDeviceName(switchName, slotID)
 			if opts.Mode == PortKindVeth {
 				name = PeerDeviceName(switchName, slotID)
@@ -384,22 +490,26 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			s.Mode = uint8(opts.Mode)
 		})
 
-		// Step 3: Insert new reverse entry
-		if uint32(newIfindex) != oldIfindex && sw.Maps().IfindexToSlot != nil {
-			ifindexKey := uint32(newIfindex)
-			slotIDVal := slotID
-			if err := sw.Maps().IfindexToSlot.Update(ifindexKey, &slotIDVal, ebpf.UpdateAny); err != nil {
-				return nil, fmt.Errorf("failed to update ifindex_to_slot for slot %d: %w", slotID, err)
+		// Step 3: Even if the index did not change, a retry must complete
+		// the reverse mapping before making this Slot available.
+		if sw.Maps().IfindexToSlot != nil || meta.Shared != nil {
+			if err := ensureReverseSlot(sw.Maps().IfindexToSlot, uint32(newIfindex), slotID); err != nil {
+				return nil, err
 			}
 		}
 
-		// Step 4: For mode switches, now that the new device is the active
-		// one in the slot, tear down the leftover old-mode device. Failure to
-		// delete here is logged but not fatal — the slot is already in the
-		// right mode; the orphaned device just costs kernel memory until
-		// 'stop' reaps it.
+		// Step 4: Shared ports stay Reserved until any previous device
+		// has been verified and removed. A retry can rediscover both kinds.
 		if isModeSwitch {
-			if err := deleteOldSlotDeviceByIfindex(sw, switchNs, slotID, oldIfindex); err != nil {
+			if w != nil {
+				if err := w.recheck(slotID, staleMode, int(stale)); err != nil {
+					return nil, err
+				}
+			}
+			if err := deleteOldSlotDeviceByIfindex(sw, switchNs, slotID, stale); err != nil {
+				if w != nil {
+					return nil, err
+				}
 				fmt.Fprintf(os.Stderr, "[warn] slot %d: stale %s device cleanup failed (orphan ifindex=%d): %v\n",
 					slotID, existingMode, oldIfindex, err)
 			}

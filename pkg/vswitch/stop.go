@@ -184,6 +184,25 @@ func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error
 		defer switchNs.Close()
 	}
 
+	if !opts.Force {
+		if used := countAllocatedSlots(ctx.mmapSlots, nPorts); used > 0 {
+			return nil, fmt.Errorf("switch %s has %d allocated port(s): %w", switchName, used, ErrPortsInUse)
+		}
+	}
+	if ctx.meta.Shared != nil && switchNs != nil {
+		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+			return nil, err
+		}
+		w, err := inspectWorkerPorts(switchNs, switchName, ctx.meta, ctx.cfg)
+		if err != nil {
+			return nil, err
+		}
+		defer w.close()
+		delLinkByIndex, err = w.releasePlan(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	beforeDevices := countPortsWithDevices(ctx.mmapSlots, nPorts)
 
 	if opts.Force {
@@ -204,11 +223,6 @@ func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error
 			return nil, err
 		}
 	} else {
-		// Safe mode: check for Allocated ports first
-		if used := countAllocatedSlots(ctx.mmapSlots, nPorts); used > 0 {
-			return nil, fmt.Errorf("switch %s has %d allocated port(s): %w", switchName, used, ErrPortsInUse)
-		}
-
 		if err := reserveFreeSlots(ctx.mmapSlots, nPorts); err != nil {
 			return nil, err
 		}
@@ -268,6 +282,21 @@ func StopReleased(switchName string) error {
 		defer switchNs.Close()
 	}
 
+	// A direct StopReleased can follow an interrupted provision before the
+	// first Slot write. Recover any marked but unpublished device as well.
+	if ctx.meta.Shared != nil && switchNs != nil {
+		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+			return err
+		}
+		w, err := inspectWorkerPorts(switchNs, switchName, ctx.meta, ctx.cfg)
+		if err != nil {
+			return err
+		}
+		defer w.close()
+		if _, err = w.releasePlan(ctx); err != nil {
+			return err
+		}
+	}
 	return stopCommonCleanup(ctx, switchName, switchNs, mgmtIfaceSet, delLinkByIndex)
 }
 
@@ -330,7 +359,7 @@ func workerLinkMAC(owner net.HardwareAddr, n int) net.HardwareAddr {
 // A reserved switch has no management indexes in Slots yet. The first
 // metadata record assigns MACs to its anchor and management links before
 // LinkAdd. Never remove a replacement based on its name or index alone.
-func removeWorkerLinks(ns *netns.NetNS, owner net.HardwareAddr, planes int) error {
+func removeWorkerLinks(ns *netns.NetNS, name string, owner net.HardwareAddr, planes int) error {
 	if ns == nil {
 		return nil
 	}
@@ -353,9 +382,9 @@ func removeWorkerLinks(ns *netns.NetNS, owner net.HardwareAddr, planes int) erro
 			if !ok {
 				continue
 			}
-			valid := l.Type() == "veth" && a.Group == MgmtLinkGroup
+			valid := l.Type() == "veth" && a.Group == MgmtLinkGroup && a.Name == fmt.Sprintf("%s-m%d", name, id-1)
 			if id == 0 {
-				valid = l.Type() == "dummy" || l.Type() == "tun" || l.Type() == "tuntap"
+				valid = a.Name == name+"-dummy" && (l.Type() == "dummy" || isTAP(l))
 			}
 			if id < 0 || !valid {
 				return fmt.Errorf("cannot verify shared device %s", a.Name)
@@ -377,8 +406,14 @@ func removeWorkerLinks(ns *netns.NetNS, owner net.HardwareAddr, planes int) erro
 func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.NetNS, mgmtIfaceSet map[uint32]bool, delLinkByIndex func(int) error) error {
 	nPorts := ctx.cfg.N_ports
 
+	if ctx.meta.Shared != nil && switchNs != nil && len(ctx.meta.LinkOwner) != 6 {
+		return errors.New("missing shared Worker owner")
+	}
 	if owner := ctx.meta.LinkOwner; owner != nil {
-		if err := removeWorkerLinks(switchNs, owner, ctx.meta.MgmtCount()); err != nil {
+		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+			return err
+		}
+		if err := removeWorkerLinks(switchNs, switchName, owner, ctx.meta.MgmtCount()); err != nil {
 			return fmt.Errorf("remove shared worker links: %w", err)
 		}
 		mgmtIfaceSet = nil

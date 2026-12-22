@@ -5,6 +5,7 @@ import (
 	"net"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // TapSpec describes a persistent tap device to create.
@@ -16,6 +17,7 @@ import (
 //
 // Multi-queue support is intentionally not exposed in v1 (single-queue only).
 type TapSpec struct {
+	Alias   string           // Optional owner marker, assigned before persistence
 	Name    string           // Device name (e.g. "<sw>-t1")
 	MTU     int              // MTU (default 0 = kernel default)
 	MACAddr net.HardwareAddr // HW address (nil = let kernel pick)
@@ -49,10 +51,36 @@ func CreateTap(spec TapSpec) (int, error) {
 		NonPersist: false,
 	}
 
+	// A shared switch must not leave an unmarked persistent TAP if provision
+	// exits during setup. Keep the exclusive fd until the identity is complete.
+	if spec.Alias != "" {
+		tap.NonPersist = true
+		tap.Queues = 1
+	}
 	if err := netlinkLinkAdd(tap); err != nil {
 		return 0, fmt.Errorf("create tap %s: %w", spec.Name, err)
 	}
 
+	if tap.NonPersist {
+		fd := tap.Fds[0]
+		defer fd.Close()
+		if err := netlink.LinkSetAlias(tap, spec.Alias); err != nil {
+			return 0, err
+		}
+		if err := netlink.LinkSetGroup(tap, int(spec.Group)); err != nil {
+			return 0, err
+		}
+		if err := netlinkLinkSetHardwareAddr(tap, spec.MACAddr); err != nil {
+			return 0, err
+		}
+		if err := netlinkLinkSetUp(tap); err != nil {
+			return 0, err
+		}
+		if err := unix.IoctlSetInt(int(fd.Fd()), unix.TUNSETPERSIST, 1); err != nil {
+			return 0, err
+		}
+		return tap.Index, nil
+	}
 	// Re-query: netlink.LinkAdd does not always populate Attrs().Index.
 	link, err := netlinkLinkByName(spec.Name)
 	if err != nil {

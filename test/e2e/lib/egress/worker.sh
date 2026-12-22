@@ -47,6 +47,123 @@ ip -n plane link show sw-t1 >/dev/null
 ip netns del other
 baseline
 
+# A borrowed namespace may contain unrelated devices with our old name,
+# ifindex or type. An unsuccessful operation must not change the device or Slot.
+reject_worker_change() {
+    local slots
+    slots=$("${ctl[@]}" show slots sw)
+    if "${ctl[@]}" "$@" >/run/err 2>&1; then return 1; fi
+    grep -E 'shared (port|peer|link)' /run/err >/dev/null
+    [[ -e /sys/fs/bpf/sw/metadata ]]
+    [[ $("${ctl[@]}" show slots sw) == "$slots" ]]
+}
+protect_device() {
+    ip -n plane link set "$1" mtu 1255 up
+    tc -n plane qdisc add dev "$1" clsact
+    tc -n plane filter add dev "$1" ingress pref 91 protocol ip matchall action pass
+    tc -n plane filter show dev "$1" ingress > /run/before-tc
+}
+check_device() {
+    ip -n plane -o link show "$1" | grep -q 'mtu 1255 '
+    tc -n plane filter show dev "$1" ingress > /run/after-tc
+    cmp /run/before-tc /run/after-tc
+}
+
+"${ctl[@]}" start "${base[@]}" --mode=tap --reserved --port-netns=ports >/dev/null
+for kind in dummy tap; do
+    if [[ $kind == tap ]]; then
+        ip netns exec plane ip tuntap add dev sw-t1 mode tap
+        ip -n plane link set sw-t1 group 100 address 02:00:00:00:80:01
+    else
+        ip -n plane link add sw-t1 type dummy
+    fi
+    protect_device sw-t1
+    reject_worker_change provision sw --mode=tap --port=1
+    check_device sw-t1
+    ip -n plane link del sw-t1
+done
+ip -n plane link add sw-n1 group 100 type veth peer name sw-p1 netns ports
+protect_device sw-n1
+reject_worker_change provision sw --mode=veth --port=1
+check_device sw-n1
+ip -n plane link del sw-n1
+"${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
+"${ctl[@]}" reserve sw --port=1 >/dev/null
+ip netns add alternate
+mount --bind /run/netns/alternate /run/netns/ports
+reject_worker_change provision sw --mode=veth --port=1
+reject_worker_change stop sw --force
+umount /run/netns/ports
+ip netns del alternate
+ip -n ports link set sw-p1 name hidden
+reject_worker_change provision sw --mode=veth --port=1
+reject_worker_change stop sw
+ip -n ports link set hidden name sw-p1
+"${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
+ip netns add guest
+"${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=10.1.0.1 --to-netns=guest >/dev/null
+ip -n guest link show sw-p1 >/dev/null
+ip -n ports link add sw-p1 type dummy
+reject_worker_change detach sw --port=1 --from-netns=guest
+ip -n ports link del sw-p1
+"${ctl[@]}" detach sw --port=1 --from-netns=guest
+ip -n ports link show sw-p1 >/dev/null
+ip netns del guest
+"${ctl[@]}" reserve sw --port=1 >/dev/null
+"${ctl[@]}" provision sw --mode=tap --port=1 >/dev/null
+if ip -n ports link show sw-p1 2>/dev/null; then exit 1; fi
+marker=$(ip -n plane -j link show sw-t1 | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["ifalias"])')
+ip -n plane link set sw-t1 alias foreign
+if "${ctl[@]}" status sw --ready >/dev/null; then exit 1; fi
+reject_worker_change stop sw
+ip -n plane link set sw-t1 alias "$marker"
+ip -n plane link set sw-t1 down
+ip -n plane link set sw-t1 name moved
+reject_worker_change stop sw
+ip -n plane link set moved name sw-t1
+ip -n plane link set sw-t1 up
+idx=$(ip -n plane -o link show sw-t1 | cut -d: -f1)
+ip -n plane link del sw-t1
+ip -n plane link add name other0 index "$idx" type dummy
+protect_device other0
+reject_worker_change stop sw
+reject_worker_change stop sw --force
+check_device other0
+ip -n plane link del other0
+"${ctl[@]}" stop sw
+baseline
+echo 'shared TAP and veth reject foreign devices, stale indices and peer changes'
+
+for device in sw-m0 sw-dummy; do
+    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
+    mac=$(ip -n plane -j link show "$device" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')
+    ip -n plane link set "$device" address 02:00:11:22:33:44
+    reject_worker_change stop sw
+    ip -n plane link show sw-m0 >/dev/null
+    ip -n plane link show sw-dummy >/dev/null
+    ip -n plane link set "$device" address "$mac"
+    "${ctl[@]}" stop sw
+    baseline
+done
+echo 'shared Worker retains recovery state on management and anchor drift'
+
+# Same-namespace pairs do not have a cross-namespace link ID. A second
+# name for the same namespace must work just like the original name.
+for target in plane ports; do
+    if [[ $target == ports ]]; then mount --bind /run/netns/plane /run/netns/ports; fi
+    "${ctl[@]}" start "${base[@]}" --mode=veth --port-netns="$target" \
+        --mgmt-extract="$target:mgmt0:169.254.169.254/32" >/dev/null
+    ip -n plane link show sw-p1 >/dev/null
+    ip -n plane link show mgmt0 >/dev/null
+    "${ctl[@]}" reserve sw --port=1 >/dev/null
+    "${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
+    "${ctl[@]}" stop sw
+    if ip -n plane link show sw-p1 2>/dev/null || ip -n plane link show mgmt0 2>/dev/null; then exit 1; fi
+    if [[ $target == ports ]]; then umount /run/netns/ports; fi
+    baseline
+done
+echo 'shared port and management peers accept identical namespace handles and aliases'
+
 # Management exists before Provision has filled any Slot.
 for round in first restart; do
     "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
