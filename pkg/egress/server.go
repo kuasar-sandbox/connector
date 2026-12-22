@@ -61,6 +61,10 @@ func privateDirectory(path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return err
 	}
+	return checkPrivateDirectory(path)
+}
+
+func checkPrivateDirectory(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err

@@ -227,7 +227,7 @@ connector-ctl egress status --runtime-dir /var/lib/connector-egress/egress-local
 
 ### 接线与修复
 
-链路的 `state_dir` 与网关的 `gateway_runtime_dir` 不能占用对方的文件路径。例如，运行目录内名为 `owner.lock` 的目录会阻止网关加锁。准备阶段在创建链路前双向检查。旧版若已将链路状态放在 `owner.lock` 目录中，应先停服，按原配置卸载。卸载会锁定并保留该目录。再次启动前应选用无冲突的路径。
+链路的 `state_dir` 与网关的 `gateway_runtime_dir` 不能占用对方的文件路径。例如，运行目录内名为 `owner.lock` 的目录会阻止网关加锁。准备阶段先解析已有父目录及 /var/run 等别名，再双向检查。两个目录均须为服务用户拥有的私有目录，并避开本次使用的命名空间文件。保存配置时保留原路径写法。旧版若已将链路状态放在 `owner.lock` 目录中，应先停服，按原配置卸载。卸载会锁定并保留该目录。再次启动前应选用无冲突的路径。
 
 `egress link check --config link.json` 报告 pair 归属、位置和既有 vSwitch 状态。运行时检查覆盖网关进程、配置、部署拥有的接线和接口状态。Geneve 双向转发及 Pool 回程通过受控端到端测试验收。本部署能力不包含外部网络或目标探测、探测目标配置，也不以外部可达性作为启动门槛。
 

@@ -512,6 +512,76 @@ func TestLocalLinkInstalledConflicts(t *testing.T) {
 	}
 }
 
+func TestLocalLinkPreparePaths(t *testing.T) {
+	for _, kind := range []string{"state", "state-child", "owner", "owner-child", "public", "gateway-name", "owner-name", "switch-name", "dangling", "dotdot"} {
+		t.Run(kind, func(t *testing.T) {
+			c := testLink(t, "r")
+			root := filepath.Dir(c.StateDir)
+			other := filepath.Join(root, "alias")
+			if err := os.Symlink(root, other); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "state", "state-child":
+				c.GatewayRuntimeDir = filepath.Join(other, "state", "state.json")
+				if kind == "state-child" {
+					c.GatewayRuntimeDir += "/gateway"
+				}
+			case "owner", "owner-child":
+				c.StateDir = filepath.Join(other, "runtime", "owner.lock")
+				if kind == "owner-child" {
+					c.StateDir += "/inner"
+				}
+			case "public":
+				if err := os.Mkdir(c.GatewayRuntimeDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(c.GatewayRuntimeDir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			case "gateway-name":
+				c.GatewayRuntimeDir = filepath.Join("/var/run/netns", c.GatewayNS)
+			case "owner-name":
+				c.GatewayRuntimeDir = filepath.Join("/var/run/netns", c.OwnerNS, "nested")
+			case "switch-name":
+				c.StateDir = filepath.Join("/var/run/netns", c.SwitchNS)
+			case "dangling":
+				if err := os.Symlink(filepath.Join(root, "missing"), filepath.Join(root, "bad")); err != nil {
+					t.Fatal(err)
+				}
+				c.GatewayRuntimeDir = filepath.Join(root, "bad", "inner")
+			case "dotdot":
+				c.GatewayRuntimeDir = other + "/../future"
+			}
+			if _, err := PrepareLink(c); err == nil {
+				t.Fatal("invalid directory accepted")
+			}
+			for _, p := range []string{c.StateDir, filepath.Join("/var/run/netns", c.GatewayNS), filepath.Join("/var/run/netns", c.OwnerNS)} {
+				if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("refusal left %s: %v", p, err)
+				}
+			}
+		})
+	}
+	c := testLink(t, "r")
+	root := filepath.Dir(c.StateDir)
+	if err := os.Symlink(root, filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	c.GatewayRuntimeDir = filepath.Join(root, "alias", "state", "state.json-other")
+	for range 2 {
+		if status, err := PrepareLink(c); err != nil || !status.PairValid {
+			t.Fatalf("valid adjacent alias: %+v %v", status, err)
+		}
+		if state, err := readLinkState(c); err != nil || state.Config != c {
+			t.Fatalf("configuration rewritten: %v", err)
+		}
+	}
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLocalLinkBlockedRuntime(t *testing.T) {
 	c := testLink(t, "u")
 	borrowedNamespaces(t, c)
@@ -619,12 +689,19 @@ func prepareLegacyLink(t *testing.T, c LinkConfig) {
 }
 
 func TestLocalLinkLegacyOwnerLockDirectory(t *testing.T) {
-	for _, suffix := range []string{"", "inner"} {
+	for _, suffix := range []string{"", "inner", "alias"} {
 		t.Run("owner.lock/"+suffix, func(t *testing.T) {
 			c := testLink(t, "b")
 			borrowedNamespaces(t, c)
 			path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
 			c.StateDir = filepath.Join(path, suffix)
+			if suffix == "alias" {
+				root := filepath.Dir(c.GatewayRuntimeDir)
+				if err := os.Symlink(root, filepath.Join(root, "alias")); err != nil {
+					t.Fatal(err)
+				}
+				c.StateDir = filepath.Join(root, "alias", filepath.Base(c.GatewayRuntimeDir), "owner.lock", "inner")
+			}
 			prepareLegacyLink(t, c)
 			fd, err := os.Open(path)
 			if err != nil {

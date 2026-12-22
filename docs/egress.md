@@ -227,7 +227,7 @@ Provide exactly one nonempty selector. `--config` loads the whole candidate file
 
 ### Wiring and repair
 
-Keep the pair's `state_dir` and the Gateway's `gateway_runtime_dir` clear of each other's files. For example, a directory named `owner.lock` under the runtime directory prevents the Gateway from taking its lock. Preparation checks both directions before creating the pair. For an older pair under `owner.lock`, stop the services and uninstall with the original configuration. Uninstall locks the existing directory and preserves it. Select a non-conflicting directory before starting again.
+Keep the pair's `state_dir` and the Gateway's `gateway_runtime_dir` clear of each other's files. For example, a directory named `owner.lock` under the runtime directory prevents the Gateway from taking its lock. Preparation resolves existing parents, including the /var/run alias, before comparing both paths. Use private directories owned by the service user. Keep both paths away from the named namespace files. The saved configuration retains the original spelling. For an older pair under `owner.lock`, stop the services and uninstall with the original configuration. Uninstall locks the existing directory and preserves it. Select a non-conflicting directory before starting again.
 
 `egress link check --config link.json` reports pair ownership/placement and existing vSwitch conditions. Runtime checks cover the gateway process, configuration, deployment-owned wiring and interface state. Controlled end-to-end tests verify bidirectional Geneve forwarding and Pool return. External network/target probes, probe-target configuration and external-reachability startup gates are outside this deployment capability.
 
