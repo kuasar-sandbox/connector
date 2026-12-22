@@ -400,7 +400,7 @@ TAPFD_SOCKET=fd=3 connector-ctl vswitch open-port sw0 --port=3      # 继承 fd 
 `start --reserved` 之后)还会出现 `PortReserved`。
 
 `PortReserved` 是信息项。设备检查跳过 Reserved slot,所以即使全部端口仍 Reserved,
-`Ready` 与 `PortDevicesReady` 也可能为 True。共享交换机在首次预置前仍检查公共入口程序。`PortDevicesReady` 检查公共锚点身份。`MgmtDevicesReady` 检查管理链路两端身份和 UP 状态、管理入口程序及浮动地址回程路由。管理设备重新 UP 后若路由已丢失，按原前缀和 metric 恢复直连路由再预置。预置和指定网关的挂接还要求私有 Transit 接收端的管理状态为 UP。判断可分配容量须检查
+`Ready` 与 `PortDevicesReady` 也可能为 True。共享交换机在首次预置前仍检查公共入口程序。`PortDevicesReady` 检查公共锚点身份及其入口块绑定。空闲 veth 的对端必须仍在配置的端口命名空间中且身份匹配，已分配的对端允许移入来宾。`MgmtDevicesReady` 检查管理链路两端身份和 UP 状态、管理入口程序及浮动地址回程路由。管理设备重新 UP 后若路由已丢失，按原前缀和 metric 恢复直连路由再预置。预置和指定网关的挂接还要求私有 Transit 接收端的管理状态为 UP。判断可分配容量须检查
 `ports_available`/`ports_reserved` 或目标 slot;不能只凭 `status --ready`。
 见 [status 实现](../pkg/vswitch/status.go)。
 
@@ -551,9 +551,9 @@ connector-ctl tapfd get --new [<tap>]    # 不存在则创建;省略名时内核
 
 使用 `--config` 时,位置参数覆盖文件中的 switch_name,但普通 switch flags 并不会
 逐字段叠加覆盖该文件。`--mode` 仍控制 CLI 的自动 provision 类型;稍后的 Reserved
-slot 操作用 `provision --mode`。所有管理 plane 的 CIDR **总数应不超过三条**:slot
-ABI 只有三个位置,当前 provision 达上限便停止写入。配置解析成功不证明更多路由
-已进入数据面;部署检查应读取实际 slots。
+slot 操作用 `provision --mode`。所有管理平面合计最多配置三条分流 CIDR。超过上限时，配置校验会在预置前报错。
+
+同时预置 TAP 和 veth 时，TAPFD 自动分配会跳过空闲 veth。显式指定 veth 端口会报错，端口仍保持空闲。
 
 可以传入单个文件，或以冒号分隔的显式文件列表。文件严格从左到右读取，不排序、
 不去重，也不自动发现目录中的文件：

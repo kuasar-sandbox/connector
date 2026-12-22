@@ -7,6 +7,12 @@ func TestManagedTransitLimit(t *testing.T) {
 		mtu, port int
 		auto, ok  bool
 	}{
+		{117, 68, false, false},
+		{118, 68, false, false},
+		{127, 68, false, false},
+		{128, 68, false, true},
+		{128, 79, false, false},
+		{0, 68, true, true},
 		{9100, 1500, false, false},
 		{9000, 1500, false, true},
 		{8900, 1500, false, true},

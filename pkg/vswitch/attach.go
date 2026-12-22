@@ -35,6 +35,41 @@ func (s *switchContext) requireAttachmentABI() error {
 	return nil
 }
 
+// Only read a slot's mode after acquiring it. Skip incompatible slots
+// without changing attachment fields, and never retry the same slot.
+func (s *switchContext) claimAttachment(opts AttachOptions, innerIP uint32) (uint32, error) {
+	if opts.Port <= 0 && !opts.RequireTap {
+		return s.mmapSlots.FindFreeSlot(innerIP)
+	}
+	first, end := uint32(0), s.cfg.N_ports
+	if opts.Port > 0 {
+		if uint64(opts.Port) > uint64(end) {
+			return 0, fmt.Errorf("port %d: %w (max %d)", opts.Port, ErrPortOutOfRange, end)
+		}
+		first, end = uint32(opts.Port-1), uint32(opts.Port)
+	}
+	var mismatch error
+	for id := first; id < end; id++ {
+		if !s.mmapSlots.TryAllocate(id, innerIP) {
+			continue
+		}
+		if !opts.RequireTap || SlotPortKind(s.mmapSlots.GetSlot(id)) == PortKindTap {
+			return id, nil
+		}
+		s.mmapSlots.TryRelease(id, innerIP)
+		if mismatch == nil {
+			mismatch = fmt.Errorf("port %d: %w", id+1, ErrTapRequired)
+		}
+	}
+	if mismatch != nil {
+		return 0, mismatch
+	}
+	if opts.Port > 0 {
+		return 0, fmt.Errorf("port %d: %w", opts.Port, ErrPortAllocated)
+	}
+	return 0, fmt.Errorf("no free slots available")
+}
+
 // Attach implements Interface.Attach.
 // Allocates a port to a sandbox using the pre-loaded context.
 func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
@@ -76,23 +111,9 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 		}
 	}
 
-	// CAS alone acquires slot ownership. Contenders must not write any
-	// attachment fields before winning it. No switch-wide lock is involved.
-	var slotID uint32
-	if opts.Port > 0 {
-		slotID = uint32(opts.Port - 1)
-		if slotID >= cfg.N_ports {
-			return nil, fmt.Errorf("port %d: %w (max %d)", opts.Port, ErrPortOutOfRange, cfg.N_ports)
-		}
-		if !s.mmapSlots.TryAllocate(slotID, innerIP) {
-			return nil, fmt.Errorf("port %d: %w", opts.Port, ErrPortAllocated)
-		}
-	} else {
-		var err error
-		slotID, err = s.mmapSlots.FindFreeSlot(innerIP)
-		if err != nil {
-			return nil, err
-		}
+	slotID, err := s.claimAttachment(opts, innerIP)
+	if err != nil {
+		return nil, err
 	}
 	const unpublishedGeneration = ^uint32(0)
 
@@ -129,10 +150,6 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 	// real ifindex) before attach because attach does not create devices. For
 	// veth this is enforced implicitly by the netns move below failing.
 	portKind := SlotPortKind(s.mmapSlots.GetSlot(slotID))
-	if opts.RequireTap && portKind != PortKindTap {
-		rollbackClaim()
-		return nil, fmt.Errorf("port %d: %w", slotID+1, ErrTapRequired)
-	}
 	if portKind == PortKindTap && s.mmapSlots.GetSlot(slotID).Ifindex == 0 {
 		rollbackClaim()
 		return nil, fmt.Errorf("port %d: %w (tap mode requires provision first)", slotID+1, ErrPortNotProvisioned)

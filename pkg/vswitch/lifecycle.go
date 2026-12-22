@@ -100,6 +100,9 @@ func (cfg Config) ValidateTransitLimit(limit int) error {
 	if err := resolveTransitMTU(&cfg, port); err != nil {
 		return err
 	}
+	if cfg.TransitDevMTU < 128 {
+		return fmt.Errorf("transit MTU %d is below the managed link minimum of 128", cfg.TransitDevMTU)
+	}
 	if cfg.TransitDevMTU > limit {
 		return fmt.Errorf("transit MTU %d exceeds link MTU %d", cfg.TransitDevMTU, limit)
 	}
