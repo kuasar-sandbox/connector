@@ -39,6 +39,9 @@ var (
 	// (no underlying device). Common in tap mode: attach requires provision to
 	// have already created the persistent tap device.
 	ErrPortNotProvisioned = errors.New("port not provisioned")
+
+	// ErrTapRequired reports a non-TAP selection for a TAP-only request.
+	ErrTapRequired = errors.New("tap-mode slot required")
 )
 
 // IsNotExist returns true if the error indicates the switch does not exist.

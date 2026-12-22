@@ -131,7 +131,7 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 	portKind := SlotPortKind(s.mmapSlots.GetSlot(slotID))
 	if opts.RequireTap && portKind != PortKindTap {
 		rollbackClaim()
-		return nil, fmt.Errorf("port %d: tap-mode slot required", slotID+1)
+		return nil, fmt.Errorf("port %d: %w", slotID+1, ErrTapRequired)
 	}
 	if portKind == PortKindTap && s.mmapSlots.GetSlot(slotID).Ifindex == 0 {
 		rollbackClaim()

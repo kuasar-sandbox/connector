@@ -299,7 +299,7 @@ func prepareAttachOptions(req *tapfd.Request) (vswitch.AttachOptions, error) {
 	if innerIP == nil {
 		return vswitch.AttachOptions{}, fmt.Errorf("invalid inner_ip %q", innerText)
 	}
-	opts := vswitch.AttachOptions{InnerIP: innerIP}
+	opts := vswitch.AttachOptions{InnerIP: innerIP, RequireTap: true}
 	for _, key := range []string{"admin_down", "ADMIN_DOWN"} {
 		if down, exists := req.Fields[key]; exists {
 			value, err := strconv.ParseBool(down)
@@ -399,7 +399,7 @@ func sendTapFDOK(conn *net.UnixConn, fields string) error {
 
 func tapFDErrorCode(err error) string {
 	switch {
-	case vswitch.IsPortOutOfRange(err):
+	case vswitch.IsPortOutOfRange(err), errors.Is(err, vswitch.ErrTapRequired):
 		return tapfd.ErrorCodePortInvalid
 	case vswitch.IsPortAllocated(err), vswitch.IsPortNotAttached(err), vswitch.IsPortNotProvisioned(err):
 		return tapfd.ErrorCodePortUnavailable
