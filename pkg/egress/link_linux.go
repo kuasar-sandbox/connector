@@ -80,6 +80,45 @@ func (c *LinkConfig) Validate() error {
 	}
 	return nil
 }
+
+func containsPath(parent, path string) bool {
+	rel, err := filepath.Rel(parent, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// ValidateForPrepare rejects conflicts before creating a directory or a
+// namespace. Keep reading older records for check, stop and uninstall.
+func (c *LinkConfig) ValidateForPrepare() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	for _, set := range []struct {
+		dir, other string
+		files      []string
+	}{
+		{c.StateDir, c.GatewayRuntimeDir, []string{"lock", "state.json"}},
+		{c.GatewayRuntimeDir, c.StateDir, []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}},
+	} {
+		for _, name := range set.files {
+			path := filepath.Join(set.dir, name)
+			if containsPath(path, set.other) {
+				return fmt.Errorf("local link directory %s conflicts with file %s", set.other, path)
+			}
+			info, err := os.Lstat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("local link and gateway require a regular file at %s", path)
+			}
+		}
+	}
+	return nil
+}
+
 func LoadLink(path string) (LinkConfig, error) {
 	var c LinkConfig
 	f, e := os.Open(path)
@@ -358,7 +397,7 @@ func inspectLink(s *linkState) (LinkStatus, error) {
 	return status, nil
 }
 func PrepareLink(c LinkConfig) (LinkStatus, error) {
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateForPrepare(); err != nil {
 		return LinkStatus{}, err
 	}
 	lock, err := linkLock(c)
@@ -515,7 +554,7 @@ func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
 	return nil
 }
 func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateForPrepare(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {
@@ -598,13 +637,31 @@ func stoppedGateway(c LinkConfig) (*os.File, error) {
 	if err := privateDirectory(c.GatewayRuntimeDir); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(c.GatewayRuntimeDir, "owner.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	// A legacy prepare could create the pair directory at or below
+	// owner.lock. Only uninstall reaches this case, with matching state
+	// and the link lock held. Lock the existing directory itself. Never
+	// replace the directory, tolerate an unrelated one or skip flock.
+	if errors.Is(err, syscall.EISDIR) && containsPath(path, c.StateDir) {
+		resolved, e := filepath.EvalSymlinks(c.StateDir)
+		if e != nil || resolved != filepath.Clean(c.StateDir) || strings.Contains(c.StateDir+"/", "/../") {
+			return nil, errors.New("ambiguous legacy owner.lock directory")
+		}
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		f.Close()
 		return nil, errors.New("stop Egress before replacing or uninstalling its transit attachment")
+	}
+	info, err := f.Stat()
+	current, lookupErr := os.Lstat(path)
+	if err != nil || lookupErr != nil || !os.SameFile(info, current) {
+		f.Close()
+		return nil, errors.New("gateway owner.lock changed")
 	}
 	return f, nil
 }
@@ -758,7 +815,7 @@ func removePair(s *linkState) error {
 // Repair requires Egress to be stopped and uses vSwitch's atomic normal Stop
 // gate: it refuses allocated ports and reserves free ports before teardown.
 func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateForPrepare(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {

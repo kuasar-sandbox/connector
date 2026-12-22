@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 )
 
 func testLink(t *testing.T, suffix string) LinkConfig {
@@ -445,9 +446,7 @@ func TestLocalLinkBlockedRuntime(t *testing.T) {
 	c := testLink(t, "u")
 	borrowedNamespaces(t, c)
 	c.GatewayRuntimeDir = filepath.Join(c.StateDir, "state.json", "gateway")
-	if _, err := PrepareLink(c); err != nil {
-		t.Fatal(err)
-	}
+	prepareLegacyLink(t, c)
 	if UninstallLink(c) == nil {
 		t.Fatal("ordinary uninstall accepted invalid runtime")
 	}
@@ -523,6 +522,83 @@ func TestLocalLinkReturnAfterLegacyUnpin(t *testing.T) {
 	}
 	if st, err := CheckLink(c); err != nil || !st.PairValid || st.RecoveryRequired || st.SwitchRunning {
 		t.Fatalf("returned state: %+v %v", st, err)
+	}
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Reproduce the pre-validation write order without forging the on-disk
+// record. Current entry points must reject the same config before any write.
+func prepareLegacyLink(t *testing.T, c LinkConfig) {
+	t.Helper()
+	if _, err := PrepareLink(c); err == nil {
+		t.Fatal("accepted conflicting directories")
+	}
+	if _, err := os.Lstat(c.StateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created state before validation", err)
+	}
+	lock, err := linkLock(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if _, err := prepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalLinkLegacyOwnerLockDirectory(t *testing.T) {
+	for _, suffix := range []string{"", "inner"} {
+		t.Run("owner.lock/"+suffix, func(t *testing.T) {
+			c := testLink(t, "b")
+			borrowedNamespaces(t, c)
+			path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
+			c.StateDir = filepath.Join(path, suffix)
+			prepareLegacyLink(t, c)
+			fd, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fd.Close()
+			if err := unix.Flock(int(fd.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			if err := UninstallLink(c); err == nil {
+				t.Fatal("ignored busy lock")
+			}
+			if st, err := CheckLink(c); err != nil || !st.PairValid {
+				t.Fatalf("lost pair: %+v %v", st, err)
+			}
+			if err := unix.Flock(int(fd.Fd()), unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := UninstallLink(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			info, err := os.Lstat(path)
+			prior, e := fd.Stat()
+			if err != nil || e != nil || !os.SameFile(info, prior) {
+				t.Fatal("replaced lock directory")
+			}
+		})
+	}
+	c := testLink(t, "z")
+	borrowedNamespaces(t, c)
+	if _, err := PrepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
+	if err := os.MkdirAll(foreign, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if UninstallLink(c) == nil {
+		t.Fatal("accepted foreign directory")
+	}
+	if err := os.Remove(foreign); err != nil {
+		t.Fatal(err)
 	}
 	if err := UninstallLink(c); err != nil {
 		t.Fatal(err)

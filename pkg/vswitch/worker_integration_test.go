@@ -53,7 +53,7 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		run("ip", "link", "set", name, "mtu", "1700", "up")
 	}
 	run("ip", "addr", "add", "198.18.0.1/24", "dev", "pub0")
-	cfg := &Config{Name: "sw", SwitchNetNS: "plane", PortNetNS: "ports", NumPorts: 1, MACAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}, FloatingIPBase: net.ParseIP("100.100.96.0"), TransitDevMode: "shared", TransitDev: "pub0", DefaultMode: PortKindTap}
+	cfg := &Config{Name: "sw", SwitchNetNS: "plane", PortNetNS: "ports", NumPorts: 4, MACAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}, FloatingIPBase: net.ParseIP("100.100.96.0"), TransitDevMode: "shared", TransitDev: "pub0", DefaultMode: PortKindTap}
 	start := func() Interface {
 		t.Helper()
 		_, err := StartReserved(cfg)
@@ -68,11 +68,16 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		_, err := ProvisionPorts(cfg.Name, ProvisionOptions{Mode: kind, Port: 1})
 		must(err)
 	}
-	attach := AttachOptions{Port: 1, InnerIP: net.ParseIP("10.1.0.1")}
+	attach := AttachOptions{Port: 3, InnerIP: net.ParseIP("10.1.0.1")}
 	sw := start()
-	provision(PortKindTap)
-	slot := sw.MmapSlots().GetSlot(0)
-	index := slot.Ifindex
+	var indices [4]uint32
+	for i := range indices {
+		_, err := ProvisionPorts(cfg.Name, ProvisionOptions{Port: i + 1, Mode: PortKindTap})
+		must(err)
+		indices[i] = sw.MmapSlots().GetSlot(uint32(i)).Ifindex
+	}
+	_, err := sw.Reserve(ReserveOptions{Port: 1})
+	must(err)
 	list := netlinkLinkList
 	// Release owns the management lock and saw no users. Complete a real
 	// Attach in the owner namespace while inventory runs in the switch.
@@ -85,16 +90,35 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		}
 		return links, err
 	}
-	_, err := ReleasePorts(cfg.Name, ReleaseOptions{})
+	_, err = ReleasePorts(cfg.Name, ReleaseOptions{})
 	netlinkLinkList = list
-	if !errors.Is(err, ErrPortsInUse) || !IsSlotAllocated(sw.MmapSlots().GetInnerIP(0)) || slot.Ifindex != index {
-		t.Fatalf("late Attach: index %d -> %d, release: %v", index, slot.Ifindex, err)
+	if !errors.Is(err, ErrPortsInUse) || !IsSlotAllocated(sw.MmapSlots().GetInnerIP(2)) {
+		t.Fatalf("lost concurrent Attach: %v", err)
 	}
-	must(requireReverseSlot(sw.Maps().IfindexToSlot, index, 0))
-	run("ip", "-n", "plane", "link", "show", "sw-t1")
-	must(sw.Detach(DetachOptions{Port: 1}))
+	// An existing reservation, a rolled-back claim, a new user and an
+	// untouched Free port must all retain their devices and reverse entries.
+	for i, index := range indices {
+		id := uint32(i)
+		state := sw.MmapSlots().GetInnerIP(id)
+		if (i == 0 && state != InnerIPReserved) || ((i == 1 || i == 3) && state != InnerIPFree) || sw.MmapSlots().GetSlot(id).Ifindex != index {
+			t.Fatalf("changed port %d during release: %+v", i+1, *sw.MmapSlots().GetSlot(id))
+		}
+		must(requireReverseSlot(sw.Maps().IfindexToSlot, index, id))
+	}
+	run("ip", "-n", "plane", "link", "show", "sw-t3")
+	must(sw.Detach(DetachOptions{Port: 3}))
+	attach.AdminDown = true
+	_, err = sw.Attach(attach)
+	must(err)
+	run("tc", "-n", "plane", "qdisc", "del", "dev", "sw-t3", "clsact")
+	if sw.SetPortUp(PortUpOptions{Port: 3, InnerIP: attach.InnerIP}) == nil || sw.MmapSlots().GetSlot(2).Flags != 0 {
+		t.Fatal("published a deferred port after loss of its ingress block")
+	}
+	must(sw.Detach(DetachOptions{Port: 3}))
 	must(Stop(cfg.Name, StopOptions{}))
 
+	attach.AdminDown = false
+	attach.Port = 1
 	attach.ToNetNS = "guest"
 	ret := DetachOptions{Port: 1, FromNetNS: "guest"}
 	for _, tapFirst := range []bool{false, true} {
