@@ -218,7 +218,9 @@ func (b *Binding) checkMain() error {
 	return nil
 }
 
-func (b *Binding) Check() error {
+func (b *Binding) Check() error { return b.check(false) }
+
+func (b *Binding) check(receiverPaused bool) error {
 	if err := b.checkMain(); err != nil {
 		return err
 	}
@@ -235,7 +237,7 @@ func (b *Binding) Check() error {
 			if err != nil {
 				return err
 			}
-			if peer.Attrs().Flags&net.FlagUp == 0 {
+			if !receiverPaused && peer.Attrs().Flags&net.FlagUp == 0 {
 				return fmt.Errorf("private receiver %s is down", b.Private.Name)
 			}
 		}

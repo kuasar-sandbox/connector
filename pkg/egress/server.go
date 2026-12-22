@@ -439,7 +439,7 @@ func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state
 				if !failedInterfaces[iface.Name] && e == nil {
 					for _, r := range shared.all {
 						if r.Private.Name == iface.Name {
-							e = r.Check()
+							e = r.CheckHealth(shared.paths[iface.Name].failure != "")
 							break
 						}
 					}

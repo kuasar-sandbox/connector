@@ -71,11 +71,23 @@ func (s *sharedGateways) refresh(ctx context.Context, e *Engine, disabled map[st
 		}
 		if err != nil {
 			if path.failure == "" {
+				// Do not claim an externally disabled or replaced device as
+				// our own pause. The health loop will isolate it.
+				if health := r.Check(); health != nil {
+					if disabled == nil {
+						return health
+					}
+					continue
+				}
 				if err := e.empty(ctx, "set interface state "+dev+" down"); err != nil {
 					return err
 				}
 			}
 			s.paths[name] = poolPath{failure: err.Error()}
+			continue
+		}
+		if path.failure != "" && r.CheckHealth(true) != nil {
+			// Never resume a damaged path ahead of its health check.
 			continue
 		}
 		if mtu != path.mtu {

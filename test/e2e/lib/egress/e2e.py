@@ -637,6 +637,20 @@ except TimeoutError:print('timeout')'''
             check_policy_mac(args.shared_pool)
         if args.shared and not args.shared_pool:
             if args.locator=='port' and not fixed and not args.transit_offloads:
+                route=['ip','-n',names['eg'],'route']
+                run(*route,'del','default','dev',gateway)
+                paused=wait_status(lambda st:st['shared_uplinks'][gateway]['mtu_error'])
+                time.sleep(2.1)
+                paused=status()
+                run(*route,'add','default','via','198.18.0.2','dev',gateway,'onlink')
+                check('route loss pauses shared Geneve without isolation',
+                      paused['shared_uplinks'][gateway]['mtu_error'] and not paused['disabled_interfaces'],
+                      [paused['disabled_interfaces'],paused['shared_uplinks']])
+                restored=wait_status(lambda st:not st['shared_uplinks'][gateway]['mtu_error'])
+                resumed=call('ga','a1',31000,'203.0.113.11')
+                check('same Geneve instance resumes existing session after route recovery',
+                      not restored['disabled_interfaces'] and restored['native_pid']==paused['native_pid']
+                      and restored['pid']==paused['pid'] and resumed['ok'] and resumed['reply']['peer']==a1['reply']['peer'],resumed)
                 peer=['ip','-n',names['rt'],'link','set',tag+'rs']
                 run(*peer,'down')
                 check('lost transit carrier rejects readiness',
@@ -930,7 +944,7 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
             check('fresh Pool recovers after kill',call('ga','a1',31000,'203.0.113.11')['ok'])
             if args.workers==1 and not args.transit_offloads:
                 for role,field in [('Reinject','Tap'),('AfterPacket','Private'),('TapDown','Tap'),
-                                   ('HostDown','Host'),('HostMTU','Host')]:
+                                   ('PrivateDown','Private'),('HostDown','Host'),('HostMTU','Host')]:
                     healthy=call('ga','y1',31100,'203.0.113.12')
                     assert healthy['ok']
                     bindings=json.loads((runtime_dir/'shared.json').read_text())
@@ -940,7 +954,7 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
                     rules=run('ip','netns','exec',names['eg'],*ingress).stdout
                     program=pool[{'Tap':'Reinject','Private':'AfterPacket','Host':'Outbound'}[field]]
                     assert 'id '+str(program)+' ' in rules, rules
-                    if role in ('TapDown','HostDown','HostMTU'):
+                    if role in ('TapDown','PrivateDown','HostDown','HostMTU'):
                         change=['mtu','1300'] if role=='HostMTU' else ['down']
                         run('ip','-n',names['eg'],'link','set',dev,*change)
                         assert 'id '+str(program)+' ' in run('ip','netns','exec',names['eg'],*ingress).stdout
@@ -1040,6 +1054,15 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
         busy=stop_switch(check=False)
         check('normal stop refuses active sandboxes',busy.returncode!=0)
         for who,port in [('ga',1),('gb',2)]:ctl('vswitch','detach',switch,'--port='+str(port),'--from-netns='+names[who])
+        if not args.remote and args.locator=='port' and args.encap=='ether':
+            owner=['ip','-n',names['ow'],'link']
+            run(*owner,'add',transit,'type','dummy')
+            blocked=stop_switch(check=False)
+            check('occupied return name leaves managed Transit and switch intact',
+                  blocked.returncode!=0 and (Path('/sys/fs/bpf')/switch/'metadata').exists()
+                  and run('ip','-n',names['sw'],'link','show',transit,check=False).returncode==0,
+                  blocked.stderr)
+            run(*owner,'del',transit)
         stop_switch()
         state=switch_state()
         check('stop returns original pair to stable owner',state['pair_valid'] and state['switch_endpoint']==names['ow'],state)

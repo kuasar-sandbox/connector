@@ -371,3 +371,109 @@ func TestLocalLinkNamespacePublication(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalLinkInstalledConflicts(t *testing.T) {
+	for _, step := range []string{"renamed", "gateway-alias", "repair"} {
+		t.Run(step, func(t *testing.T) {
+			c := testLink(t, "f")
+			borrowedNamespaces(t, c)
+			if _, err := PrepareLink(c); err != nil {
+				t.Fatal(err)
+			}
+			change := func(ns, name, value string) {
+				t.Helper()
+				if err := inNamespace(ns, func() error {
+					link, err := netlink.LinkByName(name)
+					if err != nil {
+						return err
+					}
+					if step == "renamed" {
+						if err := netlink.LinkSetDown(link); err != nil {
+							return err
+						}
+						return netlink.LinkSetName(link, value)
+					}
+					return netlink.LinkSetAlias(link, value)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			file := filepath.Join(c.StateDir, "state.json")
+			before, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step == "renamed" {
+				change(c.OwnerNS, c.Transit, "moved1")
+				change(c.GatewayNS, c.Gateway, "moved2")
+			} else {
+				change(c.GatewayNS, c.Gateway, "foreign")
+			}
+			if step == "repair" {
+				_, err = RepairLink(c, &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit})
+			} else {
+				err = UninstallLink(c)
+			}
+			if err == nil {
+				t.Fatal("accepted conflicting installed pair")
+			}
+			after, err := os.ReadFile(file)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("changed installed record: %v", err)
+			}
+			if step == "renamed" {
+				change(c.OwnerNS, "moved1", c.Transit)
+				change(c.GatewayNS, "moved2", c.Gateway)
+			} else {
+				change(c.GatewayNS, c.Gateway, alias(c, "gateway"))
+			}
+			st, err := CheckLink(c)
+			if err != nil || !st.PairValid {
+				t.Fatalf("lost pair: %+v %v", st, err)
+			}
+			for range 2 {
+				if err := UninstallLink(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalLinkBlockedRuntime(t *testing.T) {
+	c := testLink(t, "u")
+	borrowedNamespaces(t, c)
+	c.GatewayRuntimeDir = filepath.Join(c.StateDir, "state.json", "gateway")
+	if _, err := PrepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+	if UninstallLink(c) == nil {
+		t.Fatal("ordinary uninstall accepted invalid runtime")
+	}
+	for _, file := range []string{"lock", "state.json"} {
+		f, err := os.Open(filepath.Join(c.StateDir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = UninstallLinkWithBlockedRuntime(c, f)
+		f.Close()
+		if (err == nil) != (file == "state.json") {
+			t.Fatalf("blocker %s: %v", file, err)
+		}
+	}
+	c.GatewayRuntimeDir = filepath.Join(c.StateDir, "service")
+	if _, err := PrepareLink(c); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := stoppedGateway(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if UninstallLinkWithBlockedRuntime(c, lock) == nil || UninstallLink(c) == nil {
+		t.Fatal("accepted running gateway")
+	}
+	lock.Close()
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
