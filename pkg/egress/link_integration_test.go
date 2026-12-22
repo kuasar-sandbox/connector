@@ -134,6 +134,73 @@ func TestLocalLinkFailedPrepareReclaimsOnlyNewNamespace(t *testing.T) {
 
 // A node manager already owns a stable primary namespace. It must not need a
 // competing owner or a change to the existing vSwitch start/stop contract.
+func TestLocalLinkRejectsNamespaceAliases(t *testing.T) {
+	for _, pair := range []string{"owner-switch", "current-switch", "gateway-switch", "owner-gateway"} {
+		t.Run(pair, func(t *testing.T) {
+			c := testLink(t, "b")
+			borrowedNamespaces(t, c)
+			owner := c.OwnerNS
+			source := owner
+			if pair == "gateway-switch" {
+				source = c.GatewayNS
+			}
+			if pair == "current-switch" {
+				c.OwnerNS = ""
+			}
+			// All original names and the borrowed alias must survive rejection.
+			alias := filepath.Join("/var/run/netns", c.SwitchNS)
+			if err := os.WriteFile(alias, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mount(filepath.Join("/var/run/netns", source), alias, "", unix.MS_BIND, ""); err != nil {
+				t.Fatal(err)
+			}
+			attempt := c
+			if pair == "owner-gateway" {
+				attempt.SwitchNS, attempt.GatewayNS = c.GatewayNS, c.SwitchNS
+			}
+			err := inNamespace(owner, func() error {
+				if _, err := PrepareLink(attempt); err == nil || !strings.Contains(err.Error(), "distinct network namespaces") {
+					return fmt.Errorf("alias accepted or detected too late: %v", err)
+				}
+				for _, name := range []string{owner, c.GatewayNS, c.SwitchNS} {
+					if err := inNamespace(name, func() error {
+						for _, dev := range []string{c.Transit, c.Gateway} {
+							if _, err := netlink.LinkByName(dev); !errors.As(err, new(netlink.LinkNotFoundError)) {
+								return fmt.Errorf("unexpected device %s in %s: %v", dev, name, err)
+							}
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readLinkState(attempt); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed prepare left state: %v", err)
+			}
+			if err := unix.Unmount(alias, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(alias); err != nil {
+				t.Fatal(err)
+			}
+			if err := inNamespace(owner, func() error {
+				if _, err := PrepareLink(c); err != nil {
+					return err
+				}
+				return UninstallLink(c)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestLocalLinkRetainedCurrentOwner(t *testing.T) {
 	c := testLink(t, "p")
 	originalOwner := c.OwnerNS
@@ -142,13 +209,16 @@ func TestLocalLinkRetainedCurrentOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.OwnerNS = ""
+	c.SwitchNS = "current-owner"
 	err := inNamespace(originalOwner, func() error {
-		status, err := PrepareLink(c)
-		if err != nil {
-			return err
-		}
-		if !status.PairValid || status.SwitchEndpoint != "current-owner" {
-			return fmt.Errorf("unexpected pair: %+v", status)
+		for range 2 {
+			status, err := PrepareLink(c)
+			if err != nil {
+				return err
+			}
+			if !status.PairValid || status.RecoveryRequired || status.SwitchEndpoint != "current-owner" {
+				return fmt.Errorf("unexpected pair: %+v", status)
+			}
 		}
 		return nil
 	})

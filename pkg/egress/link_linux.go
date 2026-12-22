@@ -343,6 +343,32 @@ func ownedLink(c LinkConfig, namespace, name, end string) (netlink.Link, error) 
 	}
 	return link, nil
 }
+
+// Compare nsfs identities, including an unnamed owner. The switch may
+// legitimately be absent until after the endpoints have been created.
+func (s *linkState) checkDistinctNamespaces() error {
+	same := func(a, b namespaceRecord) bool { return a.Dev == b.Dev && a.Inode == b.Inode }
+	if same(s.Owner, s.Gateway) {
+		return errors.New("owner and gateway require distinct network namespaces")
+	}
+	ns, err := linkNamespace(s.Config.SwitchNS)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+	sw, err := namespaceIdentity(ns)
+	if err != nil {
+		return err
+	}
+	if same(sw, s.Owner) || same(sw, s.Gateway) {
+		return errors.New("switch, owner and gateway require distinct network namespaces")
+	}
+	return nil
+}
+
 func inspectLink(s *linkState) (LinkStatus, error) {
 	c := s.Config
 	status := LinkStatus{Owned: true}
@@ -393,7 +419,7 @@ func inspectLink(s *linkState) (LinkStatus, error) {
 	} else if !vswitch.IsNotExist(err) {
 		return status, err
 	}
-	status.RecoveryRequired = !status.PairValid || status.SwitchRunning != (status.SwitchEndpoint == c.SwitchNS)
+	status.RecoveryRequired = !status.PairValid || status.SwitchRunning != (moved != nil)
 	return status, nil
 }
 func PrepareLink(c LinkConfig) (LinkStatus, error) {
@@ -450,6 +476,9 @@ func prepareLink(c LinkConfig) (result LinkStatus, retErr error) {
 		return LinkStatus{}, err
 	}
 	if err = ensureNamespace(c.GatewayNS, &s.Gateway, persist); err != nil {
+		return LinkStatus{}, err
+	}
+	if err = s.checkDistinctNamespaces(); err != nil {
 		return LinkStatus{}, err
 	}
 	if err = writeLinkState(s); err != nil {
@@ -837,6 +866,9 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 	}
 	if !s.Installed {
 		return nil, errors.New("incomplete local pair installation: check, uninstall and prepare before starting the switch")
+	}
+	if err := s.checkDistinctNamespaces(); err != nil {
+		return nil, err
 	}
 	// Reserve/drain before rebuilding a lost namespace or endpoint. Release is
 	// independent of the caller namespace and atomically rejects active ports.
