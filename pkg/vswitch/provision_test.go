@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
+	nl "github.com/vishvananda/netlink"
 )
 
 // --- ProvisionPorts tests ---
@@ -51,6 +53,11 @@ func mockProvisionDeps(sw *switchContext, vethErr, tcErr error) {
 	netnsDoFn = func(ns *netns.NetNS, f func() error) error {
 		return f()
 	}
+	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (nl.Link, error) {
+		index, err := netlinkGetLinkIndexInNs(ns, name)
+		return &nl.Veth{LinkAttrs: nl.LinkAttrs{Name: name, Index: index, ParentIndex: 42, Group: PortLinkGroup}}, err
+	}
+	checkWorkerPeerFn = func(*netns.NetNS, nl.Link, *netns.NetNS, string, net.HardwareAddr, bool) error { return nil }
 	netlinkCreateVethPairs = func(specs []netlink.VethSpec) error {
 		return vethErr
 	}
@@ -354,7 +361,7 @@ func TestProvisionRetainedManagementRoutes(t *testing.T) {
 				if name == "sw0-m0" {
 					return 100, nil
 				}
-				return 0, errors.New("not found")
+				return 0, syscall.ENODEV
 			}
 			_, err := ProvisionPorts("sw0", ProvisionOptions{})
 			ok := routes[0] == "0.0.0.0/0"
@@ -393,7 +400,7 @@ func TestProvisionPortsWithMgmtAndTransit(t *testing.T) {
 		case name == "transit0":
 			return 200, nil // transit device
 		default:
-			return 0, errors.New("not found") // port peer not found → create
+			return 0, syscall.ENODEV // port peer not found → create
 		}
 	}
 
@@ -574,6 +581,26 @@ func TestInvalidProvisionDoesNotChangeAnySlot(t *testing.T) {
 				if got := sw.mmapSlots.GetInnerIP(i); got != InnerIPReserved {
 					t.Errorf("slot %d changed to %d", i, got)
 				}
+			}
+		})
+	}
+}
+
+func TestProvisionUnknownPortIdentity(t *testing.T) {
+	for _, kind := range []PortKind{PortKindTap, PortKindVeth} {
+		t.Run(kind.String(), func(t *testing.T) {
+			defer resetDeps()
+			sw := newProvisionTestSwitch("sw0", []uint32{InnerIPReserved})
+			mockProvisionDeps(sw, nil, nil)
+			netlinkGetLinkIndexInNs = func(netlink.NetNS, string) (int, error) { return 0, syscall.EIO }
+			netlinkCreateVethPairs = func([]netlink.VethSpec) error { t.Fatal("created veth despite unknown identity"); return nil }
+			netlinkCreateTapInNs = func(netlink.NetNS, netlink.TapSpec) (int, error) {
+				t.Fatal("created TAP despite unknown identity")
+				return 0, nil
+			}
+			_, err := ProvisionPorts("sw0", ProvisionOptions{Port: 1, Mode: kind})
+			if !errors.Is(err, syscall.EIO) || sw.mmapSlots.GetInnerIP(0) != InnerIPReserved || sw.mmapSlots.GetSlot(0).Ifindex != 0 {
+				t.Fatalf("provision: %v", err)
 			}
 		})
 	}

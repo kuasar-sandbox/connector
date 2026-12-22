@@ -16,6 +16,7 @@ import (
 // SwitchMetadata is the JSON metadata stored in the BPF metadata map.
 // Using JSON (rather than a fixed C struct) allows flexible schema evolution.
 type SwitchMetadata struct {
+	ManagedStarting   bool              `json:"s,omitempty"`
 	Version           int               `json:"version,omitempty"`
 	SwitchNetNS       string            `json:"switch_netns"`
 	PortNetNS         string            `json:"port_netns"`
@@ -37,6 +38,24 @@ type MgmtExtractMeta struct {
 	NetNS         string   `json:"netns"`
 	Dev           string   `json:"dev"`
 	ServiceRoutes []string `json:"service_routes"` // Extraction match CIDRs, not interface addresses
+}
+
+// A recovery record can be pinned before the anchor or first management
+// device exists. It is usable for stop/repair, never for successful reuse.
+func (m *SwitchMetadata) checkManagedStart() error {
+	if m.Shared != nil {
+		return nil
+	}
+	incomplete := m.LinkOwner != nil && (len(m.LinkOwner) != 6 || len(m.WorkerLinks) != m.MgmtCount()+1)
+	for _, link := range m.WorkerLinks {
+		if link.RetiredNamespace != 0 {
+			return fmt.Errorf("managed repair incomplete: %w", ErrConfigMismatch)
+		}
+	}
+	if m.ManagedStarting || incomplete {
+		return fmt.Errorf("managed switch activation incomplete, stop or repair before retrying: %w", ErrConfigMismatch)
+	}
+	return nil
 }
 
 // Accessor methods for backward compatibility.
@@ -211,11 +230,18 @@ func initialMetadata(cfg *Config) *SwitchMetadata {
 	if cfg.TransitDevMode == "shared" {
 		meta.TransitDev = ""
 	}
-	if cfg.TransitAddr != nil {
-		meta.TransitDevAddr = cfg.TransitAddr.String()
+	if cfg.TransitDevMode != "shared" && (len(cfg.MgmtExtracts) > 0 || cfg.TransitAddrAuto) {
+		meta.ManagedStarting = true
 	}
-	if cfg.TransitNexthop != nil {
-		meta.TransitDevNexthop = cfg.TransitNexthop.String()
+	// A Config may be reused after a previous lease. Never publish its old
+	// address or next hop until the current acquisition actually succeeds.
+	if !cfg.TransitAddrAuto || cfg.TransitDevMode == "shared" {
+		if cfg.TransitAddr != nil {
+			meta.TransitDevAddr = cfg.TransitAddr.String()
+		}
+		if cfg.TransitNexthop != nil {
+			meta.TransitDevNexthop = cfg.TransitNexthop.String()
+		}
 	}
 	for _, me := range cfg.MgmtExtracts {
 		routes := make([]string, len(me.ServiceRoutes))

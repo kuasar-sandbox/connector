@@ -161,6 +161,14 @@ func TestLocalReceiverAutoNeedsDistinctSource(t *testing.T) {
 	}{
 		{nil, true}, {StringSet{"198.18.0.1"}, false}, {StringSet{"198.18.0.1/32"}, false},
 		{StringSet{"198.18.0.1-198.18.0.1"}, false},
+		{StringSet{"127.0.0.0/8"}, false}, {StringSet{"224.0.0.0/4"}, false},
+		{StringSet{"0.0.0.0"}, false}, {StringSet{"0.0.0.0/0"}, true},
+		{StringSet{"198.18.0.1", "255.255.255.255"}, false},
+		{StringSet{"127.0.0.1", "224.0.0.0/4"}, false},
+		{StringSet{"127.0.0.0/8", "198.18.0.2"}, true}, {StringSet{"127.255.255.255-128.0.0.0"}, true},
+		{StringSet{"223.255.255.255-239.255.255.255"}, true},
+		{StringSet{"255.255.255.254/31"}, true},
+		{StringSet{"126.255.255.255-127.0.0.0"}, true}, {StringSet{"239.255.255.255-240.0.0.0"}, true},
 		{StringSet{"198.18.0.1", "198.18.0.3"}, true}, {StringSet{"198.18.0.0/24"}, true},
 	} {
 		alt := bad

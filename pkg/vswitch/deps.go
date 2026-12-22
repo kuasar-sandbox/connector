@@ -24,10 +24,11 @@ type (
 // These can be replaced with mocks in tests.
 var (
 	// netns operations
-	netnsGetByName   = netns.GetByName
-	netnsGetCurrent  = netns.GetCurrent
-	netnsMoveDevice  = netns.MoveDevice
-	netnsGetLinkInNs = netns.GetLinkInNs
+	netnsGetByName    = netns.GetByName
+	netnsGetCurrent   = netns.GetCurrent
+	netnsMoveDevice   = netns.MoveDevice
+	netnsGetLinkInNs  = netns.GetLinkInNs
+	checkWorkerPeerFn = checkWorkerPeer
 	// netnsDoFn wraps NetNS.Do() for testing - allows mocking namespace switching
 	netnsDoFn = func(ns *netns.NetNS, f func() error) error { return ns.Do(f) }
 
@@ -95,6 +96,7 @@ var (
 	netlinkAttachTC             = netlink.AttachTC
 	netlinkSetHardwareAddr      = netlink.SetHardwareAddr
 	netlinkAddAddr              = netlink.AddAddr
+	netlinkListIPv4             = listTransitIPv4
 	netlinkAddDefaultRoute      = netlink.AddDefaultRoute
 	netlinkAddDeviceRoute       = netlink.AddDeviceRoute
 	netlinkGetLinkIndexInNs     = netlink.GetLinkIndexInNs

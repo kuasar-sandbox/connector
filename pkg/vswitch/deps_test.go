@@ -19,6 +19,7 @@ func resetDeps() {
 	netnsGetCurrent = netns.GetCurrent
 	netnsMoveDevice = netns.MoveDevice
 	netnsGetLinkInNs = netns.GetLinkInNs
+	checkWorkerPeerFn = checkWorkerPeer
 	netnsDoFn = func(ns *netns.NetNS, f func() error) error { return ns.Do(f) }
 
 	bpfPinPathExists = bpf.PinPathExists
@@ -75,6 +76,7 @@ func resetDeps() {
 	netlinkAttachTC = netlink.AttachTC
 	netlinkSetHardwareAddr = netlink.SetHardwareAddr
 	netlinkAddAddr = netlink.AddAddr
+	netlinkListIPv4 = listTransitIPv4
 	netlinkAddDefaultRoute = netlink.AddDefaultRoute
 	netlinkAddDeviceRoute = netlink.AddDeviceRoute
 	netlinkGetLinkIndexInNs = netlink.GetLinkIndexInNs

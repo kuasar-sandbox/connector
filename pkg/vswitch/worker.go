@@ -21,6 +21,9 @@ type workerLink struct {
 	Index     int    `json:"i"`
 	Peer      int    `json:"p,omitempty"`
 	Namespace uint64 `json:"n,omitempty"`
+	// Same encoded width as Namespace. Only an absent managed peer can
+	// transition to this state, before its owner publishes a new namespace.
+	RetiredNamespace uint64 `json:"r,omitempty"`
 }
 
 func namespaceInode(ns *netns.NetNS) (uint64, error) {
@@ -209,6 +212,9 @@ func (me MgmtExtractMeta) openPeerNamespace() (*netns.NetNS, error) {
 // A moved switch end disappears from both its original name and index.
 // Do not mistake that for a completed deletion while its peer survives.
 func (me MgmtExtractMeta) checkPeerRemoved(stamp workerLink) error {
+	if stamp.RetiredNamespace != 0 && stamp.Namespace == 0 {
+		return nil
+	}
 	peer, err := me.openPeerNamespace()
 	if errors.Is(err, netns.ErrNotExist) {
 		return nil
@@ -257,7 +263,7 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 	// that predates LinkAdd. The rollback scan handles marked links only.
 	for i := first; i < end; i++ {
 		recorded := i < len(m.WorkerLinks)
-		if !recorded && m.Shared != nil && m.Shared.Activating {
+		if !recorded && (m.ManagedStarting || (m.Shared != nil && m.Shared.Activating)) {
 			break
 		}
 		var stamp workerLink
@@ -294,6 +300,9 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 			return err
 		}
 		a := link.Attrs()
+		if stamp.RetiredNamespace != 0 {
+			return fmt.Errorf("management link %s remains after namespace loss", dev)
+		}
 		if recorded && (a.Index != stamp.Index || a.ParentIndex != stamp.Peer) {
 			return fmt.Errorf("shared link %s changed index or peer", dev)
 		}

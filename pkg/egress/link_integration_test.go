@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
@@ -1188,5 +1189,348 @@ func TestLocalLinkLegacyOwnerLockDirectory(t *testing.T) {
 	}
 	if err := UninstallLink(c); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A rejected stop/repair must leave the running ports usable. Read the
+// actual tap, slot and reverse key independently after each call.
+func freeTaps(t *testing.T, c LinkConfig) [2]uint32 {
+	t.Helper()
+	sw, err := vswitch.Open(c.Switch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sw.Close()
+	var result [2]uint32
+	for i := uint32(0); i < 2; i++ {
+		id := sw.MmapSlots().GetSlot(i).Ifindex
+		link, err := findLink(c.SwitchNS, fmt.Sprintf("%s-t%d", c.Switch, i+1))
+		if err != nil || link == nil || id == 0 || uint32(link.Attrs().Index) != id || sw.MmapSlots().GetInnerIP(i) != vswitch.InnerIPFree {
+			t.Fatalf("slot %d lost free TAP %d: link=%v err=%v", i, id, link, err)
+		}
+		var owner uint32
+		if err := sw.Maps().IfindexToSlot.Lookup(id, &owner); err != nil || owner != i {
+			t.Fatalf("reverse[%d]=%d, want %d: %v", id, owner, i, err)
+		}
+		result[i] = id
+	}
+	return result
+}
+
+func TestLocalLinkManagedPreflight(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "p")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 2
+	m0, err := vswitch.ParseMgmtExtract(":mg0:169.254.169.254,169.254.169.253")
+	must(err)
+	m1, err := vswitch.ParseMgmtExtract(":mg1:169.254.169.252")
+	must(err)
+	cfg.MgmtExtracts = []*vswitch.MgmtExtract{m0, m1}
+	start := func() { _, err := StartLocalSwitch(c, cfg); must(err) }
+	start()
+	reject := func() {
+		t.Helper()
+		before := freeTaps(t, c)
+		for _, f := range []func() error{
+			func() error { return StopLocalSwitch(c) },
+			func() error {
+				return inNamespace(c.OwnerNS, func() error { return vswitch.Stop(c.Switch, vswitch.StopOptions{Force: true}) })
+			},
+			func() error { _, err := RepairLink(c, cfg); return err },
+		} {
+			if err := f(); err == nil {
+				t.Fatal("accepted ownership conflict")
+			}
+			if freeTaps(t, c) != before {
+				t.Fatal("changed port identity on rejection")
+			}
+			if l, err := findLink(c.OwnerNS, m0.Dev); err != nil || l == nil {
+				t.Fatalf("lost healthy management peer: %v", err)
+			}
+		}
+	}
+	dev := cfg.MgmtDeviceName(1)
+	dummy(t, c.SwitchNS, dev, true)
+	dummy(t, c.SwitchNS, dev, false)
+	reject()
+	dummy(t, c.SwitchNS, dev, true)
+	must(StopLocalSwitch(c))
+	start()
+	// Reproduce the 3+1 older writer, which published only the first
+	// three routes. Preserve a full 2+1 record for the positive control.
+	sw, err := vswitch.Open(c.Switch)
+	must(err)
+	meta := sw.Metadata()
+	meta.LinkOwner = nil
+	meta.WorkerLinks = nil
+	original := meta.MgmtExtracts[0].ServiceRoutes
+	meta.MgmtExtracts[0].ServiceRoutes = append(original, "169.254.169.251/32")
+	must(vswitch.SaveMetadata(sw.Maps().Metadata, meta))
+	var last [2]vswitch.MgmtCIDR
+	for i := uint32(0); i < 2; i++ {
+		sw.MmapSlots().UpdateSlotFields(i, func(s *vswitch.SlotItem) {
+			last[i] = s.MgmtCidrsExt[1]
+			s.MgmtCidrsExt[1] = s.MgmtCidrs0
+		})
+	}
+	reject()
+	meta.MgmtExtracts[0].ServiceRoutes = original
+	must(vswitch.SaveMetadata(sw.Maps().Metadata, meta))
+	for i := uint32(0); i < 2; i++ {
+		sw.MmapSlots().UpdateSlotFields(i, func(s *vswitch.SlotItem) { s.MgmtCidrsExt[1] = last[i] })
+	}
+	must(sw.Close())
+	must(StopLocalSwitch(c))
+	for _, dev := range []string{m0.Dev, m1.Dev} {
+		if l, err := findLink(c.OwnerNS, dev); err != nil || l != nil {
+			t.Fatalf("stale %s: %v", dev, err)
+		}
+	}
+}
+
+func TestLocalLinkManagedLoss(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	for i, scenario := range []string{"repair", "interrupted", "unpublished", "replaced", "borrowed", "held"} {
+		for j, where := range []string{"owner", "gateway"} {
+			t.Log(scenario, where)
+			c := testLink(t, fmt.Sprintf("%d%d", i, j))
+			must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+			if scenario == "borrowed" {
+				borrowedNamespaces(t, c)
+			}
+			cfg := testLocalSender(c)
+			cfg.NumPorts = 2
+			name, ns := c.OwnerNS, ""
+			if where == "gateway" {
+				name, ns = c.GatewayNS, c.GatewayNS
+			}
+			me, err := vswitch.ParseMgmtExtract(ns + ":mg0:169.254.169.254")
+			must(err)
+			cfg.MgmtExtracts = []*vswitch.MgmtExtract{me}
+			_, err = StartLocalSwitch(c, cfg)
+			must(err)
+			before := freeTaps(t, c)
+			s, err := readLinkState(c)
+			must(err)
+			record := &s.Owner
+			if where == "gateway" {
+				record = &s.Gateway
+			}
+			var handle netns.NsHandle
+			if scenario == "held" {
+				handle, err = linkNamespace(name)
+				must(err)
+			}
+			must(netns.DeleteNamed(name))
+			if scenario == "held" {
+				if _, err := RepairLink(c, cfg); err == nil || freeTaps(t, c) != before {
+					t.Fatal("released live links while old namespace held")
+				}
+				must(handle.Close())
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				l, err := findLink(c.SwitchNS, cfg.MgmtDeviceName(0))
+				must(err)
+				transit, err := findLink(c.SwitchNS, c.Transit)
+				must(err)
+				if l == nil && (where == "owner" || transit == nil) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("old namespace not destroyed")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			switch scenario {
+			case "replaced", "borrowed":
+				if scenario == "replaced" {
+					must(ensureNamespace(name, &namespaceRecord{}, nil))
+				}
+				if _, err := RepairLink(c, cfg); err == nil || freeTaps(t, c) != before {
+					t.Fatal("accepted unowned namespace change")
+				}
+				continue
+			case "interrupted", "unpublished":
+				preflight := func() error {
+					_, err := vswitch.ReleasePortsForRepair(c.Switch, c.OwnerNS, map[string]uint64{name: record.Inode})
+					return err
+				}
+				if where == "owner" {
+					must(preflight())
+				} else {
+					must(inNamespace(c.OwnerNS, preflight))
+				}
+				record.Dev, record.Inode = 0, 0
+				must(ensureNamespace(name, record, func() error { return writeLinkState(s) }))
+				if scenario == "unpublished" {
+					must(netns.DeleteNamed(name))
+				}
+			}
+			_, err = RepairLink(c, cfg)
+			must(err)
+			freeTaps(t, c)
+			if l, err := findLink(name, me.Dev); err != nil || l == nil {
+				t.Fatalf("missing restored peer: %v", err)
+			}
+			must(StopLocalSwitch(c))
+		}
+	}
+}
+
+func TestLocalLinkManagedActivation(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "a")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	_, err := PrepareLink(c)
+	must(err)
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 2
+	me, err := vswitch.ParseMgmtExtract(":mg0:169.254.169.254")
+	must(err)
+	cfg.MgmtExtracts = []*vswitch.MgmtExtract{me}
+	start := func() error {
+		return inNamespace(c.OwnerNS, func() error { _, err := vswitch.StartReserved(cfg); return err })
+	}
+	ready := func(want bool) {
+		t.Helper()
+		s, err := CheckLink(c)
+		must(err)
+		status := vswitch.StatusOutput{Conditions: s.SwitchConditions}
+		if !s.SwitchRunning || status.IsReady() != want {
+			t.Fatalf("want ready=%t, got %+v", want, s)
+		}
+	}
+	setPending := func(partial bool) {
+		sw, err := vswitch.Open(c.Switch)
+		must(err)
+		defer sw.Close()
+		meta := sw.Metadata()
+		meta.ManagedStarting = true
+		if partial {
+			meta.WorkerLinks = meta.WorkerLinks[:1]
+		}
+		must(vswitch.SaveMetadata(sw.Maps().Metadata, meta))
+	}
+	must(start())
+	ready(true)
+	must(start())
+	setPending(false) // all links recorded, services or Transit not yet committed
+	ready(false)
+	if start() == nil {
+		t.Fatal("reused an activation plan")
+	}
+	if _, err := cfg.WithRetainedTransit(); err == nil {
+		t.Fatal("reported pending transit")
+	}
+	if _, err := vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap}); err == nil {
+		t.Fatal("provisioned pending switch")
+	}
+	dummy(t, c.SwitchNS, cfg.MgmtDeviceName(0), true)
+	setPending(true) // interrupted after creating the anchor
+	ready(false)
+	if start() == nil {
+		t.Fatal("reused anchor-only activation")
+	}
+	must(StopLocalSwitch(c))
+	must(start())
+	ready(true)
+	dummy(t, c.SwitchNS, cfg.MgmtDeviceName(0), true)
+	ready(false)
+	if start() == nil {
+		t.Fatal("reused a switch with missing management")
+	}
+	_, err = RepairLink(c, cfg)
+	must(err)
+	ready(true)
+	must(StopLocalSwitch(c))
+}
+
+func TestLocalLinkManagedPortRoles(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	for i, mode := range []vswitch.PortKind{vswitch.PortKindTap, vswitch.PortKindVeth} {
+		c := testLink(t, fmt.Sprintf("c%d", i))
+		must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+		_, err := PrepareLink(c)
+		must(err)
+		cfg := testLocalSender(c)
+		cfg.NumPorts = 2
+		cfg.PortNetNS = c.GatewayNS
+		dev := cfg.TapDeviceName(0)
+		if mode == vswitch.PortKindVeth {
+			dev = cfg.PeerDeviceName(0)
+		}
+		opts := vswitch.ProvisionOptions{Mode: mode, Port: 1}
+		for _, ns := range []string{c.SwitchNS, c.OwnerNS} {
+			me, err := vswitch.ParseMgmtExtract(ns + ":" + dev + ":169.254.169.254")
+			must(err)
+			cfg.MgmtExtracts = []*vswitch.MgmtExtract{me}
+			must(inNamespace(c.OwnerNS, func() error { _, err := vswitch.StartReserved(cfg); return err }))
+			before, err := findLink(ns, dev)
+			must(err)
+			_, err = vswitch.ProvisionPorts(c.Switch, opts)
+			if ns == c.SwitchNS {
+				if err == nil {
+					t.Fatalf("adopted management peer %s", dev)
+				}
+				if !strings.Contains(err.Error(), "managed port") {
+					t.Fatalf("unexpected rejection: %v", err)
+				}
+				sw, err := vswitch.Open(c.Switch)
+				must(err)
+				var owner uint32
+				if sw.MmapSlots().GetInnerIP(0) != vswitch.InnerIPReserved || sw.MmapSlots().GetSlot(0).Ifindex != 0 || !errors.Is(sw.Maps().IfindexToSlot.Lookup(uint32(before.Attrs().Index), &owner), ebpf.ErrKeyNotExist) {
+					t.Fatal("changed slot or reverse key")
+				}
+				must(sw.Close())
+				must(inNamespace(ns, func() error {
+					qs, err := netlink.QdiscList(before)
+					if err != nil {
+						return err
+					}
+					for _, q := range qs {
+						if q.Type() == "clsact" {
+							return errors.New("modified management qdisc")
+						}
+					}
+					return nil
+				}))
+			} else {
+				must(err)
+				first, err := findLink(c.SwitchNS, dev)
+				must(err)
+				_, err = vswitch.Reserve(c.Switch, vswitch.ReserveOptions{Port: 1})
+				must(err)
+				_, err = vswitch.ProvisionPorts(c.Switch, opts)
+				must(err)
+				again, err := findLink(c.SwitchNS, dev)
+				must(err)
+				if again == nil || first == nil || again.Attrs().Index != first.Attrs().Index {
+					t.Fatal("did not reuse original device")
+				}
+			}
+			_, err = vswitch.ReleasePorts(c.Switch, vswitch.ReleaseOptions{})
+			must(err)
+			after, err := findLink(ns, dev)
+			must(err)
+			if after == nil || after.Attrs().Index != before.Attrs().Index {
+				t.Fatal("removed management peer")
+			}
+			must(StopLocalSwitch(c))
+		}
 	}
 }

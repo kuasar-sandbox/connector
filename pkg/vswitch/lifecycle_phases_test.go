@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -2004,47 +2005,71 @@ func TestConfigureTransitDeviceDHCPSuccess(t *testing.T) {
 	}
 }
 
-func TestConfigureTransitDeviceAddAddrError(t *testing.T) {
-	defer resetDeps()
-
-	netnsGetCurrent = func() (*netns.NetNS, error) {
-		return &netns.NetNS{}, nil
-	}
-	netnsMoveDevice = func(devName string, fromNs, toNs *netns.NetNS) error {
-		return nil
-	}
-	netnsDoFn = func(ns *netns.NetNS, f func() error) error {
-		return f()
-	}
-	netlinkSetLinkUp = func(name string) error {
-		return nil
-	}
-	// AddAddr fails - should be ignored (EEXIST or similar)
-	netlinkAddAddr = func(name string, addr *net.IPNet) error {
-		return errors.New("address already exists")
-	}
-	netlinkAttachTC = func(name string, prog *ebpf.Program, dir netlink.Direction) error {
-		return nil
-	}
-	netlinkGetLinkIndexInNs = func(ns netlink.NetNS, name string) (int, error) {
-		return 300, nil
-	}
-
-	cfg := &Config{
-		Name:        "sw0",
-		NumPorts:    1,
-		TransitDev:  "eth0",
-		TransitAddr: &net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(24, 32)},
-	}
-	cs := &cleanupState{}
-
-	// Should succeed even though AddAddr failed (error is ignored)
-	transitIP, err := configureTransitDevice(cfg, &netns.NetNS{}, mockBPFObjects(), cs)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if transitIP != "192.168.1.100" {
-		t.Errorf("expected transit IP 192.168.1.100, got %s", transitIP)
+func TestConfigureTransitDeviceAddressCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		add, list, attach, save error
+		actual                  string
+		want                    bool
+	}{
+		{name: "installed", want: true},
+		{name: "no-space", add: syscall.ENOSPC},
+		{name: "same", add: syscall.EEXIST, actual: "192.168.1.100/24", want: true},
+		{name: "wrong-prefix", add: syscall.EEXIST, actual: "192.168.1.100/25"},
+		{name: "wrong-ip", add: syscall.EEXIST, actual: "192.168.1.101/24"},
+		{name: "lookup", add: syscall.EEXIST, list: syscall.EIO},
+		{name: "tc", attach: syscall.EIO},
+		{name: "commit", save: syscall.ENOSPC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer resetDeps()
+			mockStartControlDeps()
+			netnsGetCurrent = func() (*netns.NetNS, error) { return &netns.NetNS{}, nil }
+			netnsMoveDevice = func(string, *netns.NetNS, *netns.NetNS) error { return nil }
+			netlinkSetLinkUp = func(string) error { return nil }
+			dhcpRequest = func(context.Context, dhcp.RequestOptions) (*dhcp.Lease, error) {
+				return &dhcp.Lease{IP: net.ParseIP("192.168.1.100"), Netmask: net.CIDRMask(24, 32), Gateway: net.ParseIP("192.168.1.1")}, nil
+			}
+			cfg := &Config{TransitDev: "eth0", TransitAddrAuto: true, TransitAddr: &net.IPNet{IP: net.ParseIP("192.168.1.99"), Mask: net.CIDRMask(24, 32)}, TransitNexthop: net.ParseIP("192.168.1.254")}
+			meta := initialMetadata(cfg)
+			netlinkAddAddr = func(string, *net.IPNet) error { return tc.add }
+			netlinkListIPv4 = func(name string) ([]vnl.Addr, error) {
+				if name != "eth0" || !errors.Is(tc.add, syscall.EEXIST) {
+					t.Fatal("unexpected address lookup")
+				}
+				if tc.list != nil {
+					return nil, tc.list
+				}
+				ip, n, err := net.ParseCIDR(tc.actual)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n.IP = ip
+				return []vnl.Addr{{IPNet: n}}, nil
+			}
+			attached := false
+			netlinkAttachTC = func(string, *ebpf.Program, netlink.Direction) error { attached = tc.attach == nil; return tc.attach }
+			updateSwitchConfigFieldsFn = func(BPFMap, func(*SwitchConfig)) error { return nil }
+			updateSwitchMetadataFieldsFn = func(_ BPFMap, update func(*SwitchMetadata)) error {
+				if !attached {
+					t.Fatal("published before transit was configured")
+				}
+				if tc.save != nil {
+					return tc.save
+				}
+				update(meta)
+				return nil
+			}
+			cs := &cleanupState{}
+			ip, err := configureTransitDevice(cfg, &netns.NetNS{}, mockBPFObjects(), cs)
+			if tc.want {
+				if err != nil || ip != "192.168.1.100" || meta.ManagedStarting || meta.TransitDevAddr != "192.168.1.100/24" || meta.TransitDevNexthop != "192.168.1.1" {
+					t.Fatalf("commit %q: %+v err=%v", ip, meta, err)
+				}
+			} else if err == nil || ip != "" || !meta.ManagedStarting || meta.TransitDevAddr != "" || meta.TransitDevNexthop != "" || cs.callerNs == nil || !cs.transitMoved {
+				t.Fatalf("lease visible or rollback unavailable: ip=%q meta=%+v err=%v", ip, meta, err)
+			}
+		})
 	}
 }
 

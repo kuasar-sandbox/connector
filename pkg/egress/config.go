@@ -208,9 +208,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	return &c, nil
 }
+func unicastIPv4(a netip.Addr) bool {
+	return a.Is4() && !a.IsUnspecified() && !a.IsMulticast() && !a.IsLoopback() && a != netip.MustParseAddr("255.255.255.255")
+}
 func ipv4(s string) (netip.Addr, error) {
 	a, e := netip.ParseAddr(s)
-	if e != nil || !a.Is4() || a.IsUnspecified() || a.IsMulticast() || a.IsLoopback() || a == netip.MustParseAddr("255.255.255.255") {
+	if e != nil || !unicastIPv4(a) {
 		return netip.Addr{}, fmt.Errorf("invalid unicast IPv4 address %q", s)
 	}
 	return a, nil

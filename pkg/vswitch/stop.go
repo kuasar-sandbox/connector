@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
+	nl "github.com/vishvananda/netlink"
 )
 
 func countAllocatedSlots(mmapSlots *MmappedSlots, nPorts uint32) uint32 {
@@ -158,6 +159,65 @@ func countPortsWithDevices(mmapSlots *MmappedSlots, nPorts uint32) int {
 // Force mode (opts.Force == true): two-round cleanup — first free/reserved ports,
 // then used ports. Both rounds reserve-then-delete.
 func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error) {
+	return releasePorts(switchName, opts, nil)
+}
+
+// ReleasePortsForRepair drains a managed switch before rebuilding a local
+// pair. The link owner supplies only its own missing, previously created
+// namespaces and their original inodes. Run in the owner if it still exists.
+func ReleasePortsForRepair(switchName, owner string, missing map[string]uint64) (*ReleaseOutput, error) {
+	return releasePorts(switchName, ReleaseOptions{}, &managedStop{owner: owner, missing: missing, repair: true})
+}
+
+type managedStop struct {
+	owner   string
+	missing map[string]uint64
+	repair  bool
+}
+
+// Stage a handoff in the private metadata copy. checkWorkerLinks must
+// still prove that the recorded device is absent by both name and index.
+// The saved old inode cannot authorize deleting any replacement device.
+func (plan *managedStop) retireMissing(meta *SwitchMetadata) (bool, error) {
+	change := false
+	for i, me := range meta.MgmtExtracts {
+		name := me.NetNS
+		if name == "" {
+			name = plan.owner
+		}
+		inode := plan.missing[name]
+		if inode == 0 || name == "" || len(meta.LinkOwner) == 0 {
+			continue
+		}
+		if i+1 >= len(meta.WorkerLinks) {
+			if meta.ManagedStarting {
+				// Startup ended before this peer was recorded.
+				continue
+			}
+			return false, errors.New("missing management link identity")
+		}
+		stamp := &meta.WorkerLinks[i+1]
+		if stamp.RetiredNamespace != 0 {
+			continue
+		}
+		if stamp.Namespace != inode {
+			return false, fmt.Errorf("management peer %s namespace changed", me.Dev)
+		}
+		peer, err := netnsGetByName(name)
+		if err == nil {
+			peer.Close()
+			return false, fmt.Errorf("managed namespace %s reappeared", name)
+		}
+		if !errors.Is(err, netns.ErrNotExist) {
+			return false, err
+		}
+		stamp.RetiredNamespace, stamp.Namespace = stamp.Namespace, 0
+		change = true
+	}
+	return change, nil
+}
+
+func releasePorts(switchName string, opts ReleaseOptions, plan *managedStop) (*ReleaseOutput, error) {
 	lock, err := acquireControlLockFn(switchName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire control lock: %w", err)
@@ -189,6 +249,27 @@ func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error
 	if !opts.Force {
 		if used := countAllocatedSlots(ctx.mmapSlots, nPorts); used > 0 {
 			return nil, fmt.Errorf("switch %s has %d allocated port(s): %w", switchName, used, ErrPortsInUse)
+		}
+	}
+	if plan != nil && plan.repair && (ctx.meta.Shared != nil || switchNs == nil) {
+		return nil, errors.New("missing managed switch namespace or unexpected shared switch during repair")
+	}
+	retired := false
+	if plan != nil && ctx.meta.Shared == nil {
+		retired, err = plan.retireMissing(ctx.meta)
+		if err != nil {
+			return nil, err
+		}
+		if ctx.meta.LinkOwner != nil {
+			if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, false); err != nil {
+				return nil, err
+			}
+		} else if ctx.meta.MgmtCount() > 0 {
+			indices := map[uint32]bool{}
+			collectPortInterfaces(ctx.mmapSlots, nPorts, indices)
+			if err := ctx.checkLegacyManagement(switchNs, switchName, indices); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var pending []portIfaceToDel
@@ -230,6 +311,13 @@ func ReleasePorts(switchName string, opts ReleaseOptions) (*ReleaseOutput, error
 		return nil, err
 	}
 
+	// Persist only after a successful drain. On interruption before this
+	// point the caller still has the original namespace records.
+	if retired {
+		if err := saveMetadataFn(ctx.maps.Metadata, ctx.meta); err != nil {
+			return nil, err
+		}
+	}
 	remaining := countPortsWithDevices(ctx.mmapSlots, nPorts)
 	return &ReleaseOutput{
 		Released:  beforeDevices - remaining,
@@ -303,7 +391,7 @@ func StopReleased(switchName string) error {
 // Stop stops and cleans up a virtual switch.
 // It is a convenience wrapper that calls ReleasePorts followed by StopReleased.
 func Stop(switchName string, opts StopOptions) error {
-	_, err := ReleasePorts(switchName, ReleaseOptions{Force: opts.Force})
+	_, err := releasePorts(switchName, ReleaseOptions{Force: opts.Force}, &managedStop{})
 	if err != nil {
 		return err
 	}
@@ -401,6 +489,69 @@ func removeWorkerLinks(ns *netns.NetNS, name string, owner net.HardwareAddr, pla
 	})
 }
 
+// Older slot writers truncated CIDRs at the slot limit. An index from
+// one management plane is not evidence for another. Check every live
+// device and discard stale indices before attempting any deletion.
+func (ctx *switchContext) checkLegacyManagement(ns *netns.NetNS, name string, indices map[uint32]bool) error {
+	if ns == nil || ctx.meta.MgmtCount() == 0 {
+		return nil
+	}
+	live := map[uint32]bool{}
+	for i, me := range ctx.meta.MgmtExtracts {
+		dev := fmt.Sprintf("%s-m%d", name, i)
+		link, err := netnsGetLinkInNs(ns, dev)
+		if netlink.IsLinkNotExist(err) {
+			// A moved switch end loses both its original name and index.
+			// Never discard pins if the management peer is still present.
+			peer, peerErr := me.openPeerNamespace()
+			if errors.Is(peerErr, netns.ErrNotExist) {
+				continue
+			}
+			if peerErr != nil {
+				return peerErr
+			}
+			_, peerErr = netnsGetLinkInNs(peer, me.Dev)
+			peer.Close()
+			if !netlink.IsLinkNotExist(peerErr) {
+				return fmt.Errorf("cannot confirm removal of legacy management peer %s", me.Dev)
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		id := uint32(link.Attrs().Index)
+		if !indices[id] || live[id] || link.Type() != "veth" || link.Attrs().Group != MgmtLinkGroup {
+			return fmt.Errorf("cannot confirm ownership of legacy management device %s, verify it before retrying stop", dev)
+		}
+		peer, err := me.openPeerNamespace()
+		if err != nil {
+			return err
+		}
+		err = checkWorkerPeerFn(ns, link, peer, me.Dev, MgmtMAC(ctx.cfg.SwitchMac[:], i), false)
+		peer.Close()
+		if err != nil {
+			return err
+		}
+		live[id] = true
+	}
+	for id := range indices {
+		if !live[id] {
+			if err := ns.Do(func() error {
+				_, err := nl.LinkByIndex(int(id))
+				if netlink.IsLinkNotExist(err) {
+					return nil
+				}
+				return fmt.Errorf("cannot confirm absence of legacy management index %d", id)
+			}); err != nil {
+				return err
+			}
+			delete(indices, id)
+		}
+	}
+	return nil
+}
+
 // stopCommonCleanup performs the common cleanup steps: delete mgmt interfaces,
 // move transit device, delete dummy device, and unpin BPF maps.
 func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.NetNS, mgmtIfaceSet map[uint32]bool, delLinkByIndex func(int) error) error {
@@ -409,17 +560,9 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 	if ctx.meta.Shared != nil && switchNs != nil && len(ctx.meta.LinkOwner) != 6 {
 		return errors.New("missing shared Worker owner")
 	}
-	// A legacy managed switch can predate both the ownership stamps
-	// and the first slot write. Never infer ownership from a name or
-	// discard the only recovery record while that link is still present.
-	if switchNs != nil && ctx.meta.LinkOwner == nil && len(mgmtIfaceSet) == 0 {
-		for i := range ctx.meta.MgmtExtracts {
-			name := fmt.Sprintf("%s-m%d", switchName, i)
-			if _, err := netnsGetLinkInNs(switchNs, name); err == nil {
-				return fmt.Errorf("cannot confirm ownership of legacy management device %s, verify it before retrying stop", name)
-			} else if !netlink.IsLinkNotExist(err) {
-				return err
-			}
+	if ctx.meta.LinkOwner == nil {
+		if err := ctx.checkLegacyManagement(switchNs, switchName, mgmtIfaceSet); err != nil {
+			return err
 		}
 	}
 	if owner := ctx.meta.LinkOwner; owner != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -1240,6 +1241,9 @@ func TestStartSuccessWithTransit(t *testing.T) {
 		return nil
 	}
 	netlinkGetLinkIndexInNs = func(ns netlink.NetNS, name string) (int, error) {
+		if name != "eth0" {
+			return 0, syscall.ENOENT
+		}
 		return 300, nil
 	}
 	netlinkAddAddr = func(name string, addr *net.IPNet) error {

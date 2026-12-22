@@ -101,16 +101,30 @@ func (r LocalReceiver) Validate(gateway *Config) error {
 	return fmt.Errorf("local Egress receiver %s missing from gateway interfaces", link.Gateway)
 }
 
-// A lease cannot use the receiver's own address. Peers have already
-// been normalized into individual addresses or prefixes.
+// Skip whole excluded blocks. Even a /0 takes a bounded number of
+// steps, and adjacent invalid sources can straddle a range boundary.
 func (a Attachment) allowsOtherSource(receiver netip.Addr) bool {
 	if a.NextHop != "" {
-		return a.NextHop != receiver.String() && sourcesOverlap(a.Peer, []string{a.NextHop})
+		hop, err := ipv4(a.NextHop)
+		return err == nil && hop != receiver && sourcesOverlap(a.Peer, []string{a.NextHop})
 	}
 	for _, source := range a.Peer {
-		p, err := peerPrefix(source)
-		if err == nil && (p.Bits() < 32 || p.Addr() != receiver) {
-			return true
+		r, err := parseAddressRange(source)
+		if err != nil {
+			continue
+		}
+		last := numberAddress(r.last)
+		for ip := numberAddress(r.first); ip.IsValid() && !last.Less(ip); {
+			switch {
+			case ip.IsLoopback():
+				ip = netip.MustParseAddr("128.0.0.0")
+			case ip.IsMulticast():
+				ip = netip.MustParseAddr("240.0.0.0")
+			case ip != receiver && unicastIPv4(ip):
+				return true
+			default:
+				ip = ip.Next()
+			}
 		}
 	}
 	return len(a.Peer) == 0

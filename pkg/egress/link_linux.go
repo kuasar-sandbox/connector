@@ -508,7 +508,16 @@ func inspectLink(s *linkState) (LinkStatus, error) {
 		// The gateway endpoint keeps the provisioned ceiling.
 		status.PairValid = left.Attrs().ParentIndex == right.Attrs().Index && right.Attrs().ParentIndex == left.Attrs().Index && left.Attrs().MTU >= 128 && left.Attrs().MTU <= c.MTU && right.Attrs().MTU == c.MTU
 	}
-	sw, err := vswitch.Status(c.Switch)
+	// Unnamed management peers are relative to the original owner.
+	var sw *vswitch.StatusOutput
+	err = inNamespace(c.OwnerNS, func() error {
+		if err := verifyNamespace("", s.Owner); err != nil {
+			return err
+		}
+		var statusErr error
+		sw, statusErr = vswitch.Status(c.Switch)
+		return statusErr
+	})
 	if err == nil {
 		status.SwitchRunning = true
 		status.ActivePorts = sw.PortsUsed
@@ -1140,14 +1149,19 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 	if err := s.checkDistinctNamespaces(); err != nil {
 		return nil, err
 	}
-	// Reserve/drain before rebuilding a lost namespace or endpoint. Release is
-	// independent of the caller namespace and atomically rejects active ports.
+	// Only the namespaces created by this installation can be rebuilt.
+	// Bind a missing management peer to its original namespace before
+	// allowing ensureNamespace to publish any replacement.
+	missing := map[string]uint64{}
 	for _, entry := range []struct {
 		name   string
 		record namespaceRecord
 	}{{c.OwnerNS, s.Owner}, {c.GatewayNS, s.Gateway}} {
-		if err = verifyNamespace(entry.name, entry.record); err != nil && (!errors.Is(err, os.ErrNotExist) || !entry.record.Created) {
-			return nil, err
+		if err = verifyNamespace(entry.name, entry.record); err != nil {
+			if !errors.Is(err, os.ErrNotExist) || !entry.record.Created || entry.name == "" || entry.record.Inode == 0 {
+				return nil, err
+			}
+			missing[entry.name] = entry.record.Inode
 		}
 	}
 	if current, statusErr := vswitch.Status(c.Switch); statusErr == nil {
@@ -1163,7 +1177,24 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 	if err := checkExternalNamespaces(c, sw); err != nil {
 		return nil, err
 	}
-	if _, err = vswitch.ReleasePorts(c.Switch, vswitch.ReleaseOptions{}); err != nil && !vswitch.IsNotExist(err) {
+	drain := func() error {
+		if missing[c.OwnerNS] == 0 {
+			if err := verifyNamespace("", s.Owner); err != nil {
+				return err
+			}
+		}
+		_, err := vswitch.ReleasePortsForRepair(c.Switch, c.OwnerNS, missing)
+		if vswitch.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if missing[c.OwnerNS] == 0 {
+		err = inNamespace(c.OwnerNS, drain)
+	} else {
+		err = drain()
+	}
+	if err != nil {
 		return nil, err
 	}
 	for _, entry := range []struct {
@@ -1171,7 +1202,7 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 		record *namespaceRecord
 	}{{c.OwnerNS, &s.Owner}, {c.GatewayNS, &s.Gateway}} {
 		if err = verifyNamespace(entry.name, *entry.record); err != nil {
-			if !errors.Is(err, os.ErrNotExist) || !entry.record.Created {
+			if !errors.Is(err, os.ErrNotExist) || !entry.record.Created || missing[entry.name] != entry.record.Inode {
 				return nil, err
 			}
 			entry.record.Inode, entry.record.Dev = 0, 0
@@ -1184,6 +1215,12 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 		}
 	}
 	err = inNamespace(c.OwnerNS, func() error {
+		if err := verifyNamespace("", s.Owner); err != nil {
+			return err
+		}
+		if err := verifyNamespace(c.GatewayNS, s.Gateway); err != nil {
+			return err
+		}
 		err := vswitch.StopReleased(c.Switch)
 		if vswitch.IsNotExist(err) {
 			return nil
