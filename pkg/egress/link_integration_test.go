@@ -1548,3 +1548,92 @@ func TestLocalLinkManagedPortRoles(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalLinkManagedReservedVeth(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "r")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 1
+	cfg.PortNetNS = c.GatewayNS
+	cfg.DefaultMode = vswitch.PortKindVeth
+	_, err := StartLocalSwitch(c, cfg)
+	must(err)
+	sw, err := vswitch.Open(c.Switch)
+	must(err)
+	defer sw.Close()
+	index := sw.MmapSlots().GetSlot(0).Ifindex
+	reverse := sw.Maps().IfindexToSlot
+	mapping := func() (uint32, bool) {
+		t.Helper()
+		var owner uint32
+		err := reverse.Lookup(index, &owner)
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return 0, false
+		}
+		must(err)
+		return owner, true
+	}
+	provision := func() error {
+		_, err := vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindVeth, Port: 1})
+		return err
+	}
+	reject := func() {
+		t.Helper()
+		owner, present := mapping()
+		if err := provision(); err == nil || sw.MmapSlots().GetInnerIP(0) != vswitch.InnerIPReserved || sw.MmapSlots().GetSlot(0).Ifindex != index {
+			t.Fatalf("unexpected reuse: %v", err)
+		}
+		if got, ok := mapping(); got != owner || ok != present {
+			t.Fatal("changed reverse key on failed reuse")
+		}
+	}
+	// Renaming in the port namespace is not a guest handoff.
+	_, err = sw.Reserve(vswitch.ReserveOptions{Port: 1})
+	must(err)
+	name := cfg.PortDeviceName(0)
+	rename := func(from, to string) error {
+		return inNamespace(c.GatewayNS, func() error {
+			l, err := netlink.LinkByName(from)
+			if err != nil {
+				return err
+			}
+			if err := netlink.LinkSetDown(l); err != nil {
+				return err
+			}
+			return netlink.LinkSetName(l, to)
+		})
+	}
+	must(rename(name, "renamed"))
+	reject()
+	must(rename("renamed", name))
+	must(provision())
+	// Force-reserve leaves the guest endpoint where it was attached.
+	_, err = sw.Attach(vswitch.AttachOptions{Port: 1, InnerIP: net.ParseIP("169.254.1.1"), ToNetNS: c.OwnerNS})
+	must(err)
+	_, err = sw.Reserve(vswitch.ReserveOptions{Port: 1, Force: true})
+	must(err)
+	// An unrelated device in the original namespace is a conflict.
+	dummy(t, c.GatewayNS, name, false)
+	reject()
+	dummy(t, c.GatewayNS, name, true)
+	must(reverse.Delete(index))
+	reject()
+	must(reverse.Put(index, uint32(1)))
+	reject()
+	must(reverse.Put(index, uint32(0)))
+	must(provision())
+	if owner, ok := mapping(); !ok || owner != 0 {
+		t.Fatal("lost the original reverse key")
+	}
+	if sw.MmapSlots().GetInnerIP(0) != vswitch.InnerIPFree || sw.MmapSlots().GetSlot(0).Ifindex != index {
+		t.Fatal("did not preserve the original port")
+	}
+	if l, err := findLink(c.OwnerNS, name); err != nil || l == nil {
+		t.Fatalf("guest endpoint moved: %v", err)
+	}
+	must(StopLocalSwitch(c))
+}

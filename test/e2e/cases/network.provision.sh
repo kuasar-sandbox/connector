@@ -419,7 +419,7 @@ test_c3_force_reserve_repair() {
     fi
 
     # 3. Provision port 2 — detects veth exists, validates ifindex/TC, skips creation
-    if ${SWITCH_BIN} provision ${SW_NAME} --port=2 --mode=veth &>/dev/null; then
+    if ${SWITCH_BIN} provision ${SW_NAME} --port=2 --mode=veth >/dev/null; then
         pass "C3: provision port 2 succeeded (idempotent)"
     else
         fail "C3: provision port 2 failed"

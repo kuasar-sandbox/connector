@@ -64,8 +64,10 @@ func checkManagedReuse(sw Interface, ns, portNS *netns.NetNS, id uint32, kind Po
 			return fmt.Errorf("port %s conflicts with switch infrastructure", name)
 		}
 	}
+	var mapped bool
 	if reverse := sw.Maps().IfindexToSlot; reverse != nil {
-		if _, err := reverseSlot(reverse, uint32(index), id); err != nil {
+		mapped, err = reverseSlot(reverse, uint32(index), id)
+		if err != nil {
 			return err
 		}
 	}
@@ -83,7 +85,25 @@ func checkManagedReuse(sw Interface, ns, portNS *netns.NetNS, id uint32, kind Po
 	if link.Type() != "veth" || a.Group != PortLinkGroup || a.ParentIndex == 0 {
 		return fmt.Errorf("cannot verify managed veth %s", name)
 	}
-	return checkWorkerPeerFn(ns, link, portNS, PortDeviceName(sw.Name(), id), mac, false)
+	err = checkWorkerPeerFn(ns, link, portNS, PortDeviceName(sw.Name(), id), mac, false)
+	if !netlink.IsLinkNotExist(err) {
+		return err
+	}
+	// A forced reservation does not move a guest's veth back. Permit
+	// reuse of the original switch end only when both maps agree and
+	// the peer is outside the port namespace, not just renamed in it.
+	slot := sw.MmapSlots().GetSlot(id)
+	if !mapped || slot.Ifindex != uint32(index) || SlotPortKind(slot) != PortKindVeth || a.NetNsID < 0 {
+		return err
+	}
+	portID, idErr := workerPeerNSID(ns, portNS)
+	if idErr != nil {
+		return idErr
+	}
+	if a.NetNsID == portID {
+		return err
+	}
+	return nil
 }
 
 // provisionVethSlot creates (or reuses) a veth pair for a single slot in the
