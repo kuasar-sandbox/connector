@@ -242,9 +242,9 @@ If the configured switch namespace is no longer addressable by name, stop releas
 Stop uses ReleasePorts then StopReleased: remove owned ports, management/dummy devices and TC references, unpin BPF maps, and move transit into the **stop caller's namespace**. To return it to the original host namespace, invoke stop there; the implementation does not restore a separately remembered origin namespace.
 
 Without `--force`, detecting allocated ports returns exit code **4**. The initial
-allocated-port check happens before reserving Free slots. Do not treat refusal,
-or the CLI's current “Free ports have been reserved” diagnostic, as proof that
-new admission is blocked. Stop admission through the owner, drain active bindings,
+check precedes reservation. If a concurrent Attach claims a slot, a safe stop
+rolls back only its own reservations. A refusal leaves admission open.
+Stop admission through the owner, drain active bindings,
 inspect actual state and retry. A switch that does not exist returns exit code 3.
 
 | Flag | Meaning |
@@ -370,7 +370,7 @@ Selected output fields:
 
 Status reports Conditions including `Ready`, `PortDevicesReady`, `MgmtDevicesReady` and `TransitDeviceReady`. While ports remain Reserved, including after `start --reserved`, it can also report `PortReserved`.
 
-`PortReserved` is informational. The device checks skip Reserved slots, so even when all ports are Reserved, `Ready` and `PortDevicesReady` can be True. Inspect `ports_available`/`ports_reserved` or the selected slot before assuming attachment capacity; `status --ready` alone does not establish it. See [status implementation](../pkg/vswitch/status.go).
+`PortReserved` is informational. The device checks skip Reserved slots, so even when all ports are Reserved, `Ready` and `PortDevicesReady` can be True. A shared switch still verifies the common ingress classifier before the first provision. Provision and gateway-bound attachments also require the private Transit receiver to be administratively UP. Inspect `ports_available`/`ports_reserved` or the selected slot before assuming attachment capacity; `status --ready` alone does not establish it. See [status implementation](../pkg/vswitch/status.go).
 
 | Flag | Meaning |
 |---|---|

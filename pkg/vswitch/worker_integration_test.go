@@ -72,6 +72,41 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 	}
 	attach := AttachOptions{Port: 3, InnerIP: net.ParseIP("10.1.0.1")}
 	sw := start()
+	// With every port Reserved, the shared classifier is already required.
+	st, err := Status(cfg.Name)
+	must(err)
+	if !st.IsReady() {
+		t.Fatalf("healthy reserved switch: %+v", st.Conditions)
+	}
+	run("tc", "-n", "plane", "filter", "del", "block", "100")
+	for _, wrong := range []bool{false, true} {
+		if wrong {
+			other, e := ebpf.NewProgramFromID(ebpf.ProgramID(sw.Metadata().Shared.TransitIngress))
+			must(e)
+			ns, e := netnsGetByName("plane")
+			must(e)
+			must(ns.Do(func() error { return netlink.AddBlockFilter(PortIngressBlockID, other) }))
+			ns.Close()
+			other.Close()
+		}
+		st, err = Status(cfg.Name)
+		must(err)
+		missing := false
+		for _, c := range st.Conditions {
+			if c.Type == ConditionPortDevicesReady && c.Status == ConditionFalse && c.Reason == "TCFilterMissing" {
+				missing = true
+			}
+		}
+		if st.IsReady() || !missing {
+			t.Errorf("reserved switch ignored broken classifier (wrong=%v): %+v", wrong, st.Conditions)
+		}
+		if _, e := ProvisionPorts(cfg.Name, ProvisionOptions{Port: 1, Mode: PortKindTap}); e == nil || sw.MmapSlots().GetInnerIP(0) != InnerIPReserved {
+			t.Fatal("published a port with a broken classifier")
+		}
+	}
+	must(Stop(cfg.Name, StopOptions{}))
+
+	sw = start()
 	var indices [4]uint32
 	for i := range indices {
 		_, err := ProvisionPorts(cfg.Name, ProvisionOptions{Port: i + 1, Mode: PortKindTap})
@@ -87,7 +122,40 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		}
 	}
 	ready(true)
-	_, err := sw.Reserve(ReserveOptions{Port: 1})
+	// A working port and a healthy Linux uplink do not prove the
+	// switch-side Transit receiver can accept redirected frames.
+	gateway := net.ParseIP("198.18.0.2")
+	receiver := sw.Metadata().Shared.Private.Name
+	immediate := AttachOptions{Port: 2, InnerIP: net.ParseIP("10.1.0.2"), TransitGatewayIP: gateway}
+	deferred := AttachOptions{Port: 3, InnerIP: attach.InnerIP, TransitGatewayIP: gateway, AdminDown: true}
+	up := PortUpOptions{Port: 3, InnerIP: attach.InnerIP, TransitGatewayIP: gateway}
+	_, err = sw.Attach(deferred)
+	must(err)
+	_, err = sw.Reserve(ReserveOptions{Port: 1})
+	must(err)
+	run("ip", "-n", "plane", "link", "set", receiver, "down")
+	ready(false)
+	if _, e := sw.Attach(immediate); e == nil || sw.MmapSlots().GetInnerIP(1) != InnerIPFree {
+		t.Fatalf("attached with Transit receiver down: %v", e)
+	}
+	if e := sw.SetPortUp(up); e == nil || sw.MmapSlots().GetSlot(2).Flags != 0 {
+		t.Fatalf("published deferred attachment with Transit receiver down: %v", e)
+	}
+	if _, e := ProvisionPorts(cfg.Name, ProvisionOptions{Port: 1, Mode: PortKindTap}); e == nil || sw.MmapSlots().GetInnerIP(0) != InnerIPReserved {
+		t.Fatalf("provisioned with Transit receiver down: %v", e)
+	}
+	_, err = sw.Attach(AttachOptions{Port: 4, InnerIP: net.ParseIP("10.1.0.4")})
+	must(err)
+	must(sw.Detach(DetachOptions{Port: 4}))
+	run("ip", "-n", "plane", "link", "set", receiver, "up")
+	provision(PortKindTap)
+	_, err = sw.Attach(immediate)
+	must(err)
+	must(sw.SetPortUp(up))
+	ready(true)
+	must(sw.Detach(DetachOptions{Port: 2}))
+	must(sw.Detach(DetachOptions{Port: 3}))
+	_, err = sw.Reserve(ReserveOptions{Port: 1})
 	must(err)
 	list := netlinkLinkList
 	// Release owns the management lock and saw no users. Complete a real
@@ -181,6 +249,31 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		}
 		return nil
 	}))
+	must(Stop(cfg.Name, StopOptions{}))
+
+	// LinkList sees a switch endpoint whose peer has moved after the
+	// initial usage check. The owner must see the same busy error as for TAP.
+	sw = start()
+	provision(PortKindVeth)
+	slot := sw.MmapSlots().GetSlot(0)
+	index := slot.Ifindex
+	netlinkLinkList = func() ([]nl.Link, error) {
+		links, err := list()
+		done := make(chan error, 1)
+		go func() {
+			_, e := sw.Attach(AttachOptions{Port: 1, InnerIP: attach.InnerIP, ToNetNS: "guest"})
+			done <- e
+		}()
+		return links, errors.Join(err, <-done)
+	}
+	err = Stop(cfg.Name, StopOptions{})
+	netlinkLinkList = list
+	if !errors.Is(err, ErrPortsInUse) || !IsSlotAllocated(sw.MmapSlots().GetInnerIP(0)) || slot.Ifindex != index {
+		t.Errorf("veth takeover did not report busy: %v", err)
+	}
+	must(requireReverseSlot(sw.Maps().IfindexToSlot, index, 0))
+	run("ip", "-n", "guest", "link", "show", "sw-p1")
+	must(sw.Detach(DetachOptions{Port: 1, FromNetNS: "guest"}))
 	must(Stop(cfg.Name, StopOptions{}))
 
 	attach.AdminDown = false

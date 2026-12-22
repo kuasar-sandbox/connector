@@ -502,6 +502,17 @@ except TimeoutError:print('timeout')'''
             run(*ip,'neigh','del',address,'dev',device)
         check(('Pool' if pool else 'auto')+' uses the forwarding neighbour MAC',
               result['ok'] and mac==actual,[result,mac,actual])
+    def reject_stopped_receiver(request,stage):
+        links=json.loads(run('ip','-n',names['sw'],'-j','link','show').stdout)
+        receiver,=[link['ifname'] for link in links if link['ifname'].startswith('cp')]
+        cmd=['ip','-n',names['sw'],'link','set',receiver]
+        run(*cmd,'down')
+        try:
+            failed=ctl(*request,check=False)
+            check(stage+' rejects stopped Transit receiver',
+                  failed.returncode!=0 and 'administratively down' in failed.stderr,failed.stderr)
+        finally:
+            run(*cmd,'up')
     def attach(who,port,generation):
         deferred=args.shared and port==2
         temporary=deferred and fixed and not args.shared_pool
@@ -511,6 +522,8 @@ except TimeoutError:print('timeout')'''
                  '--transit-geneve-vni=7']
         if args.shared and not args.shared_pool and port==1:
             reject_small_route(request,'Attach')
+            if args.locator=='port':
+                reject_stopped_receiver(request,'Attach')
         ctl(*request,*(['--admin-down'] if deferred else []))
         if deferred:
             if temporary:
@@ -523,6 +536,8 @@ except TimeoutError:print('timeout')'''
             check('deferred attachment rejects local gateway',ctl(*up,'--transit-gateway-ip=198.18.1.2',check=False).returncode!=0)
             if not args.shared_pool:
                 reject_small_route(up+['--transit-gateway-ip=198.18.0.1'],'SetPortUp')
+                if args.locator=='port':
+                    reject_stopped_receiver(up+['--transit-gateway-ip=198.18.0.1'],'SetPortUp')
             ctl(*up,'--transit-gateway-ip=198.18.0.1')
         dev=switch+'-p'+str(port)
         run('ip','-n',names[who],'addr','add','10.7.0.2/24','dev',dev)

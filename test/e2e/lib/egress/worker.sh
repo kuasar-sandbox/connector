@@ -103,6 +103,12 @@ ip -n ports link set hidden name sw-p1
 ip netns add guest
 "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=10.1.0.1 --to-netns=guest >/dev/null
 ip -n guest link show sw-p1 >/dev/null
+rc=0
+"${ctl[@]}" stop sw >/run/busy 2>&1 || rc=$?
+[[ $rc == 4 ]]
+grep -q 'Stop new admission' /run/busy
+ip -n guest link show sw-p1 >/dev/null
+echo 'busy Worker returns exit 4 without closing admission'
 ip -n ports link add sw-p1 type dummy
 reject_worker_change detach sw --port=1 --from-netns=guest
 ip -n ports link del sw-p1

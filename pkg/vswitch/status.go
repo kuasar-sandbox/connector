@@ -322,7 +322,9 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 // checkPortDevices checks port devices by ifindex from slot data.
 // Uses nsIfindexMap for existence/state checks and shared block filter for TC check.
 func (m *SwitchMetadata) checkPortDevices(portsToCheck []portCheck, nsIfindexMap map[int]netlink.Link) Condition {
-	if len(portsToCheck) == 0 {
+	// The shared classifier is installed before the first port. No ports
+	// means no per-device checks, but provisioning still needs the program.
+	if len(portsToCheck) == 0 && m.Shared == nil {
 		return Condition{Type: ConditionPortDevicesReady, Status: ConditionTrue, Message: "0 ports to check (all reserved)"}
 	}
 
