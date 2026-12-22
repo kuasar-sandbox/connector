@@ -189,7 +189,7 @@ ip netns del sw_ns
 | `--port-netns` | veth 模式 ✓ | 端口设备初始 netns;tap 模式或 `--reserved` 下可省 |
 | `--mode` | – | 自动 provision 的端口类型:`tap`(默认)或 `veth`;配合 `--reserved` 时仅作参数校验提示,不持久化 |
 | `--mgmt-extract` | – | 管理平面提取匹配 `<netns>:<dev>:<cidr1>,<cidr2>,...`,可重复(每 slot 最多 3 条路由);CIDR 不会被配置为接口地址;`<netns>` 留空(`:<dev>:<cidrs>`)则 mgmt veth peer 留在调用方/主机 netns |
-| `--mgmt-service` | – | 管理服务地址转换 `<VIP>:<vport>:<targetIP>:<targetPort>`,可重复;VIP 须落在某条 `--mgmt-extract` 路由内,`(targetIP,targetPort)` 须全局唯一,TCP/UDP 均转换([数据包流向](vswitch_zh.md#数据包流向));loopback target 需 mgmt 设备 `route_localnet=1` |
+| `--mgmt-service` | – | 管理服务地址转换 `<VIP>:<vport>:<targetIP>:<targetPort>`,可重复;VIP 须落在某条 `--mgmt-extract` 路由内,`(VIP,vport)` 和 `(targetIP,targetPort)` 两组键须分别全局唯一,TCP/UDP 均转换([数据包流向](vswitch_zh.md#数据包流向));loopback target 需 mgmt 设备 `route_localnet=1` |
 | `--transit-dev-mode` | – | 默认 `managed` 使用下述专用口规则。`shared` 要求主口保持 UP，地址、MTU 与生命周期见[借用 Linux 主口](vswitch_zh.md#借用-linux-主口)。 |
 | `--transit-dev` | – | 外部上行设备,start 时从调用 netns 移入 switch netns;必须处于 **DOWN**(防止接管在用网卡) |
 | `--transit-dev-addr` | – | `<ip>/<prefix>:<nexthop>` 或 `auto`(DHCP,[DHCP 网关推算](vswitch_zh.md#dhcp-网关推算)) |
@@ -551,7 +551,7 @@ connector-ctl tapfd get --new [<tap>]    # 不存在则创建;省略名时内核
 
 使用 `--config` 时,位置参数覆盖文件中的 switch_name,但普通 switch flags 并不会
 逐字段叠加覆盖该文件。`--mode` 仍控制 CLI 的自动 provision 类型;稍后的 Reserved
-slot 操作用 `provision --mode`。所有管理平面合计最多配置三条分流 CIDR。超过上限时，配置校验会在预置前报错。
+slot 操作用 `provision --mode`。所有管理平面合计最多配置三条 IPv4 分流路由。要匹配全部 IPv4 目的地址，请显式填写 `0.0.0.0/0`。预置也会核对已有交换机保存的路由，在发布槽位前拒绝 IPv6 或超出上限的配置。
 
 同时预置 TAP 和 veth 时，TAPFD 自动分配会跳过空闲 veth。显式指定 veth 端口会报错，端口仍保持空闲。
 

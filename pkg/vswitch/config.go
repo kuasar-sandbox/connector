@@ -60,6 +60,18 @@ func (m *MgmtExtract) IsCallerNetNS() bool {
 	return m.NetNS == ""
 }
 
+// Slot addresses and masks are both 32 bits. Never let an unrepresentable
+// route become the valid all-zero IPv4 default route during conversion.
+func validateMgmtRoute(route *net.IPNet) error {
+	if route == nil || route.IP.To4() == nil {
+		return fmt.Errorf("management extraction requires an IPv4 route")
+	}
+	if _, bits := route.Mask.Size(); bits != 32 {
+		return fmt.Errorf("management extraction requires an IPv4 CIDR mask")
+	}
+	return nil
+}
+
 // ParseMgmtExtract parses a management extraction string.
 // Format: <netns>:<dev>:<service-route1>,<service-route2>,...
 // `<netns>` may be empty to keep the mgmt veth peer in the caller netns.
@@ -93,12 +105,15 @@ func ParseMgmtExtract(s string) (*MgmtExtract, error) {
 			cidr = cidr2
 		} else {
 			ip := net.ParseIP(item)
-			if ip == nil {
+			if ip == nil || strings.Contains(item, ":") {
 				return nil, fmt.Errorf("invalid service route %q: not a valid IP", item)
 			}
 			cidr = &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}
 		}
 
+		if err := validateMgmtRoute(cidr); err != nil {
+			return nil, fmt.Errorf("invalid service route %q: %w", item, err)
+		}
 		me.ServiceRoutes = append(me.ServiceRoutes, cidr)
 	}
 
@@ -318,6 +333,11 @@ func (c *Config) validateBase() error {
 		if me == nil {
 			return fmt.Errorf("missing mgmt-extract entry")
 		}
+		for _, route := range me.ServiceRoutes {
+			if err := validateMgmtRoute(route); err != nil {
+				return err
+			}
+		}
 		routes += len(me.ServiceRoutes)
 	}
 	if routes > int(MaxMgmtCIDRPerSlot) {
@@ -387,12 +407,9 @@ func (c *Config) validateMgmtServices() error {
 		return fmt.Errorf("--mgmt-service requires at least one --mgmt-extract")
 	}
 
-	type targetKey struct {
-		ip   string
-		port uint16
+	if err := validateMgmtKeys(c.MgmtServices); err != nil {
+		return err
 	}
-	seen := make(map[targetKey]string)
-
 	for _, svc := range c.MgmtServices {
 		// VIP must fall within some mgmt-extract extraction CIDR.
 		inRange := false
@@ -411,13 +428,6 @@ func (c *Config) validateMgmtServices() error {
 			return fmt.Errorf("mgmt-service VIP %s is not within any --mgmt-extract route", svc.VIP)
 		}
 
-		// (targetIP, targetPort) must be unique across services.
-		k := targetKey{ip: svc.TargetIP.String(), port: svc.TargetPort}
-		if prev, ok := seen[k]; ok {
-			return fmt.Errorf("mgmt-service target %s:%d is used by both %q and %q (must be unique)",
-				svc.TargetIP, svc.TargetPort, prev, svc.String())
-		}
-		seen[k] = svc.String()
 	}
 	return nil
 }

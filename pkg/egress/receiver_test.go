@@ -104,6 +104,24 @@ func TestLocalReceiverSource(t *testing.T) {
 	}
 }
 
+func TestLocalReceiverAutoPeer(t *testing.T) {
+	sw := &vswitch.Config{NumPorts: 8, GenevePortBase: 50000, TransitAddrAuto: true}
+	r := LocalReceiver{Link: LinkConfig{Gateway: "rx", MTU: 9000}, Switch: sw}
+	bad := Attachment{Interface: "rx", Locator: "port", Peer: StringSet{"198.18.0.2"}, NextHop: "198.18.0.3"}
+	g := &Config{Interfaces: []Interface{{Name: "rx", Address: "198.18.0.1/24", MTU: 9000}}, Attachments: []Attachment{bad}}
+	if r.Validate(g) == nil {
+		t.Error("no lease can meet both peer and next hop")
+	}
+	for _, p := range []StringSet{nil, {"198.18.0.3"}, {"198.18.0.0/24"}} {
+		accepted := bad
+		accepted.Peer = p
+		g.Attachments = []Attachment{bad, accepted}
+		if err := r.Validate(g); err != nil {
+			t.Errorf("usable alternate %v: %v", p, err)
+		}
+	}
+}
+
 func TestLocalReceiverNextHop(t *testing.T) {
 	for _, tc := range []struct {
 		sender, reply string

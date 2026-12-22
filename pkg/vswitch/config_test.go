@@ -186,6 +186,30 @@ func validConfig() *Config {
 	}
 }
 
+func TestManagementIPv4Routes(t *testing.T) {
+	for _, input := range []string{"2001:db8::1", "2001:db8::/64", "192.0.2.1,2001:db8::/64", "::ffff:192.0.2.1/128"} {
+		if _, err := ParseMgmtExtract(":mg0:" + input); err == nil {
+			t.Errorf("accepted %s", input)
+		}
+	}
+	for _, route := range []*net.IPNet{nil, {IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(32, 32)}, {IP: net.IPv4(192, 0, 2, 1), Mask: net.CIDRMask(128, 128)}, {IP: net.IPv4zero, Mask: net.IPMask{255, 0, 255, 0}}} {
+		cfg := validConfig()
+		cfg.MgmtExtracts = []*MgmtExtract{{Dev: "mg0", ServiceRoutes: []*net.IPNet{route}}}
+		if cfg.Validate() == nil || cfg.ValidateReserved() == nil {
+			t.Errorf("accepted SDK route %v", route)
+		}
+	}
+	cfg := validConfig()
+	m, err := ParseMgmtExtract(":mg0:0.0.0.0/0,192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MgmtExtracts = []*MgmtExtract{m}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMgmtRouteCapacity(t *testing.T) {
 	for _, tc := range []struct {
 		extracts []string

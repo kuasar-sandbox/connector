@@ -284,7 +284,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 			}
 		}
 		if portCond.Status == ConditionTrue {
-			if err := meta.checkFreeWorkerPeers(switchNs, switchName, cfg, mmapSlots, portsToCheck, nsIfindexMap); err != nil {
+			if err := meta.checkFreeWorkerPeers(maps.Metadata, switchNs, switchName, cfg, mmapSlots, portsToCheck, nsIfindexMap); err != nil {
 				portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "PortPeerUnavailable", Message: err.Error()}
 			}
 		}

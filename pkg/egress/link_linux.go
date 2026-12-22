@@ -780,6 +780,32 @@ func checkLocalDeviceNames(c LinkConfig, sw *vswitch.Config, atOwner bool) error
 	return nil
 }
 
+// Start and repair can create the owner and gateway. All other required
+// namespaces must already be usable before either operation changes the pair.
+func checkExternalNamespaces(c LinkConfig, sw *vswitch.Config) error {
+	names := []string{c.SwitchNS}
+	if sw.DefaultMode != vswitch.PortKindTap {
+		names = append(names, sw.PortNetNS)
+	}
+	for _, me := range sw.MgmtExtracts {
+		names = append(names, me.NetNS)
+	}
+	for _, name := range names {
+		if name == "" || name == c.OwnerNS || name == c.GatewayNS {
+			continue
+		}
+		ns, err := linkNamespace(name)
+		if err == nil {
+			_, err = namespaceIdentity(ns)
+			ns.Close()
+		}
+		if err != nil {
+			return fmt.Errorf("required external network namespace %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func checkSwitchConfig(c LinkConfig, sw *vswitch.Config, atOwner bool) error {
 	if sw == nil || sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
 		return errors.New("switch config does not match managed link")
@@ -814,6 +840,9 @@ func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, e
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw, true); err != nil {
+		return nil, err
+	}
+	if err := checkExternalNamespaces(c, sw); err != nil {
 		return nil, err
 	}
 	lock, err := linkLock(c)
@@ -1129,6 +1158,9 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 		return nil, statusErr
 	}
 	if _, err = verifiedPair(s); err != nil {
+		return nil, err
+	}
+	if err := checkExternalNamespaces(c, sw); err != nil {
 		return nil, err
 	}
 	if _, err = vswitch.ReleasePorts(c.Switch, vswitch.ReleaseOptions{}); err != nil && !vswitch.IsNotExist(err) {

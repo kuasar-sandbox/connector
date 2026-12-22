@@ -176,7 +176,7 @@ Most query and one-shot commands emit JSON; `serve` stays resident and reports h
 | `--port-netns` | For veth provisioning | Initial location of veth peers. TAP does not need it. Reserved-only startup may omit it, but it must be supplied at start if later veth provisioning is planned. |
 | `--mode` | No | Automatic provision mode: `tap` (default) or `veth`. With `--reserved`, it validates the intended startup mode but does not persist a mode override for a future provision invocation. |
 | `--mgmt-extract` | No | Repeatable `<netns>:<dev>:<cidr1>,<cidr2>,...`, within the per-slot extraction limit ([Boundaries](vswitch.md#boundaries)). CIDRs do not configure interface addresses. Empty namespace (`:<dev>:<cidrs>`) leaves the management peer in the caller/host namespace. |
-| `--mgmt-service` | No | Repeatable `<VIP>:<vport>:<targetIP>:<targetPort>`. VIP must match extraction; target IP/port must be globally unique. Applies to TCP and UDP ([Packet paths](vswitch.md#packet-paths)). A loopback target needs `route_localnet=1` on the management device. |
+| `--mgmt-service` | No | Repeatable `<VIP>:<vport>:<targetIP>:<targetPort>`. The VIP must match an extraction route. Each VIP/port pair and each target IP/port pair must be unique. Applies to TCP and UDP ([Packet paths](vswitch.md#packet-paths)). A loopback target needs `route_localnet=1` on the management device. |
 | `--transit-dev-mode` | No | The rows below describe the `managed` default. For `shared` leave the uplink UP and follow [Borrowing a Linux uplink](vswitch.md#borrowing-a-linux-uplink). |
 | `--transit-dev` | No | Uplink moved from the start caller's namespace into the switch. It must be **DOWN** to avoid taking over an active interface. Stop moves it into the stop caller's namespace. |
 | `--transit-dev-addr` | No | `<ip>/<prefix>:<nexthop>` or `auto` for DHCP ([DHCP gateway inference](vswitch.md#dhcp-gateway-inference)). |
@@ -491,7 +491,7 @@ A TAP created by `--new` is **not persistent**: the handed-off descriptor keeps 
 | `mtu` | `--mtu`. |
 | `port_mac_addr` | `--port-mac-addr`. |
 
-With `--config`, the positional switch name overrides the file's name, but ordinary switch flags are not merged as field-by-field overrides. `--mode` still selects the CLI's auto-provision mode; use `provision --mode` for a later reserved-slot operation. The switch accepts up to three extraction CIDRs in total across all management planes. Validation rejects additional routes before provisioning.
+With `--config`, the positional switch name overrides the file's name, but ordinary switch flags are not merged as field-by-field overrides. `--mode` still selects the CLI's auto-provision mode; use `provision --mode` for a later reserved-slot operation. The switch accepts up to three IPv4 extraction routes in total across all management planes. Use `0.0.0.0/0` explicitly to match all IPv4 destinations. Provisioning also checks retained routes and rejects IPv6 or excess routes before publishing slots.
 
 When TAP and veth slots coexist, automatic TAPFD requests skip free veth slots. An explicit request for a veth still fails and leaves the slot free.
 

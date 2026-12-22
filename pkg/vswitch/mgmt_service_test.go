@@ -86,6 +86,27 @@ func TestValidateMgmtServicesOutOfRange(t *testing.T) {
 	}
 }
 
+func TestValidateMgmtServicesDuplicateFrontend(t *testing.T) {
+	cfg := baseConfigWithExtract(t)
+	a, _ := ParseMgmtService("169.254.169.254:80:192.0.2.1:8080")
+	b, _ := ParseMgmtService("169.254.169.254:80:192.0.2.2:8080")
+	cfg.MgmtServices = []*MgmtService{a, b}
+	if cfg.Validate() == nil || cfg.ValidateReserved() == nil {
+		t.Error("accepted duplicate frontend")
+	}
+	fwd, rev := newSvcRecorder(), newSvcRecorder()
+	if err := WriteMgmtServices(fwd, rev, cfg.MgmtServices); err == nil || len(fwd.entries) != 0 || len(rev.entries) != 0 {
+		t.Errorf("duplicate reached maps: %v, %d/%d", err, len(fwd.entries), len(rev.entries))
+	}
+	b.VPort++
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteMgmtServices(fwd, rev, cfg.MgmtServices); err != nil || len(fwd.entries) != 4 || len(rev.entries) != 4 {
+		t.Errorf("distinct frontends: %v", err)
+	}
+}
+
 func TestValidateMgmtServicesDuplicateTarget(t *testing.T) {
 	cfg := baseConfigWithExtract(t)
 	a, _ := ParseMgmtService("169.254.169.254:80:127.0.0.1:19254")
