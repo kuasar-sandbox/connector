@@ -546,6 +546,34 @@ func TestCheckBlockProgram(t *testing.T) {
 	}
 }
 
+func TestIngressProgramIdentity(t *testing.T) {
+	defer saveTCDeps()()
+	link := &netlink.Dummy{}
+	p := &netlink.BpfFilter{
+		FilterAttrs: netlink.FilterAttrs{Priority: TCFilterPriority, Protocol: unix.ETH_P_ALL},
+		Id:          17, DirectAction: true, Name: "SchedCLS(tc_ingress_mx)#12",
+	}
+	netlinkFilterList = func(got netlink.Link, parent uint32) ([]netlink.Filter, error) {
+		if got != link || parent != netlink.HANDLE_MIN_INGRESS {
+			t.Fatalf("wrong query: %v %v", got, parent)
+		}
+		return []netlink.Filter{p}, nil
+	}
+	check := func(id int, ok bool) {
+		t.Helper()
+		if err := CheckIngressProgram(link, id, "tc_ingress_mx"); (err == nil) != ok {
+			t.Fatalf("program %+v, expected %d: %v", p, id, err)
+		}
+	}
+	check(17, true)
+	check(0, true)
+	check(18, false)
+	p.Name = "SchedCLS(tc_ingress_nx)#12"
+	check(0, false)
+	p.DirectAction = false
+	check(17, false)
+}
+
 func TestHasBlockFilter(t *testing.T) {
 	defer saveTCDeps()()
 

@@ -6,11 +6,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -35,6 +38,12 @@ func testLink(t *testing.T, suffix string) LinkConfig {
 	})
 	return c
 }
+func testLocalSender(c LinkConfig) *vswitch.Config {
+	return &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit,
+		NumPorts: 128, MACAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DefaultMode: vswitch.PortKindTap,
+		FloatingIPBase: net.ParseIP("100.100.96.0"), TransitAddr: &net.IPNet{IP: net.ParseIP("198.18.0.2"), Mask: net.CIDRMask(24, 32)}, TransitNexthop: net.ParseIP("198.18.0.1"), TransitDevMTUAuto: true, GenevePortBase: 65408}
+}
+
 func borrowedNamespaces(t *testing.T, c LinkConfig) {
 	t.Helper()
 	for _, name := range []string{c.OwnerNS, c.GatewayNS} {
@@ -301,7 +310,7 @@ func TestLocalLinkInterruptedInstall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sw := &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit}
+			sw := testLocalSender(c)
 			if step == "renamed" || step == "renamed-legacy" {
 				rename := func(ns, old, next string) {
 					t.Helper()
@@ -482,7 +491,7 @@ func TestLocalLinkInstalledConflicts(t *testing.T) {
 				change(c.GatewayNS, c.Gateway, "foreign")
 			}
 			if step == "repair" {
-				_, err = RepairLink(c, &vswitch.Config{Name: c.Switch, SwitchNetNS: c.SwitchNS, TransitDev: c.Transit})
+				_, err = RepairLink(c, testLocalSender(c))
 			} else {
 				err = UninstallLink(c)
 			}
@@ -509,6 +518,200 @@ func TestLocalLinkInstalledConflicts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func bindLinkDirectory(t *testing.T, source, dir string) string {
+	t.Helper()
+	if err := unix.Mount(source, dir, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(dir, 0); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+func TestLocalLinkBindMounts(t *testing.T) {
+	c := testLink(t, "m")
+	root := t.TempDir()
+	left, right := bindLinkDirectory(t, root, t.TempDir()), bindLinkDirectory(t, root, t.TempDir())
+	for _, pair := range [][2]string{
+		{"pair", "pair/state.json"},
+		{"pair", "pair/lock/nested"},
+		{"pair/owner.lock/inner", "pair"},
+		{"pair/status.json", "pair"},
+	} {
+		c.StateDir, c.GatewayRuntimeDir = filepath.Join(left, pair[0]), filepath.Join(right, pair[1])
+		if _, err := PrepareLink(c); err == nil || !strings.Contains(err.Error(), "conflict") {
+			t.Fatalf("aliases %v: %v", pair, err)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+			t.Fatalf("refusal left files: %v, %v", entries, err)
+		}
+		for _, name := range []string{c.OwnerNS, c.GatewayNS} {
+			if _, err := os.Stat(filepath.Join("/run/netns", name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refusal left namespace %s: %v", name, err)
+			}
+		}
+	}
+	c.StateDir = filepath.Join(left, "pair")
+	c.GatewayRuntimeDir = filepath.Join(right, "pair/state.json-sibling")
+	for range 2 {
+		if st, err := PrepareLink(c); err != nil || !st.PairValid {
+			t.Fatalf("adjacent path: %+v %v", st, err)
+		}
+	}
+	if err := UninstallLink(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalLinkNestedBindMounts(t *testing.T) {
+	for _, suffix := range []string{"alias", "dir/alias"} {
+		t.Run(suffix, func(t *testing.T) {
+			c := testLink(t, "n")
+			root := filepath.Dir(c.StateDir)
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			alias := filepath.Join(root, suffix)
+			if err := os.MkdirAll(alias, 0700); err != nil {
+				t.Fatal(err)
+			}
+			bindLinkDirectory(t, root, alias)
+			for _, pair := range [][2]string{
+				{root, filepath.Join(alias, "state.json")},
+				{filepath.Join(alias, "owner.lock", "inner"), root},
+				{filepath.Join(root, "pair"), filepath.Join(alias, "pair", "lock")},
+			} {
+				c.StateDir, c.GatewayRuntimeDir = pair[0], pair[1]
+				if _, err := PrepareLink(c); err == nil || !strings.Contains(err.Error(), "conflict") {
+					t.Fatalf("nested alias %v: %v", pair, err)
+				}
+			}
+			for _, name := range []string{"owner.lock", "lock", "pair", "state.json"} {
+				if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected change at %s: %v", name, err)
+				}
+			}
+			c.StateDir, c.GatewayRuntimeDir = root, filepath.Join(alias, "state.json-other")
+			if st, err := PrepareLink(c); err != nil || !st.PairValid {
+				t.Fatalf("adjacent path: %+v %v", st, err)
+			}
+			if err := UninstallLink(c); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLocalLinkRetainedPortBase(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root and network namespaces")
+	}
+	// Construct the historical wire layout only on a private switch.
+	if os.Getenv("CONNECTOR_LEGACY_BASE_FIXTURE") != "1" {
+		cmd := exec.Command("unshare", "--net", "--mount", "--pid", "--fork", "--mount-proc", os.Args[0], "-test.run=^TestLocalLinkRetainedPortBase$", "-test.v", "-test.timeout=45s")
+		cmd.Env = append(os.Environ(), "CONNECTOR_LEGACY_BASE_FIXTURE=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated switch: %v\n%s", err, out)
+		}
+		return
+	}
+	if os.Getpid() != 1 {
+		t.Fatal("expected private PID namespace")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
+	must(unix.Mount("tmpfs", "/run", "tmpfs", 0, ""))
+	must(unix.Mount("bpf", "/sys/fs/bpf", "bpf", 0, ""))
+	c := testLink(t, "p")
+	c.OwnerNS = ""
+	var ns namespaceRecord
+	must(ensureNamespace(c.SwitchNS, &ns, nil))
+	_, err := PrepareLink(c)
+	must(err)
+	cfg := testLocalSender(c)
+	cfg.GenevePortBase = 0 // omitted in the switch file
+	must(cfg.ValidateReserved())
+	r := LocalReceiver{Link: c, Switch: cfg}
+	g := &Config{
+		RuntimeDir:  c.GatewayRuntimeDir,
+		Interfaces:  []Interface{{Name: c.Gateway, Address: "198.18.0.1/24", MTU: 9000}},
+		Attachments: []Attachment{{Interface: c.Gateway, Locator: "port", GenevePorts: portSet{{1, 127}}}},
+	}
+	if r.Validate(g) == nil || r.ValidateActive(g) == nil {
+		t.Fatal("fresh switch accepted historical ports")
+	}
+	_, err = vswitch.StartReserved(cfg)
+	must(err)
+	sw, err := vswitch.Open(c.Switch)
+	must(err)
+	// The same file implies the new default until the switch is retained
+	// with a historical base. Neither direction may use a union of ranges.
+	g.Attachments[0].GenevePorts = portSet{{50000, 50127}}
+	must(r.ValidateActive(g))
+	g.Attachments[0].GenevePorts = portSet{{1, 127}}
+	if r.ValidateActive(g) == nil {
+		t.Fatal("modern switch accepted historical ports")
+	}
+	wire := *sw.Config()
+	wire.GenevePortBase = 0
+	must(sw.Maps().Config.Update(uint32(0), &wire, ebpf.UpdateAny))
+	must(sw.Close())
+
+	must(r.ValidateActive(g))
+	g.Attachments[0].Peer = StringSet{"198.18.0.3"}
+	if r.ValidateActive(g) == nil {
+		t.Fatal("legacy port match bypassed source selection")
+	}
+	g.Attachments[0].Peer = nil
+	if cfg.GenevePortBase != vswitch.DefaultGenevePortBase || r.Validate(g) == nil {
+		t.Fatal("resolving retained ports changed the offline configuration")
+	}
+	explicit := testLocalSender(c)
+	explicit.GenevePortBase = vswitch.DefaultGenevePortBase
+	if err := (LocalReceiver{Link: c, Switch: explicit}).ValidateActive(g); !vswitch.IsConfigMismatch(err) {
+		t.Fatalf("explicit default must not match legacy zero: %v", err)
+	}
+	g.Attachments[0].GenevePorts = portSet{{50000, 50127}}
+	if r.ValidateActive(g) == nil {
+		t.Fatal("retained switch accepted fresh ports")
+	}
+	must(StopLocalSwitch(c))
+	must(UninstallLink(c))
+}
+
+func TestLocalLinkValidatesSwitchBeforeMutation(t *testing.T) {
+	c := testLink(t, "z")
+	for _, op := range []func(LinkConfig, *vswitch.Config) (*vswitch.StartOutput, error){StartLocalSwitch, RepairLink} {
+		for _, tc := range []struct {
+			edit  func(*vswitch.Config)
+			match string
+		}{
+			{func(s *vswitch.Config) { s.GenevePortBase++ }, "65535"},
+			{func(s *vswitch.Config) { s.DefaultMode = vswitch.PortKindVeth }, "port netns"},
+			{func(s *vswitch.Config) { s.TransitAddr = nil }, "transit_dev_addr"},
+		} {
+			sw := testLocalSender(c)
+			tc.edit(sw)
+			if _, err := op(c, sw); err == nil || !strings.Contains(err.Error(), tc.match) {
+				t.Fatalf("expected %s: %v", tc.match, err)
+			}
+			for _, path := range []string{c.StateDir, c.GatewayRuntimeDir, filepath.Join("/run/netns", c.OwnerNS), filepath.Join("/run/netns", c.GatewayNS)} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("resource %s left after rejection: %v", path, err)
+				}
+			}
+		}
 	}
 }
 
@@ -689,12 +892,16 @@ func prepareLegacyLink(t *testing.T, c LinkConfig) {
 }
 
 func TestLocalLinkLegacyOwnerLockDirectory(t *testing.T) {
-	for _, suffix := range []string{"", "inner", "alias"} {
+	for _, suffix := range []string{"", "inner", "alias", "bind"} {
 		t.Run("owner.lock/"+suffix, func(t *testing.T) {
 			c := testLink(t, "b")
 			borrowedNamespaces(t, c)
 			path := filepath.Join(c.GatewayRuntimeDir, "owner.lock")
 			c.StateDir = filepath.Join(path, suffix)
+			if suffix == "bind" {
+				alias := bindLinkDirectory(t, filepath.Dir(c.GatewayRuntimeDir), t.TempDir())
+				c.StateDir = filepath.Join(alias, "runtime", "owner.lock", "inner")
+			}
 			if suffix == "alias" {
 				root := filepath.Dir(c.GatewayRuntimeDir)
 				if err := os.Symlink(root, filepath.Join(root, "alias")); err != nil {

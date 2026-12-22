@@ -199,6 +199,25 @@ func TestTapFDPrepareMaximumGeneveOptionsFitsRequestLine(t *testing.T) {
 	}
 }
 
+func TestTapFDPrepareRequiresTapBeforePublish(t *testing.T) {
+	server, client := unixSocketPair(t)
+	defer client.Close()
+	fake := &fakeVSwitch{attachErr: vswitch.ErrTapRequired}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleTapFDConn(server, "sw0", fake, nil)
+	}()
+	if _, err := client.Write([]byte("TAPFD/1 PREPARE VSWITCH=sw0 INNER_IP=169.254.0.21\n")); err != nil {
+		t.Fatal(err)
+	}
+	resp := readAllString(t, client)
+	<-done
+	if !strings.Contains(resp, tapfd.ErrorCodePortInvalid) || !fake.attachOpts.RequireTap || fake.detachOpts.Port != 0 {
+		t.Fatalf("response %q, attach %+v, detach %+v", resp, fake.attachOpts, fake.detachOpts)
+	}
+}
+
 func TestTapFDServerPrepareRejectsNonTapAndRollsBack(t *testing.T) {
 	server, client := unixSocketPair(t)
 	defer client.Close()

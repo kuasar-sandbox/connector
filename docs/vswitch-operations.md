@@ -267,7 +267,7 @@ Allocate a port by CAS Free→IP; veth mode can also move the peer into a sandbo
 | `--transit-geneve-opt=CLASS:TYPE:DATA` | Repeatable outbound opaque option. Hex data length must be a multiple of four bytes; `CLASS:TYPE:` represents empty data ([GENEVE tunnels](vswitch.md#geneve-tunnels)). |
 | `--transit-mac-addr=MAC` | Inner Ethernet destination for Ether-over-GENEVE; default broadcast. |
 | `--skip-device` | Skip veth namespace movement and retain slot control updates. TAP attachment does not move a device, regardless of this flag. |
-| `--open-port` | TAP only: after allocation, send the queue through `TAPFD_SOCKET`. Transfer failure triggers a detach/rollback attempt; verify state before retry if cleanup also fails. |
+| `--open-port` | TAP only. A selected or automatically allocated veth is rejected before movement. TAP sends the queue through `TAPFD_SOCKET`. If both transfer and rollback fail, verify the reported slot before retrying. |
 | `--admin-down` | Allocate and prepare the attachment while leaving traffic disabled. After handoff and guest configuration, use `set-port-up` with all final network fields. Default false. |
 
 Example veth output, showing selected fields:
@@ -370,7 +370,7 @@ Selected output fields:
 
 Status reports Conditions including `Ready`, `PortDevicesReady`, `MgmtDevicesReady` and `TransitDeviceReady`. While ports remain Reserved, including after `start --reserved`, it can also report `PortReserved`.
 
-`PortReserved` is informational. The device checks skip Reserved slots, so even when all ports are Reserved, `Ready` and `PortDevicesReady` can be True. A shared switch still verifies the common ingress classifier before the first provision. Provision and gateway-bound attachments also require the private Transit receiver to be administratively UP. Inspect `ports_available`/`ports_reserved` or the selected slot before assuming attachment capacity; `status --ready` alone does not establish it. See [status implementation](../pkg/vswitch/status.go).
+`PortReserved` is informational. The device checks skip Reserved slots, so even when all ports are Reserved, `Ready` and `PortDevicesReady` can be True. A shared switch checks the common ingress classifier even before the first provision. `PortDevicesReady` checks the identity of the common block anchor. `MgmtDevicesReady` verifies both management endpoint identities, their UP flags, the ingress classifier and the floating address return routes. After bringing a management device back up, restore any missing direct routes with the original prefixes and metrics before provisioning. Provision and gateway-bound attachments also require the private Transit receiver to be administratively UP. Inspect `ports_available`/`ports_reserved` or the selected slot before assuming attachment capacity; `status --ready` alone does not establish it. See [status implementation](../pkg/vswitch/status.go).
 
 | Flag | Meaning |
 |---|---|

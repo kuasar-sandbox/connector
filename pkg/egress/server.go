@@ -160,13 +160,35 @@ func Serve(ctx context.Context, path string, log io.Writer) error {
 }
 
 // ServeWithSharedState pins shared interface ownership to a prepared deployment.
-func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state string) (result error) {
+func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state string) error {
+	return serve(ctx, path, log, state, nil)
+}
+
+// Serve runs a managed Gateway. Pin the sender at startup and check the
+// parsed candidate itself before reserving or replacing any resources.
+func (r LocalReceiver) Serve(ctx context.Context, path string, log io.Writer, state string) error {
+	return serve(ctx, path, log, state, &r)
+}
+
+func serve(ctx context.Context, path string, log io.Writer, state string, receiver *LocalReceiver) (result error) {
 	reloads := make(chan os.Signal, 1)
 	signal.Notify(reloads, syscall.SIGHUP)
 	defer signal.Stop(reloads)
-	c, err := LoadConfig(path)
+	load := func() (*Config, error) {
+		c, err := LoadConfig(path)
+		if err == nil && receiver != nil {
+			err = receiver.ValidateActive(c)
+		}
+		return c, err
+	}
+	c, err := load()
 	if err != nil {
 		return err
+	}
+	if state != "" {
+		if err := checkJournalPath(c, state); err != nil {
+			return err
+		}
 	}
 	dataplane, err := dataplaneExecutable(c.VPP)
 	if err != nil {
@@ -369,7 +391,7 @@ func ServeWithSharedState(ctx context.Context, path string, log io.Writer, state
 			stopped = true
 			return fmt.Errorf("native dataplane stopped: %v", err)
 		case <-reloads:
-			candidate, e := LoadConfig(path)
+			candidate, e := load()
 			// Compare the source configurations before materialization drops idle exits.
 			if e == nil && !slices.Equal(source.SharedInterfaces(), candidate.SharedInterfaces()) {
 				e = errors.New("changing shared interfaces requires restart")

@@ -1,0 +1,101 @@
+package egress
+
+import (
+	"fmt"
+	"net/netip"
+
+	"github.com/kuasar-sandbox/connector/pkg/vswitch"
+)
+
+// LocalReceiver ties a managed Gateway to the switch that sends to it.
+// Both configurations are loaded and validated before use. An independent
+// Gateway has no such constraint and can remove its last attachment.
+type LocalReceiver struct {
+	Link   LinkConfig
+	Switch *vswitch.Config
+}
+
+// ValidateActive also compares the candidate with retained switch pins.
+// Call Validate alone for offline checks and before initial preparation.
+func (r LocalReceiver) ValidateActive(gateway *Config) error {
+	// Check the requested link first, but match attachments only against
+	// the effective sender. An omitted base can reuse a historical zero
+	// even though a newly created switch would use the default port.
+	if err := checkSwitchConfig(r.Link, r.Switch); err != nil {
+		return err
+	}
+	active, err := r.Switch.WithRetainedTransit()
+	if err != nil {
+		return fmt.Errorf("local Egress cannot reuse switch, check its identity and drain before replacement: %w", err)
+	}
+	r.Switch = active
+	return r.Validate(gateway)
+}
+
+// Validate checks the actual candidate before preparation, startup or reload.
+// Partial coverage is intentional. Require one possible match, keeping the
+// source and port predicates of each attachment together.
+func (r LocalReceiver) Validate(gateway *Config) error {
+	link, sw := r.Link, r.Switch
+	if err := checkSwitchConfig(link, sw); err != nil {
+		return err
+	}
+	if gateway == nil || gateway.RuntimeDir != link.GatewayRuntimeDir {
+		return fmt.Errorf("local Egress runtime directory mismatch")
+	}
+	if sw.NumPorts == 0 {
+		return fmt.Errorf("local Egress requires a switch with ports")
+	}
+	for _, iface := range gateway.Interfaces {
+		if iface.Name != link.Gateway {
+			continue
+		}
+		if iface.Address == "" {
+			return fmt.Errorf("local Egress receiver %s must be dedicated", iface.Name)
+		}
+		if int(iface.MTU) != link.MTU {
+			return fmt.Errorf("local Egress receiver %s MTU %d differs from link MTU %d", iface.Name, iface.MTU, link.MTU)
+		}
+		local, err := netip.ParsePrefix(iface.Address)
+		if err != nil {
+			return fmt.Errorf("invalid local Egress receiver address: %w", err)
+		}
+		if sw.TransitAddr != nil && sw.TransitAddr.IP.String() == local.Addr().String() {
+			return fmt.Errorf("local Egress receiver and sender share address %s", local.Addr())
+		}
+		for _, a := range gateway.Attachments {
+			if a.Interface == iface.Name && a.acceptsSwitch(sw) {
+				return nil
+			}
+		}
+		return fmt.Errorf("local Egress receiver %s has no compatible attachment for the selected switch", iface.Name)
+	}
+	return fmt.Errorf("local Egress receiver %s missing from gateway interfaces", link.Gateway)
+}
+
+func (a Attachment) acceptsSwitch(sw *vswitch.Config) bool {
+	if a.Locator != sw.GeneveLocator.String() {
+		return false
+	}
+	if sw.TransitAddr != nil && !sw.TransitAddrAuto && !sourcesOverlap(a.Peer, []string{sw.TransitAddr.IP.String()}) {
+		return false
+	}
+	if sw.GeneveLocator == vswitch.GeneveLocatorTLV {
+		tlv := sw.GeneveTLVLocator
+		return tlv != nil && a.TLVClass == uint32(tlv.Class) && a.TLVType == uint32(tlv.Type)
+	}
+	// VNI and TLV use the standard port. A dedicated port locator with
+	// no explicit ranges accepts every non-zero destination port.
+	base := uint32(sw.GenevePortBase)
+	last := vswitch.GeneveWirePort(sw.GeneveLocator, base, sw.NumPorts-1)
+	if len(a.GenevePorts) == 0 {
+		return last != 0 // a historical one-slot switch may send only to port zero
+	}
+	first := vswitch.GeneveWirePort(sw.GeneveLocator, base, 0)
+	for _, p := range a.GenevePorts {
+		if p.first <= last && first <= p.last {
+			return true
+		}
+	}
+	return false
+}

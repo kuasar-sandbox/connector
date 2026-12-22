@@ -53,7 +53,7 @@ reject_worker_change() {
     local slots
     slots=$("${ctl[@]}" show slots sw)
     if "${ctl[@]}" "$@" >/run/err 2>&1; then return 1; fi
-    grep -E 'shared (port|peer|link)' /run/err >/dev/null
+    grep -E 'shared (port|peer|link|management)|Link not found|ingress program' /run/err >/dev/null
     [[ -e /sys/fs/bpf/sw/metadata ]]
     [[ $("${ctl[@]}" show slots sw) == "$slots" ]]
 }
@@ -101,6 +101,17 @@ reject_worker_change stop sw
 ip -n ports link set hidden name sw-p1
 "${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
 ip netns add guest
+# One free veth and three reserved slots exercise both selection paths.
+for port in 1 0; do
+    if TAPFD_SOCKET=/run/unused "${ctl[@]}" attach sw --port="$port" --generation=1 \
+        --inner-ip=10.1.0.1 --to-netns=guest --open-port >/run/reject 2>&1; then exit 1; fi
+    grep -q 'tap-mode slot required' /run/reject
+    ip -n ports link show sw-p1 >/dev/null
+    if ip -n guest link show sw-p1 2>/dev/null; then exit 1; fi
+    "${ctl[@]}" status sw --ready >/dev/null
+    "${ctl[@]}" status sw | python3 -c 'import json,sys; s=json.load(sys.stdin); assert (s["ports_available"],s["ports_reserved"]) == (1,3),s'
+done
+echo 'open-port rejects veth before movement and releases both claims'
 "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=10.1.0.1 --to-netns=guest >/dev/null
 ip -n guest link show sw-p1 >/dev/null
 rc=0
@@ -203,11 +214,76 @@ for target in plane ports; do
 done
 echo 'shared port and management peers accept identical namespace handles and aliases'
 
+check_management() {
+    "${ctl[@]}" status sw | python3 -c '
+import json,sys
+c={i["type"]:i["status"] for i in json.load(sys.stdin)["conditions"]}
+assert c["Ready"] == c["MgmtDevicesReady"] == sys.argv[1], c' "$1"
+}
+# A valid classifier alone cannot establish ownership of its block anchor.
+for management in no yes; do
+    opts=()
+    if [[ $management == yes ]]; then opts+=(--mgmt-extract=:mgmt0:169.254.169.254/32); fi
+    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap "${opts[@]}" >/dev/null
+    mac=$(ip -n plane -j link show sw-dummy | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["address"])')
+    ip -n plane link set sw-dummy address 02:00:11:22:33:44
+    "${ctl[@]}" status sw | python3 -c '
+import json,sys
+c={i["type"]:i["status"] for i in json.load(sys.stdin)["conditions"]}
+assert c["Ready"] == c["PortDevicesReady"] == "False" and c.get("MgmtDevicesReady","True")=="True",c'
+    reject_worker_change provision sw --mode=tap --port=1
+    ip -n plane link set sw-dummy address "$mac"
+    "${ctl[@]}" status sw --ready >/dev/null
+    "${ctl[@]}" stop sw
+    baseline
+done
+echo 'anchor drift belongs to port readiness with or without management'
+
 # Management exists before Provision has filled any Slot.
 for round in first restart; do
-    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
+    "${ctl[@]}" start "${base[@]}" --reserved --mode=tap --port-netns=ports --mgmt-extract=:mgmt0:169.254.169.254/32 >/dev/null
     ip -n plane link show sw-m0 >/dev/null
     ip route show dev mgmt0 | grep 100.100.96
+    check_management True
+    for ns_dev in "-n plane link set sw-m0" "link set mgmt0"; do
+        read -ra change <<< "$ns_dev"
+        ip "${change[@]}" down
+        check_management False
+        reject_worker_change provision sw --mode=tap --port=1
+        ip "${change[@]}" up
+        if [[ $ns_dev == "link set mgmt0" ]]; then
+            # A DOWN can already have removed the route. Force absence
+            # on kernels which retained it, then verify both decisions.
+            ip route del 100.100.96.0/19 dev mgmt0 metric 100 2>/dev/null || true
+            check_management False
+            reject_worker_change provision sw --mode=tap --port=1
+            ip route replace 100.100.96.0/19 dev mgmt0 metric 100
+        fi
+        check_management True
+    done
+    if [[ $round == first ]]; then
+        "${ctl[@]}" provision sw --mode=veth --port=1 >/dev/null
+        ip netns add guest
+        "${ctl[@]}" attach sw --port=1 --generation=1 --inner-ip=169.254.1.1 --to-netns=guest >/dev/null
+        ip addr add 169.254.169.254/32 dev mgmt0
+        ip -n guest link set sw-p1 up
+        ip -n guest address add 169.254.1.1/32 dev sw-p1
+        ip -n guest route add default dev sw-p1
+        ip netns exec guest ping -c 2 -W 2 169.254.169.254
+        "${ctl[@]}" detach sw --port=1 --from-netns=guest
+        ip netns del guest
+        "${ctl[@]}" reserve sw --port=1 >/dev/null
+        echo 'management replies return through the restored floating route'
+        ip -n plane link del sw-m0
+    else
+        "${ctl[@]}" provision sw --mode=tap --port=1 >/dev/null
+        check_management True
+        tc -n plane filter del dev sw-m0 ingress
+        check_management False
+        tc -n plane filter add dev sw-m0 ingress pref 1 protocol all matchall action pass
+    fi
+    check_management False
+    reject_worker_change provision sw --mode=tap --port=2
     "${ctl[@]}" stop sw
     if ip -n plane link show sw-m0 2>/dev/null || ip link show mgmt0 2>/dev/null; then exit 1; fi
     if ip route show | grep -q 'dev mgmt0'; then exit 1; fi

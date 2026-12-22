@@ -81,9 +81,47 @@ func (c *LinkConfig) Validate() error {
 	return nil
 }
 
-func containsPath(parent, path string) bool {
-	rel, err := filepath.Rel(parent, path)
-	return err == nil && filepath.IsLocal(rel)
+// PlannedChild returns the first component below root, "." for root itself,
+// or "" for a path outside it. Both absolute paths may have missing tails.
+// Callers validate directory permissions and symlinks separately. Compare
+// existing ancestors by identity because EvalSymlinks cannot see bind mounts.
+func PlannedChild(root, path string) (string, error) {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return "", errors.New("expected absolute paths")
+	}
+	root, path = filepath.Clean(root), filepath.Clean(path)
+	// Even a lexical descendant can cross a bind mount back to root.
+	// Start from the leaf and prefer the closest matching directory.
+	base := root
+	info, err := os.Stat(base)
+	for errors.Is(err, os.ErrNotExist) && base != "/" {
+		base = filepath.Dir(base)
+		info, err = os.Stat(base)
+	}
+	if err != nil {
+		return "", err
+	}
+	for dir := path; ; dir = filepath.Dir(dir) {
+		cur, err := os.Stat(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", err
+		}
+		if err == nil && os.SameFile(info, cur) {
+			tail, err := filepath.Rel(dir, path)
+			if err != nil {
+				return "", err
+			}
+			rel, err := filepath.Rel(root, filepath.Join(base, tail))
+			if err != nil || !filepath.IsLocal(rel) {
+				return "", err
+			}
+			first, _, _ := strings.Cut(rel, "/")
+			return first, nil
+		}
+		if dir == "/" {
+			return "", nil
+		}
+	}
 }
 
 // Resolve the existing parent even when the last several components
@@ -123,6 +161,9 @@ func plannedDirectory(path string) (string, error) {
 	}
 }
 
+// These names are written or locked by the Gateway supervisor.
+var gatewayRuntimeFiles = []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}
+
 // ValidateForPrepare rejects conflicts before creating a directory or a
 // namespace. Keep reading older records for check, stop and uninstall.
 func (c *LinkConfig) ValidateForPrepare() error {
@@ -142,21 +183,24 @@ func (c *LinkConfig) ValidateForPrepare() error {
 		files      []string
 	}{
 		{state, runtimeDir, []string{"lock", "state.json"}},
-		{runtimeDir, state, []string{"owner.lock", "pid", "status.json", "startup.conf", "shared.json"}},
+		{runtimeDir, state, gatewayRuntimeFiles},
 	} {
-		for _, ns := range []string{c.OwnerNS, c.GatewayNS, c.SwitchNS} {
-			if ns == "" {
-				continue
+		for _, root := range []string{"/run/netns", "/var/run/netns"} {
+			name, err := PlannedChild(root, set.dir)
+			if err != nil {
+				return err
 			}
-			for _, root := range []string{"/run/netns", "/var/run/netns"} {
-				if set.dir == root || containsPath(filepath.Join(root, ns), set.dir) {
-					return fmt.Errorf("local link directory %s conflicts with namespace %s", set.dir, ns)
-				}
+			if name != "" && (name == "." || name == c.OwnerNS || name == c.GatewayNS || name == c.SwitchNS) {
+				return fmt.Errorf("local link directory %s conflicts with namespace %s", set.dir, name)
 			}
+		}
+		first, err := PlannedChild(set.dir, set.other)
+		if err != nil {
+			return err
 		}
 		for _, name := range set.files {
 			path := filepath.Join(set.dir, name)
-			if containsPath(path, set.other) {
+			if first == name {
 				return fmt.Errorf("local link directory %s conflicts with file %s", set.other, path)
 			}
 			info, err := os.Lstat(path)
@@ -632,13 +676,33 @@ func CheckLink(c LinkConfig) (LinkStatus, error) {
 	return inspectLink(s)
 }
 func checkSwitchConfig(c LinkConfig, sw *vswitch.Config) error {
-	if sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
+	if sw == nil || sw.TransitDevMode == "shared" || sw.Name != c.Switch || sw.SwitchNetNS != c.SwitchNS || sw.TransitDev != c.Transit {
 		return errors.New("switch config does not match managed link")
 	}
-	return nil
+	if sw.TransitAddr == nil && !sw.TransitAddrAuto {
+		return errors.New("managed local link requires transit_dev_addr or explicit auto")
+	}
+	if sw.TransitAddr != nil {
+		if sw.TransitAddrAuto {
+			return errors.New("managed local link requires exactly one transit address mode")
+		}
+		if _, err := ipv4(sw.TransitAddr.IP.String()); err != nil {
+			return fmt.Errorf("invalid transit_dev_addr: %w", err)
+		}
+		if _, err := ipv4(sw.TransitNexthop.String()); err != nil || sw.TransitNexthop.Equal(sw.TransitAddr.IP) {
+			return fmt.Errorf("invalid managed transit next hop %s", sw.TransitNexthop)
+		}
+	}
+	return sw.ValidateTransitLimit(c.MTU)
 }
 func StartLocalSwitch(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
 	if err := c.ValidateForPrepare(); err != nil {
+		return nil, err
+	}
+	if sw == nil {
+		return nil, errors.New("missing switch config")
+	}
+	if err := sw.Validate(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {
@@ -733,7 +797,11 @@ func stoppedGateway(c LinkConfig) (*os.File, error) {
 			return nil, e
 		}
 		gateway, e := plannedDirectory(c.GatewayRuntimeDir)
-		if e != nil || !containsPath(filepath.Join(gateway, "owner.lock"), state) {
+		if e != nil {
+			return nil, e
+		}
+		child, e := PlannedChild(filepath.Join(gateway, "owner.lock"), state)
+		if e != nil || child == "" {
 			return nil, errors.New("ambiguous legacy owner.lock directory")
 		}
 		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
@@ -904,6 +972,12 @@ func removePair(s *linkState) error {
 // gate: it refuses allocated ports and reserves free ports before teardown.
 func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) {
 	if err := c.ValidateForPrepare(); err != nil {
+		return nil, err
+	}
+	if sw == nil {
+		return nil, errors.New("missing switch config")
+	}
+	if err := sw.Validate(); err != nil {
 		return nil, err
 	}
 	if err := checkSwitchConfig(c, sw); err != nil {

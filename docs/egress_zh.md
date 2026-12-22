@@ -30,7 +30,8 @@ Egress 是通过文件配置的 IPv4 Geneve 转发网关，提供有序 ACL、TC
 2. 启动前修改整套配置，校验策略并准备自有 pair：
 
    ```bash
-   /opt/connector/bin/connector-ctl egress validate --config /etc/connector-egress/egress-local.yaml
+   /opt/connector/bin/connector-ctl egress validate --config /etc/connector-egress/egress-local.yaml \
+     --local-link /etc/connector-egress/link.json --switch-config /etc/connector-egress/switch.json
    /opt/connector/bin/connector-ctl egress link prepare --config /etc/connector-egress/link.json
    ip netns add switch
    ip netns add ports
@@ -227,7 +228,11 @@ connector-ctl egress status --runtime-dir /var/lib/connector-egress/egress-local
 
 ### 接线与修复
 
-链路的 `state_dir` 与网关的 `gateway_runtime_dir` 不能占用对方的文件路径。例如，运行目录内名为 `owner.lock` 的目录会阻止网关加锁。准备阶段先解析已有父目录及 /var/run 等别名，再双向检查。两个目录均须为服务用户拥有的私有目录，并避开本次使用的命名空间文件。保存配置时保留原路径写法。旧版若已将链路状态放在 `owner.lock` 目录中，应先停服，按原配置卸载。卸载会锁定并保留该目录。再次启动前应选用无冲突的路径。
+本地成对部署可给 `egress validate` 和 `egress serve` 同时传入 `--local-link` 和 `--switch-config`。本地链路须显式设置 `transit_dev_addr`，可用静态 IPv4 或 `auto`。收发两端不能同址。启动和重载会核对保留的交换机及其实际来源。进入网关网络命名空间时用 `nsenter --net=/run/netns/egress-local` 保留原交换机的 bpffs 挂载。若更改发送端地址或封装参数，先排空并重建交换机。`link start` 和 `link repair` 会先校验端口范围、设备模式和命名空间。交换机端 MTU 不能超过链路上限，网关端 MTU 必须等于上限。至少一条接入规则须能接收某个槽位发出的封装，同时匹配定位方式、端口和已知源地址。允许仅覆盖部分槽位。修改发送端配置后需重启服务。未传这两个参数的独立网关仍可清空接入规则，通用服务模板默认按独立方式运行。
+
+使用端口定位时，若省略 `geneve_port_base`，离线校验与新建交换机采用 50000。启动和重载已有交换机时按保留的实际基数检查。历史基数为 0 时，接收规则可覆盖槽位 1 及以上，槽位 0 对应的 UDP 端口 0 无法被接收。显式填写 50000 则必须与保留值一致。
+
+链路的 `state_dir` 与网关的 `gateway_runtime_dir` 不能占用对方的文件路径。例如，运行目录内名为 `owner.lock` 的目录会阻止网关加锁。准备阶段按已有父目录的设备号和 inode 识别软链接和绑定挂载别名，再双向检查。两个目录均须为服务用户拥有的私有目录，并避开本次使用的命名空间文件。保存配置时保留原路径写法。旧版若已将链路状态放在 `owner.lock` 目录中，应先停服，按原配置卸载。卸载会锁定并保留该目录。再次启动前应选用无冲突的路径。
 
 `egress link check --config link.json` 报告 pair 归属、位置和既有 vSwitch 状态。运行时检查覆盖网关进程、配置、部署拥有的接线和接口状态。Geneve 双向转发及 Pool 回程通过受控端到端测试验收。本部署能力不包含外部网络或目标探测、探测目标配置，也不以外部可达性作为启动门槛。
 
@@ -252,6 +257,8 @@ connector-ctl egress shared cleanup --state "$state"
 ```
 
 准备阶段记录网络命名空间、接口名、ifindex、MAC 和 IPv4 前缀。每次启动服务均先核对身份，再回收旧绑定并挂载程序。清理核对记录中的程序 ID、TC 优先级和设备身份，无需旧配置和运行目录。清理后保留原上联身份供重启核对，整个代际完成回收后才能移除记录。若设备身份变化或创建中断导致设备对身份未记录完整，保留现场，人工核实原设备，不按名称删除。
+
+保留记录须使用独立文件，例如 `record.json`。不要占用网关的 `owner.lock`、`status.json`、`pid`、`startup.conf`、`shared.json` 及其下级路径。绑定挂载或软链接指向同一位置时也会拒绝。
 
 省略 `--shared-state` 时使用运行目录内的记录。若借用的网络命名空间在服务退出后仍然存在，请保留该运行目录。
 

@@ -194,9 +194,8 @@ func checkSharedTransit(meta *SwitchMetadata, cfg *SwitchConfig, slots *MmappedS
 	return nil
 }
 
-// checkConditions performs all health checks in the switch namespace.
-// All netlink operations are done inside a single netnsDoFn call: one LinkList
-// builds nsIfindexMap, then all check functions use it — avoiding per-port netlink queries.
+// checkConditions batches per-slot link queries in the switch namespace.
+// Shared management peers also require their own namespace handles.
 func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata, switchNs *netns.NetNS, maps *Maps, mmapSlots *MmappedSlots) ([]Condition, error) {
 	var portCond, mgmtCond, transitCond Condition
 	var nsIfindexMap map[int]netlink.Link
@@ -205,7 +204,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	// Provisioning order: create device → CAS(Reserved→Free).
 	// By reading slots first, a non-Reserved slot guarantees its device already exists.
 	portsToCheck, mgmtIfindexes, transitIfindexes := buildPortsToCheck(cfg.N_ports, mmapSlots)
-	hasMgmt := len(mgmtIfindexes) > 0
+	hasMgmt := len(mgmtIfindexes) > 0 || (meta.Shared != nil && meta.MgmtCount() != 0)
 	if meta.Shared != nil {
 		transitIfindexes[meta.Shared.Private.Index] = struct{}{}
 	}
@@ -259,6 +258,18 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	}
 
 	if meta.Shared != nil {
+		// Start creates these links before any slot is provisioned. Resolve
+		// unnamed peers in the owner namespace, outside the switch callback.
+		if portCond.Status == ConditionTrue {
+			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, true, 0, 1); err != nil {
+				portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "SharedAnchorUnavailable", Message: err.Error()}
+			}
+		}
+		if hasMgmt && mgmtCond.Status == ConditionTrue {
+			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, true, 1, meta.MgmtCount()+1); err != nil {
+				mgmtCond = Condition{Type: ConditionMgmtDevicesReady, Status: ConditionFalse, Reason: "SharedManagementUnavailable", Message: err.Error()}
+			}
+		}
 		if portCond.Status == ConditionTrue {
 			for _, p := range portsToCheck {
 				slot := mmapSlots.GetSlot(p.slotID)

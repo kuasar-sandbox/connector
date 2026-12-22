@@ -9,12 +9,43 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
+
+func TestLocalLinkSharedJournalPaths(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := bindLinkDirectory(t, root, t.TempDir())
+	c := &Config{RuntimeDir: root}
+	for _, dir := range []string{root, alias} {
+		for _, name := range []string{"owner.lock", "status.json", "shared.json", "pid", "startup.conf", "status.json/inner"} {
+			path := filepath.Join(dir, name)
+			for _, op := range []func(*Config, string) error{PrepareShared, CheckShared} {
+				if err := op(c, path); err == nil || !strings.Contains(err.Error(), "conflicts") {
+					t.Fatalf("accepted or checked too late %s: %v", path, err)
+				}
+			}
+		}
+		if err := checkJournalPath(c, filepath.Join(dir, "status.json-sibling")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("validation created resources: %v %v", entries, err)
+	}
+	future := filepath.Join(root, "future")
+	c.RuntimeDir = filepath.Join(future, "runtime")
+	if err := PrepareShared(c, future); err == nil || !strings.Contains(err.Error(), "conflicts") {
+		t.Fatalf("journal blocks runtime: %v", err)
+	}
+}
 
 func TestLocalLinkSharedGatewayRecovery(t *testing.T) {
 	c := testLink(t, "jr")

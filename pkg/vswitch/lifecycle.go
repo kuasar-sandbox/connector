@@ -16,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
+	"golang.org/x/sys/unix"
 )
 
 const defaultPortMTU = 1500
@@ -78,6 +79,29 @@ func resolveTransitMTU(cfg *Config, portMTU int) error {
 	if transitMTU < requiredMTU {
 		return fmt.Errorf("transit device %s MTU %d is too small: requires at least %d (port MTU %d + %s overhead %d + fixed options overhead %d)",
 			cfg.TransitDev, transitMTU, requiredMTU, portMTU, overheadName, baseOverhead, optionsOverhead)
+	}
+	return nil
+}
+
+// ValidateTransitLimit checks a managed pair before the device exists.
+// Resolve on a copy so auto still adapts at activation. A zero configured
+// port MTU uses the same default as a reserved switch without devices.
+func (cfg Config) ValidateTransitLimit(limit int) error {
+	port := cfg.MTU
+	if port == 0 {
+		port = defaultPortMTU
+	}
+	if !cfg.TransitDevMTUAuto && cfg.TransitDevMTU == 0 {
+		cfg.TransitDevMTU = limit // the pair starts at its ceiling
+	}
+	if cfg.TransitDevMTU < 0 || limit <= 0 {
+		return fmt.Errorf("invalid transit MTU %d or link MTU %d", cfg.TransitDevMTU, limit)
+	}
+	if err := resolveTransitMTU(&cfg, port); err != nil {
+		return err
+	}
+	if cfg.TransitDevMTU > limit {
+		return fmt.Errorf("transit MTU %d exceeds link MTU %d", cfg.TransitDevMTU, limit)
 	}
 	return nil
 }
@@ -196,6 +220,8 @@ func initBPFSlotsReserved(mmapSlots *MmappedSlots, numPorts uint32) error {
 	return nil
 }
 
+func managementRouteMetric(plane int) int { return 100 + plane }
+
 // floatingReturnNets returns the network block(s) covering the complete
 // FloatingIP attachment identity window. Low 12 bits are the slot id and the
 // configured high bits are generation. An unaligned base spans at most two
@@ -229,7 +255,7 @@ func createMgmtPlanes(cfg *Config, switchNs *netns.NetNS, objects *bpf.Objects, 
 
 	for i, me := range cfg.MgmtExtracts {
 		mgmtName := cfg.MgmtDeviceName(i)
-		metric := 100 + i // per-plane metric to avoid route conflicts
+		metric := managementRouteMetric(i)
 
 		// Get management namespace. Empty me.NetNS means "caller netns" — used when
 		// the mgmt service runs directly on the host (no dedicated netns).
@@ -658,6 +684,13 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 			cs.cleanup(cfg, switchNs, objects)
 			return nil, fmt.Errorf("record port ingress: %w", err)
 		}
+		if meta.MgmtCount() > 0 {
+			meta.IngressMX, err = sharedProgramID(objects.Programs.IngressMX)
+			if err != nil {
+				cs.cleanup(cfg, switchNs, objects)
+				return nil, fmt.Errorf("record management ingress: %w", err)
+			}
+		}
 		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
 			err = SaveMetadata(objects.Maps.Metadata, meta)
 		}
@@ -821,6 +854,52 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 		out.TransitType = "none"
 	}
 	return out, nil
+}
+
+// WithRetainedTransit resolves a managed sender against its pinned switch.
+// During first deployment the Gateway starts before any pins exist. On a
+// restart the Gateway must accept the active wire format and actual address.
+func (cfg Config) WithRetainedTransit() (*Config, error) {
+	sw, err := Open(cfg.Name)
+	if IsNotExist(err) {
+		// ip netns exec may have hidden bpffs under a new sysfs.
+		// Only an observable pin directory can establish first startup.
+		var fs unix.Statfs_t
+		if err := unix.Statfs(bpf.BPFPath, &fs); err != nil {
+			return nil, err
+		}
+		if fs.Type != unix.BPF_FS_MAGIC {
+			return nil, fmt.Errorf("managed Gateway cannot see the switch bpffs at %s", bpf.BPFPath)
+		}
+		return &cfg, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer sw.Close()
+	meta := sw.Metadata()
+	if err := validateConfigMatch(&cfg, sw.Config(), meta); err != nil {
+		return nil, err
+	}
+	if meta.Shared != nil || cfg.TransitDev == "" {
+		return nil, fmt.Errorf("expected a managed transit on %s", cfg.Name)
+	}
+	ip, addr, err := net.ParseCIDR(meta.TransitDevAddrStr())
+	if err != nil {
+		return nil, fmt.Errorf("retained transit address: %w", err)
+	}
+	addr.IP = ip
+	hop := net.ParseIP(meta.TransitDevNexthopStr())
+	if !cfg.TransitAddrAuto && (cfg.TransitAddr == nil || cfg.TransitAddr.String() != addr.String() || !cfg.TransitNexthop.Equal(hop)) {
+		return nil, fmt.Errorf("retained transit address or next hop changed on %s: %w", cfg.Name, ErrConfigMismatch)
+	}
+	// For explicit auto the current DHCP lease is now known. The Gateway
+	// must match it even though offline validation cannot select a peer.
+	cfg.TransitAddr, cfg.TransitAddrAuto, cfg.TransitNexthop = addr, false, hop
+	if cfg.GeneveLocator == GeneveLocatorPort {
+		cfg.GenevePortBase = uint16(sw.Config().GenevePortBase)
+	}
+	return &cfg, nil
 }
 
 // validateConfigMatch checks that critical config fields match between requested and existing.

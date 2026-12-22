@@ -284,7 +284,7 @@ unpin maps,把 transit 移入 **stop 调用方的 namespace**。若要还给原 
 | `--transit-geneve-opt=CLASS:TYPE:DATA` | 单向出站 opaque GENEVE option,可重复;十六进制 data 长度须为 4 字节整数倍,空 data 写作 `CLASS:TYPE:`([GENEVE 隧道](vswitch_zh.md#geneve-隧道)) |
 | `--transit-mac-addr=MAC` | Ether-over-GENEVE 内层目标 MAC(省略则广播) |
 | `--skip-device` | 跳过 veth namespace 移动,仍进行 slot/map 控制更新;TAP attachment 无论是否指定此参数都不移动设备 |
-| `--open-port` | tap 模式:分配后经 TAPFD_SOCKET 递交 fd;失败时尝试 detach/回滚,清理也失败时须先核对状态再重试 |
+| `--open-port` | 仅适用于 TAP。指定和自动选择的 veth 均在移动前拒绝。TAP 经 `TAPFD_SOCKET` 递交 fd，若递交和回滚都失败，先核对报错与槽位状态再重试。 |
 | `--admin-down` | 分配并准备 attachment，但暂不启用流量。完成 FD 交付与 guest 配置后，使用 `set-port-up` 提交全部最终网络字段。默认 false。 |
 
 `attach` 输出示例(veth 模式,展示选定字段):
@@ -400,7 +400,7 @@ TAPFD_SOCKET=fd=3 connector-ctl vswitch open-port sw0 --port=3      # 继承 fd 
 `start --reserved` 之后)还会出现 `PortReserved`。
 
 `PortReserved` 是信息项。设备检查跳过 Reserved slot,所以即使全部端口仍 Reserved,
-`Ready` 与 `PortDevicesReady` 也可能为 True。共享交换机在首次预置前仍检查公共入口程序。预置和指定网关的挂接还要求私有 Transit 接收端的管理状态为 UP。判断可分配容量须检查
+`Ready` 与 `PortDevicesReady` 也可能为 True。共享交换机在首次预置前仍检查公共入口程序。`PortDevicesReady` 检查公共锚点身份。`MgmtDevicesReady` 检查管理链路两端身份和 UP 状态、管理入口程序及浮动地址回程路由。管理设备重新 UP 后若路由已丢失，按原前缀和 metric 恢复直连路由再预置。预置和指定网关的挂接还要求私有 Transit 接收端的管理状态为 UP。判断可分配容量须检查
 `ports_available`/`ports_reserved` 或目标 slot;不能只凭 `status --ready`。
 见 [status 实现](../pkg/vswitch/status.go)。
 
