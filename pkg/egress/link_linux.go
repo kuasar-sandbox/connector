@@ -789,54 +789,6 @@ func checkLocalDeviceNames(c LinkConfig, sw *vswitch.Config, atOwner bool) error
 	return nil
 }
 
-// Only endpoints that the subsequent locked release can prove belong
-// to the old switch may occupy names in the replacement plan.
-func checkRepairManagement(c LinkConfig, cfg *vswitch.Config, old *vswitch.SwitchMetadata, missing map[string]uint64) error {
-	target := func(ns string) string {
-		if ns == "" {
-			return c.OwnerNS
-		}
-		return ns
-	}
-	type endpoint struct{ ns, name string }
-	owned := map[endpoint]int{}
-	if old != nil {
-		for i, me := range old.MgmtExtracts {
-			swID, peerID := 0, 0
-			if i+1 < len(old.WorkerLinks) {
-				stamp := old.WorkerLinks[i+1]
-				if stamp.RetiredNamespace != 0 {
-					continue
-				}
-				swID, peerID = stamp.Index, stamp.Peer
-			} else if old.ManagedStarting {
-				continue
-			}
-			owned[endpoint{c.SwitchNS, cfg.MgmtDeviceName(i)}] = swID
-			owned[endpoint{target(me.NetNS), me.Dev}] = peerID
-		}
-	}
-	for i, me := range cfg.MgmtExtracts {
-		for _, ep := range []endpoint{{c.SwitchNS, cfg.MgmtDeviceName(i)}, {target(me.NetNS), me.Dev}} {
-			if missing[ep.ns] != 0 {
-				continue
-			}
-			link, err := findLink(ep.ns, ep.name)
-			if err != nil {
-				return fmt.Errorf("inspect management target %s/%s: %w", ep.ns, ep.name, err)
-			}
-			if link == nil {
-				continue
-			}
-			id, ok := owned[ep]
-			if !ok || link.Type() != "veth" || id != 0 && link.Attrs().Index != id {
-				return fmt.Errorf("management target %s/%s is occupied", ep.ns, ep.name)
-			}
-		}
-	}
-	return nil
-}
-
 // Start and repair can create the owner and gateway. All other required
 // namespaces must already be usable before either operation changes the pair.
 func checkExternalNamespaces(c LinkConfig, sw *vswitch.Config) error {
@@ -1212,9 +1164,8 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 			missing[entry.name] = entry.record.Inode
 		}
 	}
-	var old *vswitch.SwitchMetadata
 	if running, openErr := vswitch.Open(c.Switch); openErr == nil {
-		old = running.Metadata()
+		old := running.Metadata()
 		_, statusErr := running.Status()
 		running.Close()
 		if statusErr != nil {
@@ -1232,16 +1183,13 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 	if err := checkExternalNamespaces(c, sw); err != nil {
 		return nil, err
 	}
-	if err := checkRepairManagement(c, sw, old, missing); err != nil {
-		return nil, err
-	}
 	drain := func() error {
 		if missing[c.OwnerNS] == 0 {
 			if err := verifyNamespace("", s.Owner); err != nil {
 				return err
 			}
 		}
-		_, err := vswitch.ReleasePortsForRepair(c.Switch, c.OwnerNS, missing)
+		_, err := vswitch.ReleasePortsForReplacement(sw, c.OwnerNS, missing)
 		if vswitch.IsNotExist(err) {
 			return nil
 		}

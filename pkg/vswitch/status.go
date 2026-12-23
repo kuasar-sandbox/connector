@@ -31,10 +31,9 @@ func (s *switchContext) Status() (*StatusOutput, error) {
 	if err != nil {
 		return nil, err
 	}
-	used := s.mmapSlots.CountAllocatedSlots()
-	reserved := s.mmapSlots.CountReservedSlots()
-	free := s.mmapSlots.CountFreeSlots()
+	used, reserved, free := s.mmapSlots.CountSlots()
 	if meta.ManagedStarting || meta.Shared != nil && meta.Shared.Activating {
+		reserved += free
 		free = 0
 	}
 
@@ -217,10 +216,8 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	checkAddress := meta.Shared == nil && !meta.ManagedStarting && meta.TransitDev != "" && meta.TransitDevAddr != ""
 	hasTransit := len(transitIfindexes) > 0 || checkAddress
 
-	var reservedCount uint32
-	if mmapSlots != nil {
-		reservedCount = mmapSlots.CountReservedSlots()
-	}
+	// Use the same scan as the readiness checks.
+	reservedCount := cfg.N_ports - uint32(len(portsToCheck))
 
 	if err := netnsDoFn(switchNs, func() error {
 		// One LinkList for all checks

@@ -194,7 +194,7 @@ Most query and one-shot commands emit JSON; `serve` stays resident and reports h
 
 | Flag | Meaning |
 |---|---|
-| `--watch-interval` | Health-check interval, default 30s. |
+| `--watch-interval` | Positive health-check interval, default 30s. |
 | `--tapfd-listen` | Persistent switch/TAPFD Unix socket. Accepts `TAPFD/1 INFO`, `PREPARE`, `OPEN`, `SET_PORT_UP`, `RELEASE`; OPEN returns `TAPFD/1 OK`, metadata and SCM_RIGHTS. See [Persistent provider socket (normative)](tapfd.md#persistent-provider-socket-normative). |
 
 Example `start` output (illustrative configured values, not output from a command run in this document):
@@ -339,6 +339,8 @@ Create devices for Reserved slots and expose them to Attach. Free/Allocated slot
 | `--port=N` | Repair only this slot; mutually exclusive with `--count`. |
 | `--count=N` | Limit devices created in this invocation; zero means all. Mutually exclusive with `--port`. |
 | `--mode=tap\|veth` | Device kind, default TAP. For a Reserved slot changing kind, create the new device, commit the new ifindex, then remove the old device. |
+
+For veth repair use `connector-ctl vswitch provision sw0 --port=42 --mode=veth`. The default mode is always TAP. If an interrupted change leaves an older, unmarked switch with ambiguous device ownership, the port stays Reserved. Drain the switch and rebuild it before retrying.
 
 ### `connector-ctl vswitch open-port`
 

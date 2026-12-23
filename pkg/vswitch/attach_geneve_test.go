@@ -234,7 +234,7 @@ func TestAttachDeviceMoveFailureRollsBackWithoutReserved(t *testing.T) {
 	validateAttachMTUFn = func(*switchContext, uint32, PortKind, int) error { return nil }
 	netnsGetByName = func(string) (*netns.NetNS, error) { return &netns.NetNS{}, nil }
 	wantInnerIP := bpf.IPToUint32(net.ParseIP("10.0.0.1"))
-	netnsMoveDevice = func(string, *netns.NetNS, *netns.NetNS) error {
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error {
 		if got := slots.GetInnerIP(0); got != wantInnerIP || got == InnerIPReserved {
 			t.Fatalf("inner IP during device move = %#x, want allocated %#x", got, wantInnerIP)
 		}
@@ -773,19 +773,24 @@ func TestAutoMovePreservesLookupFailures(t *testing.T) {
 	netnsGetByName = func(string) (*netns.NetNS, error) { return &netns.NetNS{}, nil }
 	opts := AttachOptions{InnerIP: net.ParseIP("10.0.0.1"), ToNetNS: "sandbox"}
 	for _, tc := range []struct {
-		move, lookup, want error
-		moves, lookups     int
+		lookup, move, want error
+		attempts           int
 	}{
-		{syscall.EPERM, syscall.ENODEV, syscall.EPERM, 1, 0},
-		{syscall.ENODEV, nil, syscall.ENODEV, 1, 1},
-		{syscall.ENODEV, syscall.EIO, syscall.EIO, 1, 1},
-		{syscall.ENODEV, syscall.ENODEV, syscall.ENODEV, 2, 2},
+		{syscall.EPERM, nil, syscall.EPERM, 1},
+		{nil, syscall.ENODEV, syscall.ENODEV, 1},
+		{syscall.EIO, nil, syscall.EIO, 1},
+		{syscall.ENODEV, nil, syscall.ENODEV, 2},
 	} {
-		moves, lookups := 0, 0
-		netnsMoveDevice = func(string, *netns.NetNS, *netns.NetNS) error { moves++; return tc.move }
-		netnsGetLinkInNs = func(*netns.NetNS, string) (connectornetlink.Link, error) { lookups++; return nil, tc.lookup }
-		if _, err := sw.Attach(opts); !errors.Is(err, tc.want) || moves != tc.moves || lookups != tc.lookups || slots.CountFreeSlots() != 2 {
-			t.Errorf("move=%v lookup=%v: err=%v moves=%d lookups=%d free=%d", tc.move, tc.lookup, err, moves, lookups, slots.CountFreeSlots())
+		attempts := 0
+		netnsGetLinkInNs = func(*netns.NetNS, string) (connectornetlink.Link, error) { attempts++; return nil, tc.lookup }
+		movePortFn = func(s *switchContext, id uint32, _, source, _ *netns.NetNS, _, auto bool) error {
+			if _, err := lookupPortPeer(source, PortDeviceName(s.name, id), auto); err != nil {
+				return err
+			}
+			return tc.move
+		}
+		if _, err := sw.Attach(opts); !errors.Is(err, tc.want) || attempts != tc.attempts || slots.CountFreeSlots() != 2 {
+			t.Errorf("move=%v lookup=%v: err=%v attempts=%d free=%d", tc.move, tc.lookup, err, attempts, slots.CountFreeSlots())
 		}
 	}
 }

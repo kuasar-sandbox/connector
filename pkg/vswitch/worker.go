@@ -746,26 +746,87 @@ func (m *SwitchMetadata) portNamespaceInode(metadata BPFMap) (uint64, error) {
 	return current.PortNamespace, nil
 }
 
-func (s *switchContext) checkPortMove(id uint32, ports, source *netns.NetNS, returning bool) error {
-	if s.meta == nil || s.meta.Shared == nil {
-		return nil
-	}
-	expected, err := s.meta.portNamespaceInode(s.maps.Metadata)
-	if err != nil {
-		return err
-	}
-	inode, err := namespaceInode(ports)
-	if err != nil || expected != inode {
-		return fmt.Errorf("shared port namespace changed")
+// A successful provision only proves the peer at that instant. Check the
+// actual endpoints again at handoff, then move by the verified source
+// index. A name lookup after this check could select a replacement.
+func (s *switchContext) movePort(id uint32, ports, source, target *netns.NetNS, returning, automatic bool) error {
+	name := PortDeviceName(s.name, id)
+	if s.meta.Shared != nil {
+		expected, err := s.meta.portNamespaceInode(s.maps.Metadata)
+		if err != nil {
+			return err
+		}
+		inode, err := namespaceInode(ports)
+		if err != nil || expected != inode {
+			return fmt.Errorf("shared port namespace changed")
+		}
 	}
 	ns, err := netnsGetByName(s.meta.SwitchNetNS)
 	if err != nil {
 		return err
 	}
 	defer ns.Close()
-	link, err := sharedEndpoint(s, ns, id, returning)
+	var link nl.Link
+	if s.meta.Shared != nil {
+		link, err = sharedEndpoint(s, ns, id, returning)
+	} else {
+		link, err = s.managedEndpoint(ns, id, returning)
+	}
 	if err != nil {
 		return err
 	}
-	return checkWorkerPeer(ns, link, source, PortDeviceName(s.name, id), GetPortMAC(s.cfg.SwitchMac[:], s.cfg.PortMac[:], id), false)
+	peer, err := lookupPortPeer(source, name, automatic && s.meta.Shared == nil)
+	if err != nil {
+		return err
+	}
+	peerNS, err := workerPeerNSID(ns, source)
+	if err != nil {
+		return err
+	}
+	if err := matchWorkerPeer(link, peer, name, GetPortMAC(s.cfg.SwitchMac[:], s.cfg.PortMac[:], id), peerNS, false); err != nil {
+		return err
+	}
+	if target == nil {
+		return nil
+	}
+	return source.Do(func() error { return nl.LinkSetNsFd(peer, int(target.Handle())) })
+}
+
+// Only skip an absent source. A missing switch end or a failure at
+// the destination is not a reason to try another slot.
+func lookupPortPeer(source *netns.NetNS, name string, skipAbsent bool) (nl.Link, error) {
+	peer, err := netnsGetLinkInNs(source, name)
+	if err == nil {
+		return peer, nil
+	}
+	if skipAbsent && netlink.IsLinkNotExist(err) {
+		return nil, fmt.Errorf("%w: %w", errPeerAway, err)
+	}
+	return nil, fmt.Errorf("inspect source %s: %w", name, err)
+}
+
+func (s *switchContext) managedEndpoint(ns *netns.NetNS, id uint32, returning bool) (nl.Link, error) {
+	slot := s.mmapSlots.GetSlot(id)
+	idx := atomic.LoadUint32(&slot.Ifindex)
+	if returning {
+		if _, err := reverseSlot(s.maps.IfindexToSlot, idx, id); err != nil {
+			return nil, err
+		}
+	} else if err := requireReverseSlot(s.maps.IfindexToSlot, idx, id); err != nil {
+		return nil, err
+	}
+	link, err := netnsGetLinkInNs(ns, PeerDeviceName(s.name, id))
+	if err != nil {
+		return nil, err
+	}
+	a := link.Attrs()
+	if SlotPortKind(slot) != PortKindVeth || uint32(a.Index) != idx || link.Type() != "veth" || a.Group != PortLinkGroup || a.ParentIndex == 0 {
+		return nil, fmt.Errorf("managed port %d changed", id+1)
+	}
+	if s.meta.ManagedPorts {
+		if err := checkWorkerPort(s.name, s.meta, s.cfg, id, PortKindVeth, link); err != nil {
+			return nil, err
+		}
+	}
+	return link, nil
 }

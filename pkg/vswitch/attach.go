@@ -223,22 +223,7 @@ func (s *switchContext) attachClaimed(opts AttachOptions, slotID, innerIP uint32
 		}
 		defer toNs.Close()
 
-		if err := s.checkPortMove(slotID, portNs, portNs, false); err != nil {
-			rollbackClaim()
-			return nil, err
-		}
-		if err := netnsMoveDevice(portName, portNs, toNs); err != nil {
-			// Forced reservation can leave a managed peer inside a guest.
-			// Only an automatic move can try another port, and only when
-			// the source really is absent. Preserve target and lookup errors.
-			if opts.Port == 0 && s.meta.Shared == nil && netlink.IsLinkNotExist(err) {
-				_, lookupErr := netnsGetLinkInNs(portNs, portName)
-				if netlink.IsLinkNotExist(lookupErr) {
-					err = fmt.Errorf("%w: %w", errPeerAway, err)
-				} else if lookupErr != nil {
-					err = errors.Join(err, fmt.Errorf("inspect source %s: %w", portName, lookupErr))
-				}
-			}
+		if err := movePortFn(s, slotID, portNs, portNs, toNs, false, opts.Port == 0); err != nil {
 			rollbackClaim()
 			return nil, fmt.Errorf("failed to move %s to %s: %w", portName, opts.ToNetNS, err)
 		}
@@ -491,10 +476,13 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 		_, alreadyInPortNs := netnsGetLinkInNs(portNs, portName)
 
 		if alreadyInPortNs == nil {
-			if err := s.checkPortMove(slotID, portNs, portNs, returning); err != nil {
+			if err := movePortFn(s, slotID, portNs, portNs, nil, returning, false); err != nil {
 				return err
 			}
 		} else {
+			if !netlink.IsLinkNotExist(alreadyInPortNs) {
+				return fmt.Errorf("inspect destination %s: %w", portName, alreadyInPortNs)
+			}
 			// Device not in port namespace, need to move it
 			if opts.FromNetNS == "" {
 				return fmt.Errorf("port device %s not found in %s (use --from-netns if the device was moved): %w", portName, portNsName, alreadyInPortNs)
@@ -506,10 +494,7 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 			}
 			defer fromNs.Close()
 
-			if err := s.checkPortMove(slotID, portNs, fromNs, returning); err != nil {
-				return err
-			}
-			if err := netnsMoveDevice(portName, fromNs, portNs); err != nil {
+			if err := movePortFn(s, slotID, portNs, fromNs, portNs, returning, false); err != nil {
 				return fmt.Errorf("failed to move %s back to %s: %w", portName, portNsName, err)
 			}
 		}

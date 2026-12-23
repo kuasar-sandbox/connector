@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
@@ -1267,5 +1268,48 @@ func TestManagedTransitAddressLookup(t *testing.T) {
 	}
 	if c := checkManagedTransit(meta, map[int]struct{}{9: {}}, links); c.Reason != "TransitIdentityMismatch" || reads != 1 {
 		t.Fatal(c)
+	}
+}
+
+func TestStatusCapacityDuringAllocation(t *testing.T) {
+	sw := newProvisionTestSwitch("sw", []uint32{InnerIPFree})
+	defer sw.mmapSlots.Close()
+	sw.meta.SwitchNetNS = ""
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				sw.mmapSlots.TryAllocate(0, 0x0a000001)
+				sw.mmapSlots.TryRelease(0, 0x0a000001)
+			}
+		}
+	})
+	defer func() { close(stop); wg.Wait() }()
+	for range 50000 {
+		status, err := sw.Status()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.PortsReserved != 0 || status.PortsAvailable+status.PortsUsed != 1 {
+			t.Fatalf("inconsistent capacity: used=%d available=%d reserved=%d", status.PortsUsed, status.PortsAvailable, status.PortsReserved)
+		}
+	}
+}
+
+func TestStatusCapacityWhileStarting(t *testing.T) {
+	sw := newProvisionTestSwitch("sw", []uint32{InnerIPFree, InnerIPReserved, 0x0a000001})
+	defer sw.mmapSlots.Close()
+	sw.meta.SwitchNetNS = ""
+	sw.meta.ManagedStarting = true
+	status, err := sw.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.PortsUsed != 1 || status.PortsAvailable != 0 || status.PortsReserved != 2 {
+		t.Fatalf("starting capacity: %+v", status)
 	}
 }

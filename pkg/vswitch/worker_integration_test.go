@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -50,6 +51,7 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 	for _, name := range []string{"plane", "ports", "guest"} {
 		run("ip", "netns", "add", name)
 	}
+	testManagedModeRetry(t)
 	run("ip", "link", "add", "pub0", "type", "veth", "peer", "name", "ext0")
 	for _, name := range []string{"ext0", "pub0"} {
 		run("ip", "link", "set", name, "mtu", "1700", "up")
@@ -384,16 +386,16 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		must(err)
 		run("ip", "-n", "guest", "link", "show", "sw-p1")
 		must(sw.Detach(ret))
-		move := netnsMoveDevice
-		netnsMoveDevice = func(dev string, from, to *netns.NetNS) error {
-			if err := move(dev, from, to); err != nil {
+		move := movePortFn
+		movePortFn = func(s *switchContext, id uint32, ports, from, to *netns.NetNS, returning, automatic bool) error {
+			if err := move(s, id, ports, from, to, returning, automatic); err != nil {
 				return err
 			}
 			_, err := sw.Reserve(ReserveOptions{Port: 1, Force: true})
 			return err
 		}
 		_, err = sw.Attach(attach)
-		netnsMoveDevice = move
+		movePortFn = move
 		if err == nil || !strings.Contains(err.Error(), "taken over") {
 			t.Fatalf("takeover: %v", err)
 		}
@@ -421,4 +423,78 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		ready(true)
 		must(Stop(cfg.Name, StopOptions{}))
 	}
+}
+
+// Use real managed ports in the worker fixture's private namespaces.
+// Leave both links alive, then replay each persistent slot write boundary.
+func testManagedModeRetry(t *testing.T) {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &Config{Name: "retry", SwitchNetNS: "plane", PortNetNS: "ports", NumPorts: 1,
+		MACAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}, FloatingIPBase: net.ParseIP("100.100.96.0"), DefaultMode: PortKindTap}
+	_, err := StartReserved(cfg)
+	must(err)
+	sw, err := Open(cfg.Name)
+	must(err)
+	defer sw.Close()
+	ports := sw.MmapSlots()
+	index := sw.Maps().IfindexToSlot
+	provision := func(mode PortKind) error {
+		_, err := ProvisionPorts(cfg.Name, ProvisionOptions{Mode: mode, Port: 1})
+		return err
+	}
+	must(provision(PortKindTap))
+	for _, cut := range []string{"before index", "before mode", "before reverse", "before delete"} {
+		for _, to := range []PortKind{PortKindVeth, PortKindTap} {
+			_, err = sw.Reserve(ReserveOptions{Port: 1})
+			must(err)
+			old := *ports.GetSlot(0)
+			del := netlinkDelLinkByIndex
+			var attempted int
+			netlinkDelLinkByIndex = func(i int) error { attempted = i; return syscall.EBUSY }
+			err = provision(to)
+			netlinkDelLinkByIndex = del
+			slot := ports.GetSlot(0)
+			next := slot.Ifindex
+			if !errors.Is(err, syscall.EBUSY) || uint32(attempted) != old.Ifindex || ports.GetInnerIP(0) != InnerIPReserved || next == old.Ifindex || SlotPortKind(slot) != to {
+				t.Fatalf("%s to %s: unsafe publication or cleanup: %d -> %d, delete %d, err %v", cut, to, old.Ifindex, next, attempted, err)
+			}
+			if cut != "before delete" {
+				must(index.Delete(next))
+			}
+			switch cut {
+			case "before index":
+				slot.Ifindex, slot.Mode = old.Ifindex, old.Mode
+			case "before mode":
+				slot.Mode = old.Mode
+			}
+			must(provision(to))
+			if slot.Ifindex != next || SlotPortKind(slot) != to || ports.GetInnerIP(0) != InnerIPFree {
+				t.Fatalf("%s to %s: retry did not publish original target %d", cut, to, next)
+			}
+			must(requireReverseSlot(index, next, 0))
+			var id uint32
+			if err := index.Lookup(old.Ifindex, &id); !errors.Is(err, ebpf.ErrKeyNotExist) {
+				t.Fatalf("stale mapping: %v", err)
+			}
+			ns, err := netnsGetByName("plane")
+			must(err)
+			_, err = netns.GetLinkInNs(ns, workerPortName(cfg.Name, 0, SlotPortKind(&old)))
+			ns.Close()
+			if !netlink.IsLinkNotExist(err) {
+				t.Fatalf("%s to %s: old device: %v", cut, to, err)
+			}
+			status, err := Status(cfg.Name)
+			must(err)
+			if !status.IsReady() || status.PortsAvailable != 1 {
+				t.Fatalf("%s to %s: %+v", cut, to, status)
+			}
+		}
+	}
+	must(Stop(cfg.Name, StopOptions{}))
 }

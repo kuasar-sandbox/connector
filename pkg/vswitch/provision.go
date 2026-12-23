@@ -130,6 +130,32 @@ func verifyManagedReuse(sw Interface, ns, portNS *netns.NetNS, id uint32, kind P
 	return nil
 }
 
+// An unmarked legacy switch has no independent proof for a second
+// endpoint after a crash. Never reconstruct its old index from a slot
+// which may already point at the new device.
+func checkLegacyTransition(sw Interface, ns, ports *netns.NetNS, id uint32, next PortKind) (bool, error) {
+	slot := sw.MmapSlots().GetSlot(id)
+	other := PortKindTap
+	if next == PortKindTap {
+		other = PortKindVeth
+	}
+	name := workerPortName(sw.Name(), id, other)
+	old, err := netnsGetLinkInNs(ns, name)
+	if netlink.IsLinkNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if SlotPortKind(slot) != other || old.Attrs().Index != int(slot.Ifindex) {
+		return false, fmt.Errorf("cannot verify legacy port %s after interrupted mode change, drain and rebuild the switch", name)
+	}
+	if err := verifyManagedReuse(sw, ns, ports, id, other, int(slot.Ifindex), old); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // provisionVethSlot creates (or reuses) a veth pair for a single slot in the
 // switch namespace and attaches the shared TC ingress block. Returns the switch-
 // side peer ifindex. Reuse verifies both endpoints.
@@ -566,6 +592,17 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 					stale, staleMode, isModeSwitch = d.index, d.kind, true
 				}
 			}
+		} else if oldIfindex != 0 {
+			if isModeSwitch && existingMode == PortKindVeth {
+				if err := openPortNetns(); err != nil {
+					return nil, err
+				}
+			}
+			var err error
+			isModeSwitch, err = checkLegacyTransition(sw, switchNs, portNs, slotID, opts.Mode)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// Create (or reuse, if idempotent) the device for the requested mode.
@@ -590,6 +627,9 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			return nil, fmt.Errorf("slot %d: %w", slotID, err)
 		}
 
+		if w == nil && oldIfindex != 0 && uint32(newIfindex) == oldIfindex && existingMode != opts.Mode {
+			return nil, fmt.Errorf("ambiguous legacy port %d mode, drain and rebuild the switch", slotID+1)
+		}
 		if b := meta.Shared; b != nil {
 			if err := w.recheck(slotID, opts.Mode, newIfindex); err != nil {
 				return nil, err
@@ -636,20 +676,24 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			}
 		}
 
-		// Step 4: Marked ports stay Reserved until any previous device
-		// has been verified and removed. A retry can rediscover both kinds.
+		// Step 4: never publish the replacement with an unconfirmed
+		// cleanup. Marked devices can be rediscovered on retry.
 		if isModeSwitch {
+			if stale == uint32(newIfindex) {
+				return nil, fmt.Errorf("slot %d: stale and replacement indexes coincide", slotID)
+			}
 			if w != nil {
 				if err := w.recheck(slotID, staleMode, int(stale)); err != nil {
 					return nil, err
 				}
 			}
 			if err := deleteOldSlotDeviceByIfindex(sw, switchNs, slotID, stale); err != nil {
-				if w != nil {
+				return nil, err
+			}
+			if w != nil {
+				if err := w.ensurePortUp(slotID, opts.Mode, newIfindex); err != nil {
 					return nil, err
 				}
-				fmt.Fprintf(os.Stderr, "[warn] slot %d: stale %s device cleanup failed (orphan ifindex=%d): %v\n",
-					slotID, existingMode, oldIfindex, err)
 			}
 		}
 
@@ -682,25 +726,15 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		}
 	}
 
-	// Take one post-provisioning snapshot while holding the control lock.
-	available, reserved := 0, 0
-	for i := uint32(0); i < cfg.N_ports; i++ {
-		switch mmapSlots.GetInnerIP(i) {
-		case InnerIPFree:
-			available++
-		case InnerIPReserved:
-			reserved++
-		}
-	}
+	used, reserved, available := mmapSlots.CountSlots()
 	if start != nil {
-		start.PortsAvailable, start.PortsReserved = uint32(available), uint32(reserved)
-		start.PortsUsed = cfg.N_ports - uint32(available+reserved)
+		start.PortsUsed, start.PortsReserved, start.PortsAvailable = used, reserved, available
 	}
 
 	return &ProvisionOutput{
 		Provisioned: provisioned,
 		Total:       int(cfg.N_ports),
-		Available:   available,
+		Available:   int(available),
 	}, nil
 }
 

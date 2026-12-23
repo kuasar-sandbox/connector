@@ -80,11 +80,14 @@ func init() {
 	serveCmd.Flags().IntVar(&startMTU, "mtu", 0, "Requested MTU for management setup and transit budgeting; not applied to TAP/veth ports by two-phase provisioning")
 	serveCmd.Flags().StringVar(&startPortMACAddr, "port-mac-addr", "fixed", "Port MAC address mode: 'fixed' (default), 'per-port', or specific MAC address")
 	serveCmd.Flags().StringVar(&startMode, "mode", "tap", `Port kind for auto-provision: "tap" (default) or "veth". With veth, --port-netns is required.`)
-	serveCmd.Flags().DurationVar(&serveWatchInterval, "watch-interval", 30*time.Second, "Health check interval")
+	serveCmd.Flags().DurationVar(&serveWatchInterval, "watch-interval", 30*time.Second, "Health check interval (must be positive)")
 	serveCmd.Flags().StringVar(&serveTapFDListen, "tapfd-listen", "", "Unix socket path for persistent TAPFD/1 INFO/PREPARE/OPEN/SET_PORT_UP/RELEASE requests")
 }
 
 func runServe(cmd *cobra.Command, args []string) error {
+	if serveWatchInterval <= 0 {
+		return fmt.Errorf("--watch-interval must be positive")
+	}
 	cfg, err := buildConfig(args)
 	if err != nil {
 		return err

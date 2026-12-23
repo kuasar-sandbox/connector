@@ -853,9 +853,7 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 			return nil, err
 		}
 	}
-	used := uint32(len(sw.Ports(true)))
-	reserved := sw.MmapSlots().CountReservedSlots()
-	free := sw.MmapSlots().CountFreeSlots()
+	used, reserved, free := sw.MmapSlots().CountSlots()
 
 	out := &StartOutput{
 		Switch:         switchName,

@@ -1453,6 +1453,13 @@ func TestLocalLinkManagedActivation(t *testing.T) {
 	if _, err := vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap}); err == nil {
 		t.Fatal("provisioned pending switch")
 	}
+	// Both endpoints exist but the management stamp was not yet written.
+	setPending(true)
+	_, err = RepairLink(c, cfg)
+	must(err)
+	ready(true)
+	_, err = vswitch.ReleasePorts(c.Switch, vswitch.ReleaseOptions{})
+	must(err)
 	dummy(t, c.SwitchNS, cfg.MgmtDeviceName(0), true)
 	setPending(true) // interrupted after creating the anchor
 	ready(false)
@@ -1652,6 +1659,25 @@ func TestLocalLinkManagedReservedVeth(t *testing.T) {
 		t.Fatal("explicit move silently used a different port")
 	}
 	opts.Port = 0
+	// The original peer is still in the guest. A same-name device
+	// appearing after provision must never be handed to another guest.
+	guest := c.Switch + "-guest"
+	must(ensureNamespace(guest, &namespaceRecord{}, nil))
+	defer netns.DeleteNamed(guest)
+	dummy(t, c.GatewayNS, name, false)
+	foreign, err := findLink(c.GatewayNS, name)
+	must(err)
+	conflict := opts
+	conflict.ToNetNS = guest
+	if _, err = sw.Attach(conflict); err == nil || sw.MmapSlots().CountFreeSlots() != 2 {
+		t.Fatalf("attached a replacement or leaked the claim: %v", err)
+	}
+	unchanged, err := findLink(c.GatewayNS, name)
+	must(err)
+	if unchanged == nil || foreign == nil || unchanged.Attrs().Index != foreign.Attrs().Index {
+		t.Fatal("foreign device moved")
+	}
+	dummy(t, c.GatewayNS, name, true)
 	for range 3 {
 		got, err := sw.Attach(opts)
 		must(err)
@@ -2005,6 +2031,31 @@ func TestLocalLinkManagedRepairCollision(t *testing.T) {
 	must(err)
 	pair, err := findLink(c.GatewayNS, c.Gateway)
 	must(err)
+	for _, tc := range []struct {
+		mode    vswitch.PortKind
+		ns, dev string
+	}{
+		{vswitch.PortKindTap, c.SwitchNS, cfg.TapDeviceName(2)},
+		{vswitch.PortKindVeth, c.SwitchNS, cfg.PeerDeviceName(2)},
+		{vswitch.PortKindVeth, c.GatewayNS, cfg.PortDeviceName(2)},
+	} {
+		next := *cfg
+		next.NumPorts, next.DefaultMode, next.PortNetNS = 3, tc.mode, c.GatewayNS
+		dummy(t, tc.ns, tc.dev, false)
+		foreign, err := findLink(tc.ns, tc.dev)
+		must(err)
+		if _, err = RepairLink(c, &next); err == nil || !strings.Contains(err.Error(), tc.dev) {
+			t.Fatalf("repair did not diagnose %s: %v", tc.dev, err)
+		}
+		unchanged, err := findLink(tc.ns, tc.dev)
+		must(err)
+		gateway, err := findLink(c.GatewayNS, c.Gateway)
+		must(err)
+		if foreign == nil || unchanged == nil || unchanged.Attrs().Index != foreign.Attrs().Index || gateway == nil || gateway.Attrs().Index != pair.Attrs().Index || freeTaps(t, c) != before {
+			t.Fatalf("collision on %s disrupted old deployment", tc.dev)
+		}
+		dummy(t, tc.ns, tc.dev, true)
+	}
 	replacement, err := vswitch.ParseMgmtExtract(":mg1:169.254.169.254")
 	must(err)
 	cfg.MgmtExtracts = []*vswitch.MgmtExtract{replacement}

@@ -469,7 +469,12 @@ func TestProvisionReverseIndexRetry(t *testing.T) {
 		}
 		return int(idx), nil
 	}
-	netnsGetLinkInNs = func(*netns.NetNS, string) (nl.Link, error) { return tap, nil }
+	netnsGetLinkInNs = func(_ *netns.NetNS, name string) (nl.Link, error) {
+		if tap == nil || tap.Name != name {
+			return nil, syscall.ENODEV
+		}
+		return tap, nil
+	}
 	upCalls := 0
 	netlinkSetPortUp = func(l netlink.Link) error {
 		if l != tap {

@@ -28,6 +28,7 @@ var (
 	// netns operations
 	netnsGetByName    = netns.GetByName
 	netnsGetCurrent   = netns.GetCurrent
+	movePortFn        = (*switchContext).movePort
 	netnsMoveDevice   = netns.MoveDevice
 	netnsGetLinkInNs  = netns.GetLinkInNs
 	checkWorkerPeerFn = checkWorkerPeer
