@@ -554,6 +554,13 @@ GENEVE 封装增加报文长度,必须保证
 | IP-over-GENEVE | ETH(14) + IP(20) + UDP(8) + GENEVE(8) = **50** |
 | Ether-over-GENEVE | 上述 + 内层 ETH(14) = **64** |
 
+新建 managed 交换机接管专用 Transit 前，须在 `transit_dev_addr` 中填写 IPv4 地址、
+前缀和下一跳，或显式选择 `auto` 通过 DHCP 获取地址。复用交换机时可以沿用已有租约。
+就绪检查会核对端口入口块和专用 Transit 入口的转发程序，仅有统计程序不能通过检查。
+
+复用时，指定的数值必须与 Transit 的实际 MTU 一致。选择 `auto` 时，实际 MTU 必须
+覆盖已预置端口和完整选项开销。省略该项沿用现值。需要修改时，先排空再重建。
+
 上述是实现采用的配置校验 budget。TLV 即使没有 opaque options 也至少多 8 bytes。
 **managed 模式下两阶段 provision 不把 --mtu 传给新建 TAP/veth 端口**:BPF SwitchConfig 无
 MTU 字段,provision 以 kernel defaults 创建设备。请求值用于管理设备与初始 transit

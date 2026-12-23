@@ -293,16 +293,23 @@ func CheckIngressProgram(link netlink.Link, id int, legacyName string) error {
 	if err != nil {
 		return fmt.Errorf("list ingress on %s: %w", link.Attrs().Name, err)
 	}
+	if hasIngressProgram(filters, id, legacyName) {
+		return nil
+	}
+	return fmt.Errorf("ingress program %d not attached to %s as expected", id, link.Attrs().Name)
+}
+
+func hasIngressProgram(filters []netlink.Filter, id int, legacyName string) bool {
 	for _, f := range filters {
 		p, ok := f.(*netlink.BpfFilter)
 		if !ok || !directIngress(p) || p.Id <= 0 {
 			continue
 		}
 		if p.Id == id || (id == 0 && legacyName != "" && strings.HasPrefix(p.Name, "SchedCLS("+legacyName+")#")) {
-			return nil
+			return true
 		}
 	}
-	return fmt.Errorf("ingress program %d not attached to %s as expected", id, link.Attrs().Name)
+	return false
 }
 
 // CheckBlockProgram verifies the classifier installed by AddBlockFilter on
@@ -311,16 +318,26 @@ func CheckBlockProgram(blockIndex uint32, id int) error {
 	if id <= 0 {
 		return fmt.Errorf("missing ingress program ID for block %d", blockIndex)
 	}
+	return checkBlockProgram(blockIndex, id, "")
+}
+
+// CheckNamedBlockProgram checks the classifier name saved by AddBlockFilter
+// for switches whose metadata does not record a kernel program ID.
+func CheckNamedBlockProgram(blockIndex uint32, name string) error {
+	return checkBlockProgram(blockIndex, 0, name)
+}
+
+func checkBlockProgram(blockIndex uint32, id int, name string) error {
 	block := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: TCM_IFINDEX_MAGIC_BLOCK}}
 	filters, err := netlinkFilterList(block, blockIndex)
 	if err != nil {
 		return fmt.Errorf("list filters on block %d: %w", blockIndex, err)
 	}
-	for _, f := range filters {
-		p, ok := f.(*netlink.BpfFilter)
-		if ok && p.Id == id && directIngress(p) {
-			return nil
-		}
+	if hasIngressProgram(filters, id, name) {
+		return nil
+	}
+	if name != "" {
+		return fmt.Errorf("ingress program %s not attached to block %d as expected", name, blockIndex)
 	}
 	return fmt.Errorf("ingress program %d not attached to block %d as expected", id, blockIndex)
 }

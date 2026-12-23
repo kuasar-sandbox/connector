@@ -959,15 +959,16 @@ func TestStartValidateMTUSlowPathError(t *testing.T) {
 	}
 
 	cfg := &Config{
-		Name:           "sw0",
-		SwitchNetNS:    "sandbox_switch",
-		PortNetNS:      "sandbox_port",
-		NumPorts:       2,
-		MACAddr:        net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
-		FloatingIPBase: net.ParseIP("100.100.96.0"),
-		MTU:            1500,
-		TransitDev:     "eth0",
-		TransitDevMTU:  9000, // Trigger MTU set path
+		Name:            "sw0",
+		SwitchNetNS:     "sandbox_switch",
+		PortNetNS:       "sandbox_port",
+		NumPorts:        2,
+		MACAddr:         net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+		FloatingIPBase:  net.ParseIP("100.100.96.0"),
+		MTU:             1500,
+		TransitDev:      "eth0",
+		TransitDevMTU:   9000, // Trigger MTU set path
+		TransitAddrAuto: true,
 	}
 
 	_, err := Start(cfg)
@@ -1023,14 +1024,15 @@ func TestStartConfigureTransitDeviceError(t *testing.T) {
 	}
 
 	cfg := &Config{
-		Name:           "sw0",
-		SwitchNetNS:    "sandbox_switch",
-		PortNetNS:      "sandbox_port",
-		NumPorts:       2,
-		MACAddr:        net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
-		FloatingIPBase: net.ParseIP("100.100.96.0"),
-		MTU:            1500, // Set MTU to skip slow path
-		TransitDev:     "eth0",
+		Name:            "sw0",
+		SwitchNetNS:     "sandbox_switch",
+		PortNetNS:       "sandbox_port",
+		NumPorts:        2,
+		MACAddr:         net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+		FloatingIPBase:  net.ParseIP("100.100.96.0"),
+		MTU:             1500, // Set MTU to skip slow path
+		TransitDev:      "eth0",
+		TransitAddrAuto: true,
 	}
 
 	_, err := Start(cfg)
@@ -1137,6 +1139,12 @@ func TestStartSuccess(t *testing.T) {
 }
 
 func TestStartSuccessWithTransit(t *testing.T) {
+	for _, source := range []string{"", "static", "auto"} {
+		t.Run("addr="+source, func(t *testing.T) { startWithTransit(t, source) })
+	}
+}
+
+func startWithTransit(t *testing.T, source string) {
 	defer resetDeps()
 	mockStartControlDeps()
 
@@ -1180,14 +1188,15 @@ func TestStartSuccessWithTransit(t *testing.T) {
 	getSwitchConfigFn = func(configMap BPFMap) (*SwitchConfig, error) {
 		return &SwitchConfig{N_ports: 2, FloatingIpBase: 0x64646000, GenevePortBase: 6081}, nil
 	}
-	getSwitchMetadataFn = func(metadataMap BPFMap) (*SwitchMetadata, error) {
-		return &SwitchMetadata{
-			SwitchNetNS:    "sandbox_switch",
-			PortNetNS:      "sandbox_port",
-			TransitDev:     "eth0",
-			TransitDevAddr: "192.168.1.100/24",
-		}, nil
+	// Provision from the address committed during activation, including DHCP.
+	var meta *SwitchMetadata
+	saveMetadataFn = func(_ BPFMap, m *SwitchMetadata) error {
+		// The in-memory provision fixture has no kernel worker inventory.
+		meta = &SwitchMetadata{SwitchNetNS: m.SwitchNetNS, PortNetNS: m.PortNetNS, TransitDev: m.TransitDev, TransitDevAddr: m.TransitDevAddr}
+		return nil
 	}
+	updateSwitchMetadataFieldsFn = func(_ BPFMap, set func(*SwitchMetadata)) error { set(meta); return nil }
+	getSwitchMetadataFn = func(BPFMap) (*SwitchMetadata, error) { return meta, nil }
 	newStatsManagerFn = func(statsMap BPFMap, numPorts uint32) *StatsManager {
 		return &StatsManager{}
 	}
@@ -1206,7 +1215,9 @@ func TestStartSuccessWithTransit(t *testing.T) {
 	netnsGetCurrent = func() (*netns.NetNS, error) {
 		return &netns.NetNS{}, nil
 	}
+	moves := 0
 	netnsMoveDevice = func(devName string, fromNs, toNs *netns.NetNS) error {
+		moves++
 		return nil
 	}
 	netlinkSetMTU = func(name string, mtu int) error {
@@ -1235,13 +1246,31 @@ func TestStartSuccessWithTransit(t *testing.T) {
 		MTU:            1500,
 		TransitDev:     "eth0",
 		TransitDevMTU:  9000,
-		TransitAddr:    &net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(24, 32)},
 		GenevePortBase: 6081,
 	}
 
+	switch source {
+	case "static":
+		cfg.TransitAddr, cfg.TransitNexthop, _ = ParseTransitDevAddr("192.168.1.100/24:192.168.1.1")
+	case "auto":
+		cfg.TransitAddrAuto = true
+		dhcpRequest = func(context.Context, dhcp.RequestOptions) (*dhcp.Lease, error) {
+			return &dhcp.Lease{IP: net.ParseIP("192.168.1.100"), Netmask: net.CIDRMask(24, 32), PrefixLen: 24, Gateway: net.ParseIP("192.168.1.1")}, nil
+		}
+		updateSwitchConfigFieldsFn = func(BPFMap, func(*SwitchConfig)) error { return nil }
+	}
 	output, err := Start(cfg)
+	if source == "" {
+		if err == nil || !containsSubstring(err.Error(), "transit_dev_addr") || moves != 0 {
+			t.Fatalf("missing address: moves=%d err=%v", moves, err)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if moves != 1 || meta.TransitDevAddr != "192.168.1.100/24" {
+		t.Fatalf("moves=%d address=%q", moves, meta.TransitDevAddr)
 	}
 	if output.TransitType != "overlay-geneve" {
 		t.Errorf("expected transit type overlay-geneve, got %s", output.TransitType)
@@ -1397,12 +1426,13 @@ func startWithAutoMTU(t *testing.T, auto bool) {
 		TransitDevMTUAuto: true,
 		GeneveEncapEth:    true,
 		TransitAddr:       &net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(24, 32)},
+		TransitNexthop:    net.ParseIP("192.168.1.1"),
 		MgmtExtracts:      []*MgmtExtract{me},
 		// MTU intentionally 0 (not specified) — triggers slow path
 	}
 
 	if auto {
-		cfg.TransitAddr, cfg.TransitAddrAuto = nil, true
+		cfg.TransitAddr, cfg.TransitNexthop, cfg.TransitAddrAuto = nil, nil, true
 		dhcpRequest = func(context.Context, dhcp.RequestOptions) (*dhcp.Lease, error) {
 			return &dhcp.Lease{IP: net.ParseIP("192.168.1.100"), Netmask: net.CIDRMask(24, 32), PrefixLen: 24, Gateway: net.ParseIP("192.168.1.1")}, nil
 		}

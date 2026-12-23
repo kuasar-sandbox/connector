@@ -208,6 +208,39 @@ func TestManagementDeviceName(t *testing.T) {
 	}
 }
 
+func TestNewManagedTransitAddress(t *testing.T) {
+	cfg := validConfig()
+	if err := cfg.validateNewTransitAddress(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TransitDev = "eth1"
+	cfg.TransitDevMode = "shared"
+	if err := cfg.validateNewTransitAddress(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TransitDevMode = "managed"
+	for _, bad := range []string{"both", "next hop", "address", "mask", "unspecified", "IPv6"} {
+		cfg.TransitAddr, cfg.TransitNexthop, _ = ParseTransitDevAddr("192.0.2.1/24:192.0.2.2")
+		switch bad {
+		case "both":
+			cfg.TransitAddr, cfg.TransitNexthop = nil, nil
+		case "next hop":
+			cfg.TransitNexthop = nil
+		case "address":
+			cfg.TransitAddr = nil
+		case "mask":
+			cfg.TransitAddr.Mask = nil
+		case "unspecified":
+			cfg.TransitNexthop = net.IPv4zero
+		case "IPv6":
+			cfg.TransitAddr.IP = net.IPv6loopback
+		}
+		if _, err := ReleasePortsForReplacement(cfg, "", nil); err == nil || !strings.Contains(err.Error(), "transit_dev_addr") {
+			t.Errorf("invalid %s passed replacement preflight: %v", bad, err)
+		}
+	}
+}
+
 func TestManagedMetadataBudget(t *testing.T) {
 	cfg := validConfig()
 	me, err := ParseMgmtExtract(":mg0:169.254.169.254")
@@ -225,9 +258,17 @@ func TestManagedMetadataBudget(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			t.Fatal(err)
 		}
+		if len(cfg.MgmtServices) == 93 {
+			// The static deployment fits even though a worst-case DHCP lease might not.
+			static := *cfg
+			static.TransitAddr, static.TransitNexthop, _ = ParseTransitDevAddr("192.0.2.1/24:192.0.2.2")
+			if err := static.ValidateReserved(); err != nil {
+				t.Fatalf("93-service static deployment: %v", err)
+			}
+		}
 		cfg.TransitAddrAuto = true
 		if err := cfg.ValidateReserved(); err != nil {
-			if !strings.Contains(err.Error(), "metadata too large") || i < 80 {
+			if !strings.Contains(err.Error(), "metadata too large") || i < 92 {
 				t.Fatalf("unexpected rejection at %d: %v", i, err)
 			}
 			cfg.TransitAddrAuto = false

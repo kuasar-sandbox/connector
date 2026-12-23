@@ -84,6 +84,9 @@ var (
 	netlinkIsLinkDown    = netlink.IsLinkDown
 	netlinkHasTCFilter   = netlink.HasTCFilter
 
+	netlinkCheckIngressProgram    = netlink.CheckIngressProgram
+	netlinkCheckNamedBlockProgram = netlink.CheckNamedBlockProgram
+
 	// netlink operations (for core functions)
 	netlinkGetMTUInNs           = netlink.GetMTUInNs
 	netlinkSetMTUInNs           = netlink.SetMTUInNs

@@ -443,11 +443,22 @@ The implementation uses the following encapsulation budget:
 
 These are the implementation's configured MTU budgets. TLV always adds at least eight option bytes, even with no opaque options. **In managed mode, two-phase provisioning does not carry the requested `--mtu` into new TAP/veth port devices**: the BPF SwitchConfig has no MTU field and provision creates ports with kernel defaults. The requested value is used for management-device setup and initial transit-budget checks. Inspect actual port MTUs rather than assuming the flag configured them.
 
+A new managed switch needs an IPv4 prefix and next hop in
+`transit_dev_addr` or explicit `auto` for DHCP before it can take a dedicated
+device. A retained switch can reuse an existing lease. Readiness checks the
+forwarding classifier on the port block and on the dedicated Transit device.
+A statistics filter alone cannot make either ready.
+
 In managed mode `--transit-dev-mtu` has three paths:
 
 - Omitted: leave transit MTU unchanged and validate fixed-locator overhead.
 - `auto`: set `port_mtu + base_overhead + 64`, reserving the full permitted options budget so later valid Attach options do not require changing the active uplink.
 - Numeric: set that MTU and validate fixed overhead.
+
+When reopening a retained managed switch, a numeric request must match the
+actual Transit MTU. For `auto`, the device must accommodate the full option
+budget including provisioned ports. Omit the setting to keep the current
+MTU. Drain and recreate the switch to change it.
 
 An explicit requested MTU enables fixed-budget validation before resource creation. Without it, startup uses discovered devices or the default while Reserved ports do not yet exist. Because the requested value may differ from the later provisioned port MTU, initial validation alone is insufficient. Validate the actual port/transit pair before use; if deployment changes a port MTU explicitly, keep its peer/guest receive configuration consistent. The physical underlay still must carry the chosen frames; setting an interface MTU does not enlarge the upstream network.
 

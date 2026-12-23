@@ -4,6 +4,7 @@ package vswitch
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -52,6 +53,7 @@ func TestSharedWorkerLifecycle(t *testing.T) {
 		run("ip", "netns", "add", name)
 	}
 	testManagedModeRetry(t)
+	testManagedTransitReadiness(t, run)
 	run("ip", "link", "add", "pub0", "type", "veth", "peer", "name", "ext0")
 	for _, name := range []string{"ext0", "pub0"} {
 		run("ip", "link", "set", name, "mtu", "1700", "up")
@@ -497,4 +499,109 @@ func testManagedModeRetry(t *testing.T) {
 		}
 	}
 	must(Stop(cfg.Name, StopOptions{}))
+}
+
+// Run only inside TestSharedWorkerLifecycle's private network namespaces.
+func testManagedTransitReadiness(t *testing.T, run func(string, ...string)) {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("ip", "link", "add", "wan0", "type", "veth", "peer", "name", "outside")
+	run("ip", "link", "set", "outside", "up")
+	cfg := &Config{Name: "check", SwitchNetNS: "plane", PortNetNS: "ports", NumPorts: 1,
+		MACAddr: net.HardwareAddr{2, 0, 0, 0, 0, 1}, FloatingIPBase: net.ParseIP("100.100.96.0"), DefaultMode: PortKindTap,
+		TransitDev: "wan0", TransitDevMTU: 1550}
+	if _, err := StartReserved(cfg); err == nil {
+		t.Fatal("took over an unaddressed device")
+	}
+	run("ip", "link", "show", "wan0")
+	cfg.TransitAddr, cfg.TransitNexthop, _ = ParseTransitDevAddr("192.0.2.1/24:192.0.2.2")
+	_, err := Start(cfg)
+	must(err)
+	restart := *cfg
+	restart.TransitDevMTUAuto = true
+	if _, err := StartReserved(&restart); !IsConfigMismatch(err) {
+		t.Fatalf("undersized retained transit: %v", err)
+	}
+	restart.TransitDevMTUAuto = false
+	restart.TransitDevMTU = 1614
+	if _, err := StartReserved(&restart); !IsConfigMismatch(err) {
+		t.Fatalf("different explicit MTU: %v", err)
+	}
+	restart.TransitDevMTU = 0
+	restart.TransitAddr, restart.TransitNexthop = nil, nil
+	_, err = StartReserved(&restart)
+	must(err)
+	_, err = StartReserved(cfg)
+	must(err)
+	ready := func(want bool) {
+		t.Helper()
+		status, err := Status(cfg.Name)
+		must(err)
+		if status.IsReady() != want {
+			t.Fatalf("ready=%v, want %v: %+v", status.IsReady(), want, status.Conditions)
+		}
+	}
+	ready(true)
+	var stats statsProbeObjects
+	must(loadStatsProbeObjects(&stats, nil))
+	defer stats.Close()
+	ns, err := netns.GetByName("plane")
+	must(err)
+	defer ns.Close()
+	for _, block := range []bool{false, true} {
+		var original nl.Filter
+		must(ns.Do(func() error {
+			link, err := nl.LinkByName("wan0")
+			if err != nil {
+				return err
+			}
+			parent := uint32(nl.HANDLE_MIN_INGRESS)
+			if block {
+				link = &nl.Dummy{LinkAttrs: nl.LinkAttrs{Index: netlink.TCM_IFINDEX_MAGIC_BLOCK}}
+				parent = PortIngressBlockID
+			}
+			filters, err := nl.FilterList(link, parent)
+			if err != nil {
+				return err
+			}
+			if len(filters) != 1 {
+				return fmt.Errorf("expected one forwarding filter, got %d", len(filters))
+			}
+			original = filters[0]
+			return nl.FilterAdd(&nl.BpfFilter{FilterAttrs: nl.FilterAttrs{LinkIndex: link.Attrs().Index, Parent: parent, Priority: 2, Protocol: 3},
+				Fd: stats.LateStatsWrite.FD(), Name: stats.LateStatsWrite.String(), DirectAction: true})
+		}))
+		ready(true)
+		must(ns.Do(func() error { return nl.FilterDel(original) }))
+		ready(false)
+		status, err := Status(cfg.Name)
+		must(err)
+		expected := ConditionTransitDeviceReady
+		if block {
+			expected = ConditionPortDevicesReady
+		}
+		found := false
+		for _, c := range status.Conditions {
+			if c.Type == expected && c.Status == ConditionFalse && c.Reason == "TCFilterMissing" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing %s diagnostic: %+v", expected, status.Conditions)
+		}
+		if !block {
+			// Re-test the block independently on a fresh switch.
+			must(Stop(cfg.Name, StopOptions{}))
+			_, err = Start(cfg)
+			must(err)
+			ready(true)
+		}
+	}
+	must(Stop(cfg.Name, StopOptions{}))
+	run("ip", "link", "del", "outside")
 }

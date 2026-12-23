@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	connectornetlink "github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
+	nl "github.com/vishvananda/netlink"
 )
 
 func newGeneveAttachTestContext(cfg *SwitchConfig, withOptionsMap bool) (*switchContext, *MmappedSlots) {
@@ -792,5 +793,60 @@ func TestAutoMovePreservesLookupFailures(t *testing.T) {
 		if _, err := sw.Attach(opts); !errors.Is(err, tc.want) || attempts != tc.attempts || slots.CountFreeSlots() != 2 {
 			t.Errorf("move=%v lookup=%v: err=%v attempts=%d free=%d", tc.move, tc.lookup, err, attempts, slots.CountFreeSlots())
 		}
+	}
+}
+
+func TestRetainedTransitMTU(t *testing.T) {
+	defer resetDeps()
+	req, current, meta := testRequestedConfig(), testSwitchConfig(), testSwitchMetadata()
+	req.NumPorts, current.N_ports = 1, 1
+	retained := newMmappedSlotsForTest(req.NumPorts)
+	defer retained.Close()
+	retained.GetSlot(0).Ifindex = 9
+	ns := &netns.NetNS{}
+	meta.TransitDevAddr, meta.TransitDevNexthop = "192.0.2.1/24", "192.0.2.2"
+	netnsGetByName = func(name string) (*netns.NetNS, error) {
+		if name != meta.SwitchNetNS {
+			t.Fatalf("wrong namespace %s", name)
+		}
+		return &netns.NetNS{}, nil
+	}
+	netnsDoFn = func(_ *netns.NetNS, fn func() error) error { return fn() }
+	netlinkSetMTU = func(string, int) error { t.Fatal("changed retained MTU"); return nil }
+	port, transit := 1500, 1550
+	netlinkLinkList = func() ([]nl.Link, error) {
+		return []nl.Link{
+			&nl.Dummy{LinkAttrs: nl.LinkAttrs{Name: meta.TransitDev, MTU: transit}},
+			&nl.Dummy{LinkAttrs: nl.LinkAttrs{Name: req.TapDeviceName(0), Index: 9, MTU: port}},
+		}, nil
+	}
+	netlinkGetMTUInNs = func(_ connectornetlink.NetNS, name string) (int, error) {
+		if name == meta.TransitDev {
+			return transit, nil
+		}
+		return port, nil
+	}
+	for _, mtu := range []int{1550, 1614} {
+		transit = mtu
+		for _, request := range []int{1550, 1614, -1} {
+			req.TransitDevMTU, req.TransitDevMTUAuto = max(0, request), request == -1
+			err := checkRetainedTransitMTU(*req, ns, retained)
+			mismatch := request != mtu && !(request == -1 && mtu == 1614)
+			if mismatch && (!IsConfigMismatch(err) || !strings.Contains(err.Error(), "drain")) || !mismatch && err != nil {
+				t.Errorf("retained %d, request %d: %v", mtu, request, err)
+			}
+		}
+		s, slots := newGeneveAttachTestContext(current, true)
+		s.meta = meta
+		writeGeneveOptsFn = func(BPFMap, uint32, *GeneveOptsValue) error { return nil }
+		_, err := s.Attach(AttachOptions{InnerIP: net.ParseIP("10.0.0.1"), SkipDevice: true, TransitGeneveOpts: []GeneveOption{{Class: 1, Type: 2, Data: make([]byte, 4)}}})
+		if mtu == 1550 && (err == nil || !strings.Contains(err.Error(), "1558")) || mtu == 1614 && err != nil {
+			t.Errorf("attach with 8 option bytes, MTU %d: %v", mtu, err)
+		}
+		slots.Close()
+	}
+	port = 1550
+	if !IsConfigMismatch(checkRetainedTransitMTU(*req, ns, retained)) {
+		t.Error("auto ignored the actual TAP MTU")
 	}
 }
