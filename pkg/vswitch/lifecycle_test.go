@@ -13,6 +13,7 @@ import (
 func testSwitchConfig() *SwitchConfig {
 	return &SwitchConfig{
 		N_ports:        256,
+		SwitchMac:      [6]byte{2, 0, 0, 0, 0, 1},
 		FloatingIpBase: bpf.IPToUint32(net.ParseIP("100.100.96.0")),
 		GenevePortBase: 50000,
 	}
@@ -277,5 +278,36 @@ func TestStartRequiresVethNamespaceBeforeReservation(t *testing.T) {
 	}
 	if _, err := Start(c); err == nil || !strings.Contains(err.Error(), "port netns") {
 		t.Fatalf("expected early veth validation, got %v", err)
+	}
+}
+
+func TestManagedRestartMatchesEffectiveConfiguration(t *testing.T) {
+	req := testRequestedConfig()
+	req.TransitAddrAuto = true
+	me, err := ParseMgmtExtract(":mg0:169.254.169.254")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.MgmtExtracts = []*MgmtExtract{me}
+	svc, err := ParseMgmtService("169.254.169.254:1234:192.0.2.1:5678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.MgmtServices = []*MgmtService{svc}
+	meta := initialMetadata(req)
+	meta.ManagedStarting = false
+	meta.TransitDevAddr, meta.TransitDevNexthop = "198.18.0.2/24", "198.18.0.1"
+	existing := testSwitchConfig()
+	if err := validateConfigMatch(req, existing, meta); err != nil {
+		t.Fatal(err)
+	}
+	meta.MgmtExtracts[0].ServiceRoutes = []string{"169.254.169.0/24"}
+	if !IsConfigMismatch(validateConfigMatch(req, existing, meta)) {
+		t.Fatal("ignored management route change")
+	}
+	meta.MgmtExtracts = initialMetadata(req).MgmtExtracts
+	meta.MgmtServices = nil
+	if !IsConfigMismatch(validateConfigMatch(req, existing, meta)) {
+		t.Fatal("ignored management service change")
 	}
 }

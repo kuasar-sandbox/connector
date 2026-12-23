@@ -1593,6 +1593,16 @@ func TestLocalLinkManagedReservedVeth(t *testing.T) {
 			t.Fatal("changed reverse key on failed reuse")
 		}
 	}
+	// A switch-side veth can still be DOWN before the first slot write.
+	_, err = sw.Reserve(vswitch.ReserveOptions{Port: 1})
+	must(err)
+	must(reverse.Delete(index))
+	sw.MmapSlots().GetSlot(0).Ifindex = 0
+	must(setManagedPortDown(c, cfg.PeerDeviceName(0)))
+	must(provision())
+	if peer, err := findLink(c.SwitchNS, cfg.PeerDeviceName(0)); err != nil || peer == nil || peer.Attrs().Flags&net.FlagUp == 0 {
+		t.Fatalf("veth remains down: %v", err)
+	}
 	// Renaming in the port namespace is not a guest handoff.
 	_, err = sw.Reserve(vswitch.ReserveOptions{Port: 1})
 	must(err)
@@ -1743,6 +1753,16 @@ func TestLocalLinkManagedUnpublishedPort(t *testing.T) {
 	must(StopLocalSwitch(c))
 }
 
+func setManagedPortDown(c LinkConfig, name string) error {
+	return inNamespace(c.SwitchNS, func() error {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			return err
+		}
+		return netlink.LinkSetDown(l)
+	})
+}
+
 func removeTapIngress(t *testing.T, c LinkConfig, name string) {
 	t.Helper()
 	err := inNamespace(c.SwitchNS, func() error {
@@ -1804,6 +1824,20 @@ func TestLocalLinkManagedTapIngress(t *testing.T) {
 	removeTapIngress(t, c, name)
 	_, err = vswitch.Reserve(c.Switch, vswitch.ReserveOptions{Port: 1})
 	must(err)
+	must(setManagedPortDown(c, name))
+	_, err = vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap, Port: 1})
+	must(err)
+	ready(true)
+	// A retained switch predating port markers must also restore IFF_UP.
+	sw, err := vswitch.Open(c.Switch)
+	must(err)
+	meta := sw.Metadata()
+	meta.ManagedPorts = false
+	must(vswitch.SaveMetadata(sw.Maps().Metadata, meta))
+	must(sw.Close())
+	_, err = vswitch.Reserve(c.Switch, vswitch.ReserveOptions{Port: 1})
+	must(err)
+	must(setManagedPortDown(c, name))
 	_, err = vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap, Port: 1})
 	must(err)
 	ready(true)
@@ -1868,6 +1902,11 @@ func TestLocalLinkManagedPendingSlots(t *testing.T) {
 			must(err)
 			_, err = vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap})
 			must(err)
+			status, err = sw.Status()
+			must(err)
+			if !status.IsReady() || status.PortsAvailable != 1 {
+				t.Fatalf("pending handle did not refresh: %+v", status)
+			}
 			_, err = sw.Attach(opts)
 			must(err)
 			must(sw.Detach(vswitch.DetachOptions{Port: 1, SkipDevice: true}))
@@ -1875,4 +1914,157 @@ func TestLocalLinkManagedPendingSlots(t *testing.T) {
 		must(sw.Close())
 		must(StopLocalSwitch(c))
 	}
+}
+
+func TestLocalLinkManagedTransitDrift(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "d")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	_, err := PrepareLink(c)
+	must(err)
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 1
+	must(inNamespace(c.OwnerNS, func() error { _, err := vswitch.StartReserved(cfg); return err }))
+	check := func(want bool) {
+		t.Helper()
+		status, err := vswitch.Status(c.Switch)
+		must(err)
+		if status.IsReady() != want {
+			t.Errorf("want ready=%v, got %+v", want, status.Conditions)
+		}
+		if !want {
+			for _, c := range status.Conditions {
+				if c.Type == vswitch.ConditionTransitDeviceReady && c.Reason == "TransitAddressMismatch" {
+					return
+				}
+			}
+			t.Errorf("no address diagnostic: %+v", status.Conditions)
+		}
+	}
+	change := func(cidr string, add bool) error {
+		return inNamespace(c.SwitchNS, func() error {
+			l, err := netlink.LinkByName(c.Transit)
+			if err != nil {
+				return err
+			}
+			a, err := netlink.ParseAddr(cidr)
+			if err != nil {
+				return err
+			}
+			if add {
+				return netlink.AddrAdd(l, a)
+			}
+			return netlink.AddrDel(l, a)
+		})
+	}
+	const expected = "198.18.0.2/24"
+	for _, provision := range []bool{false, true} {
+		if provision {
+			_, err := vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap})
+			must(err)
+		}
+		check(true)
+		must(change(expected, false))
+		check(false)
+		must(change("198.18.0.2/25", true))
+		check(false)
+		must(change("198.18.0.2/25", false))
+		must(change("198.18.0.3/24", true))
+		check(false)
+		must(change(expected, true))
+		check(true)
+		must(change("198.18.0.3/24", false))
+		// Removing the primary address can also remove secondary addresses.
+		if err := change(expected, true); err != nil && !errors.Is(err, unix.EEXIST) {
+			t.Fatal(err)
+		}
+		check(true)
+	}
+	must(StopLocalSwitch(c))
+}
+
+func TestLocalLinkManagedRepairCollision(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "m")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 2
+	me, err := vswitch.ParseMgmtExtract(":mg0:169.254.169.254")
+	must(err)
+	cfg.MgmtExtracts = []*vswitch.MgmtExtract{me}
+	_, err = StartLocalSwitch(c, cfg)
+	must(err)
+	before := freeTaps(t, c)
+	peer, err := findLink(c.OwnerNS, "mg0")
+	must(err)
+	pair, err := findLink(c.GatewayNS, c.Gateway)
+	must(err)
+	replacement, err := vswitch.ParseMgmtExtract(":mg1:169.254.169.254")
+	must(err)
+	cfg.MgmtExtracts = []*vswitch.MgmtExtract{replacement}
+	for _, ns := range []string{c.OwnerNS, c.GatewayNS} {
+		replacement.NetNS = ns
+		if ns == c.OwnerNS {
+			replacement.NetNS = ""
+		}
+		dummy(t, ns, "mg1", false)
+		if _, err := RepairLink(c, cfg); err == nil {
+			t.Fatal("accepted occupied target")
+		}
+		got, err := findLink(c.OwnerNS, "mg0")
+		must(err)
+		gateway, err := findLink(c.GatewayNS, c.Gateway)
+		must(err)
+		if got == nil || got.Attrs().Index != peer.Attrs().Index || gateway == nil || gateway.Attrs().Index != pair.Attrs().Index || freeTaps(t, c) != before {
+			t.Fatal("repair disrupted existing devices")
+		}
+		dummy(t, ns, "mg1", true)
+	}
+	_, err = RepairLink(c, cfg)
+	must(err)
+	_, err = RepairLink(c, cfg)
+	must(err)
+	must(StopLocalSwitch(c))
+}
+
+func TestLocalLinkManagedRetainedIdentity(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "i")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 1
+	_, err := StartLocalSwitch(c, cfg)
+	must(err)
+	me, err := vswitch.ParseMgmtExtract(":mg0:169.254.169.254")
+	must(err)
+	for name, change := range map[string]func(*vswitch.Config){
+		"switch MAC": func(q *vswitch.Config) { q.MACAddr = net.HardwareAddr{2, 0, 0, 0, 0, 7} },
+		"port MAC":   func(q *vswitch.Config) { q.PortMAC = net.HardwareAddr{2, 0, 0, 0, 0, 8} },
+		"source": func(q *vswitch.Config) {
+			q.TransitAddr = &net.IPNet{IP: net.ParseIP("198.18.0.3"), Mask: net.CIDRMask(24, 32)}
+		},
+		"next hop":   func(q *vswitch.Config) { q.TransitNexthop = net.ParseIP("198.18.0.9") },
+		"management": func(q *vswitch.Config) { q.MgmtExtracts = []*vswitch.MgmtExtract{me} },
+	} {
+		q := *cfg
+		change(&q)
+		if _, err := vswitch.StartReserved(&q); !vswitch.IsConfigMismatch(err) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := q.WithRetainedTransit(); !vswitch.IsConfigMismatch(err) {
+			t.Errorf("retained %s: %v", name, err)
+		}
+	}
+	_, err = vswitch.StartReserved(cfg)
+	must(err)
+	must(StopLocalSwitch(c))
 }

@@ -214,7 +214,8 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	if meta.Shared != nil {
 		transitIfindexes[meta.Shared.Private.Index] = struct{}{}
 	}
-	hasTransit := len(transitIfindexes) > 0
+	checkAddress := meta.Shared == nil && !meta.ManagedStarting && meta.TransitDev != "" && meta.TransitDevAddr != ""
+	hasTransit := len(transitIfindexes) > 0 || checkAddress
 
 	var reservedCount uint32
 	if mmapSlots != nil {
@@ -251,7 +252,11 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 			mgmtCond = checkMgmtDevices(mgmtIfindexes, nsIfindexMap)
 		}
 		if hasTransit {
-			transitCond = checkTransitDevice(transitIfindexes, nsIfindexMap)
+			if checkAddress {
+				transitCond = checkManagedTransit(meta, transitIfindexes, nsIfindexMap)
+			} else {
+				transitCond = checkTransitDevice(transitIfindexes, nsIfindexMap)
+			}
 			if b := meta.Shared; b != nil {
 				if err := b.CheckTransitIngress(); err != nil {
 					transitCond = Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: "SharedTransitUnavailable", Message: err.Error()}
@@ -455,6 +460,47 @@ func checkMgmtDevices(mgmtIfindexes map[int]struct{}, nsIfindexMap map[int]netli
 		}
 	}
 	return Condition{Type: ConditionMgmtDevicesReady, Status: ConditionTrue}
+}
+
+func checkManagedTransit(meta *SwitchMetadata, indices map[int]struct{}, links map[int]netlink.Link) Condition {
+	fail := func(reason string, err error) Condition {
+		return Condition{Type: ConditionTransitDeviceReady, Status: ConditionFalse, Reason: reason, Message: err.Error()}
+	}
+	// Before provisioning, every slot may be Reserved. Resolve the
+	// committed device by name in the same namespace snapshot.
+	var dev netlink.Link
+	for _, l := range links {
+		if l.Attrs().Name == meta.TransitDev {
+			dev = l
+			break
+		}
+	}
+	if dev == nil {
+		return fail("DeviceMissing", fmt.Errorf("missing Transit device %s", meta.TransitDev))
+	}
+	idx := dev.Attrs().Index
+	if len(indices) != 0 {
+		if _, ok := indices[idx]; !ok || len(indices) != 1 {
+			return fail("TransitIdentityMismatch", fmt.Errorf("Transit index differs for %s", meta.TransitDev))
+		}
+	}
+	cond := checkTransitDevice(map[int]struct{}{idx: {}}, links)
+	if cond.Status != ConditionTrue {
+		return cond
+	}
+	ip, want, err := net.ParseCIDR(meta.TransitDevAddr)
+	if err != nil || ip.To4() == nil {
+		return fail("TransitAddressInvalid", fmt.Errorf("invalid Transit address %q", meta.TransitDevAddr))
+	}
+	want.IP = ip
+	addresses, err := netlinkListIPv4(meta.TransitDev)
+	if err != nil {
+		return fail("TransitAddressLookupFailed", fmt.Errorf("read IPv4 addresses of %s: %w", meta.TransitDev, err))
+	}
+	if !containsTransitAddress(addresses, want) {
+		return fail("TransitAddressMismatch", fmt.Errorf("Transit device %s is missing %s", meta.TransitDev, meta.TransitDevAddr))
+	}
+	return cond
 }
 
 // checkTransitDevice checks transit devices by ifindex using nsIfindexMap.

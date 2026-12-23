@@ -556,7 +556,7 @@ func (w *workerPorts) recheck(id uint32, kind PortKind, idx int) error {
 
 func checkPortUp(id uint32, l nl.Link) error {
 	if l.Attrs().Flags&net.FlagUp == 0 {
-		return fmt.Errorf("shared port %d is administratively down", id+1)
+		return fmt.Errorf("port %d is administratively down", id+1)
 	}
 	return nil
 }
@@ -571,7 +571,7 @@ func (w *workerPorts) ensurePortUp(id uint32, kind PortKind, idx int) error {
 	}
 	if l.Attrs().Flags&net.FlagUp == 0 {
 		if err := w.ns.Do(func() error { return nl.LinkSetUp(l) }); err != nil {
-			return fmt.Errorf("bring up shared port %d: %w", id+1, err)
+			return fmt.Errorf("bring up port %d: %w", id+1, err)
 		}
 		l, err = w.verifiedPort(id, kind, idx)
 		if err != nil {

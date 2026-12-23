@@ -319,6 +319,9 @@ func (c *Config) validateBase() error {
 	if len(c.MACAddr) != 6 {
 		return fmt.Errorf("invalid MAC address")
 	}
+	if len(c.PortMAC) != 0 && len(c.PortMAC) != 6 {
+		return fmt.Errorf("invalid port MAC address")
+	}
 	if c.FloatingIPBase == nil || c.FloatingIPBase.To4() == nil {
 		return fmt.Errorf("floating-ip-base must be IPv4")
 	}

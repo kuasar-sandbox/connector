@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -421,6 +422,15 @@ func listTransitIPv4(name string) ([]nl.Addr, error) {
 	return nl.AddrList(link, nl.FAMILY_V4)
 }
 
+func containsTransitAddress(addresses []nl.Addr, addr *net.IPNet) bool {
+	for _, actual := range addresses {
+		if actual.IPNet != nil && actual.IP.Equal(addr.IP) && bytes.Equal(actual.Mask, addr.Mask) {
+			return true
+		}
+	}
+	return false
+}
+
 func installTransitAddress(name string, addr *net.IPNet) error {
 	err := netlinkAddAddr(name, addr)
 	if err == nil {
@@ -431,10 +441,8 @@ func installTransitAddress(name string, addr *net.IPNet) error {
 		if listErr != nil {
 			return fmt.Errorf("verify existing address on %s: %w", name, listErr)
 		}
-		for _, actual := range addresses {
-			if actual.IPNet != nil && actual.IP.Equal(addr.IP) && bytes.Equal(actual.Mask, addr.Mask) {
-				return nil
-			}
+		if containsTransitAddress(addresses, addr) {
+			return nil
 		}
 	}
 	return fmt.Errorf("install transit address %s on %s: %w", addr, name, err)
@@ -948,6 +956,32 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 	}
 	if requested.GenerationBits != existing.GenerationBits {
 		mismatches = append(mismatches, fmt.Sprintf("generation_bits: requested %d, existing %d", requested.GenerationBits, existing.GenerationBits))
+	}
+
+	if len(requested.MACAddr) != 0 && !bytes.Equal(requested.MACAddr, existing.SwitchMac[:]) {
+		mismatches = append(mismatches, "mac_addr")
+	}
+	if len(requested.PortMAC) != 0 && !bytes.Equal(requested.PortMAC, existing.PortMac[:]) {
+		mismatches = append(mismatches, "port_mac_addr")
+	}
+	wanted := initialMetadata(requested)
+	if !slices.EqualFunc(wanted.MgmtExtracts, existingMeta.MgmtExtracts, func(a, b MgmtExtractMeta) bool {
+		return a.NetNS == b.NetNS && a.Dev == b.Dev && slices.Equal(a.ServiceRoutes, b.ServiceRoutes)
+	}) {
+		mismatches = append(mismatches, "mgmt_extracts")
+	}
+	if !slices.Equal(wanted.MgmtServices, existingMeta.MgmtServices) {
+		mismatches = append(mismatches, "mgmt_services")
+	}
+	// Static requests bind both the CIDR and its gateway. An automatic
+	// request reuses the committed lease. Preserve omitted legacy values.
+	if existingMeta.Shared == nil && !requested.TransitAddrAuto {
+		if requested.TransitAddr != nil && wanted.TransitDevAddr != existingMeta.TransitDevAddr {
+			mismatches = append(mismatches, "transit_dev_addr")
+		}
+		if requested.TransitNexthop != nil && wanted.TransitDevNexthop != existingMeta.TransitDevNexthop {
+			mismatches = append(mismatches, "transit_dev_nexthop")
+		}
 	}
 
 	// Namespace fields (from metadata)

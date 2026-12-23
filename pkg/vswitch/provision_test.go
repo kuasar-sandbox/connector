@@ -55,7 +55,7 @@ func mockProvisionDeps(sw *switchContext, vethErr, tcErr error) {
 	}
 	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (nl.Link, error) {
 		index, err := netlinkGetLinkIndexInNs(ns, name)
-		return &nl.Veth{LinkAttrs: nl.LinkAttrs{Name: name, Index: index, ParentIndex: 42, Group: PortLinkGroup}}, err
+		return &nl.Veth{LinkAttrs: nl.LinkAttrs{Name: name, Index: index, ParentIndex: 42, Group: PortLinkGroup, Flags: net.FlagUp}}, err
 	}
 	checkWorkerPeerFn = func(*netns.NetNS, nl.Link, *netns.NetNS, string, net.HardwareAddr, bool) error { return nil }
 	netlinkCreateVethPairs = func(specs []netlink.VethSpec) error {

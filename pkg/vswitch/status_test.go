@@ -1254,3 +1254,18 @@ func mockPortIngress(nsIfindexMap map[int]netlink.Link) {
 		return bound, nil
 	}
 }
+
+func TestManagedTransitAddressLookup(t *testing.T) {
+	defer resetDeps()
+	meta := &SwitchMetadata{TransitDev: "tx0", TransitDevAddr: "198.18.0.2/24"}
+	links := map[int]netlink.Link{7: &vnl.Dummy{LinkAttrs: vnl.LinkAttrs{Index: 7, Name: "tx0", OperState: vnl.OperUp}}}
+	netlinkHasTCFilter = func(netlink.Link, netlink.Direction) bool { return true }
+	reads := 0
+	netlinkListIPv4 = func(name string) ([]vnl.Addr, error) { reads++; return nil, fmt.Errorf("injected lookup failure") }
+	if c := checkManagedTransit(meta, nil, links); c.Reason != "TransitAddressLookupFailed" || !strings.Contains(c.Message, "injected") || reads != 1 {
+		t.Fatal(c)
+	}
+	if c := checkManagedTransit(meta, map[int]struct{}{9: {}}, links); c.Reason != "TransitIdentityMismatch" || reads != 1 {
+		t.Fatal(c)
+	}
+}

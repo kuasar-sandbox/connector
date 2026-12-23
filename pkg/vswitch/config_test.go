@@ -864,6 +864,11 @@ func TestFileConfigToConfigPortMACInvalid(t *testing.T) {
 
 func TestRejectUnknownPortModeBeforeMutation(t *testing.T) {
 	cfg := validConfig()
+	cfg.PortMAC = net.HardwareAddr{2, 3}
+	if cfg.Validate() == nil {
+		t.Fatal("accepted truncated port MAC")
+	}
+	cfg.PortMAC = nil
 	cfg.DefaultMode = PortKind(99)
 	if cfg.Validate() == nil || cfg.ValidateReserved() == nil {
 		t.Fatal("accepted unknown port mode")

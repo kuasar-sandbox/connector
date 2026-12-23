@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	nl "github.com/vishvananda/netlink"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
@@ -54,7 +55,31 @@ func checkManagedReuse(sw Interface, ns, portNS *netns.NetNS, id uint32, kind Po
 	if err != nil {
 		return err
 	}
+	if err := verifyManagedReuse(sw, ns, portNS, id, kind, index, link); err != nil {
+		return err
+	}
+	// Generation-tagged ports use ensurePortUp after installing clsact.
+	// An older managed switch can also have an interrupted LinkSetUp.
+	if sw.Metadata().ManagedPorts || link.Attrs().Flags&net.FlagUp != 0 {
+		return nil
+	}
+	if err := netnsDoFn(ns, func() error { return nl.LinkSetUp(link) }); err != nil {
+		return fmt.Errorf("bring up managed port %s: %w", name, err)
+	}
+	link, err = netnsGetLinkInNs(ns, name)
+	if err != nil {
+		return err
+	}
+	if err := verifyManagedReuse(sw, ns, portNS, id, kind, index, link); err != nil {
+		return err
+	}
+	return checkPortUp(id, link)
+}
+
+func verifyManagedReuse(sw Interface, ns, portNS *netns.NetNS, id uint32, kind PortKind, index int, link netlink.Link) error {
+	name := workerPortName(sw.Name(), id, kind)
 	a := link.Attrs()
+	var err error
 	meta := sw.Metadata()
 	if index <= 0 || a.Index != index || a.Name != name || name == meta.TransitDev {
 		return fmt.Errorf("device %s is not the expected managed port", name)
