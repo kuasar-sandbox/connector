@@ -106,6 +106,9 @@ type recordingRunner struct {
 func (r *recordingRunner) Run(_ context.Context, command string) (string, error) {
 	r.commands = append(r.commands, command)
 	if r.fail != "" && strings.HasPrefix(command, r.fail) {
+		if command == "egress-geneve commit" {
+			return "egress-geneve commit: rejected staged configuration", nil
+		}
 		return "rejected staged configuration", nil
 	}
 	if command == "egress-geneve commit" {
@@ -454,5 +457,115 @@ func TestReloadWindowExcludesValidationAndStaging(t *testing.T) {
 	n := len(r.commands)
 	if begins != 1 || n < 2 || r.commands[n-2] != "begin counting" || r.commands[n-1] != "egress-geneve commit" {
 		t.Fatalf("wrong commit window %v", r.commands)
+	}
+}
+
+func TestReloadDisabledPaths(t *testing.T) {
+	config := func() Config {
+		c := validConfig()
+		c.Interfaces = append(c.Interfaces, Interface{Name: "backup", Address: "192.0.3.1/24", MTU: 1500})
+		return c
+	}
+	backup := func(c *Config) {
+		p := &c.Areas[0].Pools[0]
+		p.Interface, p.NextHop, p.Addresses = "backup", "192.0.3.2", StringSet{"192.0.3.1"}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{"pool", backup, "area 7 Pool public"},
+		{"new attachment", func(c *Config) {
+			c.Attachments = append(c.Attachments, Attachment{Name: "other", Interface: "backup", Peer: StringSet{"192.0.3.2"}, Locator: "port"})
+		}, "attachment other"},
+		{"changed attachment", func(c *Config) { c.Attachments[0].Peer = StringSet{"198.18.0.3"} }, "attachment local"},
+		{"unrelated", func(c *Config) { c.Timeouts.UDP = 60 }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current, next := config(), config()
+			tc.change(&next)
+			if err := current.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			if err := next.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			failed := map[string]bool{"backup": true, "transit": true}
+			err := checkReloadPaths(&current, &next, failed)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "disabled interface") {
+				t.Fatalf("path admission: %v", err)
+			}
+		})
+	}
+	current, next := config(), config()
+	backup(&current)
+	for _, tc := range []string{"route", "DNAT"} {
+		candidate := config()
+		backup(&candidate)
+		a := &candidate.Areas[0]
+		if tc == "route" {
+			a.Routes = append(a.Routes, Route{Destination: "192.0.2.0/24", Pool: "public"})
+		} else {
+			a.DNAT = []DNAT{{Match: Match{Destination: "198.18.0.1/32", Protocol: "udp", PortFirst: 53, PortLast: 53}, Pool: "public", Target: "203.0.113.1", TargetPort: 53}}
+		}
+		if err := candidate.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		old := config()
+		backup(&old)
+		if err := old.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkReloadPaths(&old, &candidate, map[string]bool{"backup": true}); err == nil || !strings.Contains(err.Error(), tc) {
+			t.Fatalf("new %s: %v", tc, err)
+		}
+	}
+
+	failed := map[string]bool{}
+	shared := &sharedGateways{}
+	runner := &recordingRunner{}
+	engine, err := NewEngine(current, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.disable(t.Context(), engine, failed, "backup", syscall.EIO, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkReloadPaths(&current, &next, failed); err != nil {
+		t.Fatal(err)
+	}
+	if reject, fatal := shared.commitReload(t.Context(), engine, &next, &next); reject != nil || fatal != nil {
+		t.Fatalf("evacuation: %v %v", reject, fatal)
+	}
+	if !failed["backup"] || runner.commands[len(runner.commands)-1] != "egress-geneve commit" {
+		t.Fatal(runner.commands)
+	}
+}
+
+func TestReloadCommitClassification(t *testing.T) {
+	for _, outcome := range []string{"success", "rejected", "unknown"} {
+		t.Run(outcome, func(t *testing.T) {
+			runner := &recordingRunner{lost: outcome == "unknown"}
+			if outcome == "rejected" {
+				runner.fail = "egress-geneve commit"
+			}
+			c := validConfig()
+			engine, err := NewEngine(c, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared := &sharedGateways{}
+			reject, fatal := shared.commitReload(t.Context(), engine, &c, &c)
+			if (reject != nil) != (outcome == "rejected") || (fatal != nil) != (outcome == "unknown") || fatal != nil && !strings.Contains(fatal.Error(), "outcome unknown") {
+				t.Fatalf("rejection %v, fatal %v", reject, fatal)
+			}
+		})
 	}
 }

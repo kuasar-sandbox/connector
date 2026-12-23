@@ -56,6 +56,9 @@ func prepareShared(cfg *Config, ns *netns.NetNS) (*uplink.Binding, *bpf.Objects,
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := cfg.validatePlannedMetadata(b); err != nil {
+		return nil, nil, err
+	}
 	objects, err := bpf.LoadTransitObjects(l2, b.Peer)
 	return b, objects, err
 }

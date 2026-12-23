@@ -1149,12 +1149,45 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
             check('dedicated collision can use another address of this Pool',gre('gb')=='ok' and gre('ga')=='ok')
         if dedicated_gre:
             migrate_standalone_exit()
+        if not args.remote and not args.legacy and args.locator=='port' and args.encap=='ether':
+            # Restoring the Linux MTU does not undo a permanent VPP disable.
+            reload_area(area)
+            failed=tag+'x0'
+            run('ip','-n',names['eg'],'link','set',failed,'mtu','1400')
+            paused=wait_status(lambda st: st['disabled_interfaces'].get(failed))
+            run('ip','-n',names['eg'],'link','set',failed,'mtu','1500','up')
+            blocked=copy.deepcopy(area)
+            blocked['pools'][1].update(blocked['pools'][0],name='secondary')
+            write_json(areafile,blocked)
+            service.send_signal(signal.SIGHUP)
+            generation=paused['configuration_generation']
+            rejected=wait_status(lambda st: st['reload_error'] or st['configuration_generation']!=generation)
+            check('disabled exit refuses new Pool even after Linux MTU recovery',
+                  rejected['configuration_generation']==generation and 'secondary' in rejected['reload_error']
+                  and failed in rejected['reload_error'] and call('ga','y1',31100,'203.0.113.12')['ok'],
+                  rejected['reload_error'])
+            unrelated=copy.deepcopy(area)
+            unrelated['pools'][1]['max_connections']=8
+            kept=reload_area(unrelated)
+            check('unrelated healthy Pool can still reload',kept['disabled_interfaces'].get(failed)
+                  and not kept['reload_error'] and kept['native_pid']==paused['native_pid'])
+            moved=copy.deepcopy(unrelated)
+            moved['pools'][0].update(moved['pools'][1],name='primary')
+            evacuated=reload_area(moved)
+            fresh=call('ga','moved',31991,'203.0.113.11')
+            check('new traffic leaves through healthy Pool after evacuation',
+                  evacuated['disabled_interfaces'].get(failed) and not evacuated['reload_error']
+                  and fresh.get('ok') and fresh['reply']['peer'][0]=='198.19.0.1',fresh)
+            write_json(areafile,area)
         busy=stop_switch(check=False)
         check('normal stop refuses active sandboxes',busy.returncode!=0)
         for who,port in [('ga',1),('gb',2)]:ctl('vswitch','detach',switch,'--port='+str(port),'--from-netns='+names[who])
         if not args.remote and args.locator=='port' and args.encap=='ether':
             service.terminate()
             service.wait(timeout=5)
+            if not args.legacy:
+                # Restore the dedicated link before the controlled restart.
+                run('ip','-n',names['eg'],'link','set',tag+'x0','up')
             def retained_pair():
                 pins=Path('/sys/fs/bpf')/switch
                 return (sorted((p.name,p.stat().st_ino) for p in pins.iterdir()),

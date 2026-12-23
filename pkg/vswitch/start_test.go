@@ -1,6 +1,7 @@
 package vswitch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/cilium/ebpf"
 
+	"github.com/kuasar-sandbox/connector/pkg/dhcp"
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/netns"
@@ -123,9 +125,6 @@ func TestStartPortNetNSNotFound(t *testing.T) {
 		return nil
 	}
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
-		return nil
-	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
 		return nil
 	}
 	// Share the mmap between StartReserved (sets slots Reserved) and ProvisionPorts
@@ -444,13 +443,13 @@ func TestStartReservedDummyDeviceError(t *testing.T) {
 		return &netns.NetNS{}, nil
 	}
 	bpfLoadObjects = func() (*bpf.Objects, error) {
-		return &bpf.Objects{}, nil
+		return mockBPFObjects(), nil
 	}
 	bpfObjectsPinMaps = func(objects *bpf.Objects, name string) error { return nil }
 	bpfUnpinMaps = func(name string) error { return nil }
-
+	updateSwitchConfigFn = func(BPFMap, *Config) error { return nil }
 	// Make dummy link creation fail
-	netlinkCreateDummyLink = func(name string) error {
+	netlinkCreateOwnedAnchor = func(name string, _ net.HardwareAddr) error {
 		return errors.New("dummy create failed")
 	}
 
@@ -638,9 +637,18 @@ func TestStartPinMapsError(t *testing.T) {
 		return &netns.NetNS{}, nil
 	}
 	bpfLoadObjects = func() (*bpf.Objects, error) {
-		return &bpf.Objects{}, nil
+		return &bpf.Objects{Maps: &bpf.Maps{}}, nil
 	}
+	pending, configured := false, false
+	saveMetadataFn = func(_ BPFMap, m *SwitchMetadata) error {
+		pending = m.ManagedStarting && m.ManagedPorts && len(m.LinkOwner) == 6
+		return nil
+	}
+	updateSwitchConfigFn = func(BPFMap, *Config) error { configured = true; return nil }
 	bpfObjectsPinMaps = func(objects *bpf.Objects, name string) error {
+		if !pending || !configured {
+			t.Fatal("pinned before preparing ownership and configuration")
+		}
 		return errors.New("pin maps failed")
 	}
 	// Cleanup should try to unpin (but won't panic with nil maps)
@@ -730,9 +738,6 @@ func TestStartCreatePortVethPairsError(t *testing.T) {
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
 		return nil
 	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
-		return nil
-	}
 	// ProvisionPorts opens the switch via Open, which uses bpfPinPathExists.
 	bpfPinPathExists = func(name string) (bool, error) {
 		return true, nil
@@ -816,9 +821,6 @@ func TestStartInitBPFSlotsError(t *testing.T) {
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
 		return nil
 	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
-		return nil
-	}
 	// Return slots where slot 0 is already non-Free (pre-allocated), causing initBPFSlotsReserved to fail
 	newMmappedSlotsFn = func(slotsMap BPFArrayMap, numSlots uint32) (*MmappedSlots, error) {
 		slots := newMmappedSlotsForTest(numSlots)
@@ -826,9 +828,6 @@ func TestStartInitBPFSlotsError(t *testing.T) {
 		return slots, nil
 	}
 	bpfUnpinMaps = func(name string) error {
-		return nil
-	}
-	netlinkDeleteVethPairInNs = func(ns netlink.NetNS, name string) error {
 		return nil
 	}
 
@@ -873,9 +872,6 @@ func TestStartCreateMgmtPlanesError(t *testing.T) {
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
 		return nil
 	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
-		return nil
-	}
 	newMmappedSlotsFn = func(slotsMap BPFArrayMap, numSlots uint32) (*MmappedSlots, error) {
 		return newMmappedSlotsForTest(numSlots), nil
 	}
@@ -889,9 +885,6 @@ func TestStartCreateMgmtPlanesError(t *testing.T) {
 		return nil
 	}
 	bpfUnpinMaps = func(name string) error {
-		return nil
-	}
-	netlinkDeleteVethPairInNs = func(ns netlink.NetNS, name string) error {
 		return nil
 	}
 
@@ -935,9 +928,6 @@ func TestStartValidateMTUSlowPathError(t *testing.T) {
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
 		return nil
 	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
-		return nil
-	}
 	newMmappedSlotsFn = func(slotsMap BPFArrayMap, numSlots uint32) (*MmappedSlots, error) {
 		return newMmappedSlotsForTest(numSlots), nil
 	}
@@ -965,9 +955,6 @@ func TestStartValidateMTUSlowPathError(t *testing.T) {
 		return errors.New("set MTU failed")
 	}
 	bpfUnpinMaps = func(name string) error {
-		return nil
-	}
-	netlinkDeleteVethPairInNs = func(ns netlink.NetNS, name string) error {
 		return nil
 	}
 
@@ -1012,9 +999,6 @@ func TestStartConfigureTransitDeviceError(t *testing.T) {
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
 		return nil
 	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
-		return nil
-	}
 	newMmappedSlotsFn = func(slotsMap BPFArrayMap, numSlots uint32) (*MmappedSlots, error) {
 		return newMmappedSlotsForTest(numSlots), nil
 	}
@@ -1035,9 +1019,6 @@ func TestStartConfigureTransitDeviceError(t *testing.T) {
 		return nil, errors.New("get current ns failed")
 	}
 	bpfUnpinMaps = func(name string) error {
-		return nil
-	}
-	netlinkDeleteVethPairInNs = func(ns netlink.NetNS, name string) error {
 		return nil
 	}
 
@@ -1084,9 +1065,6 @@ func TestStartSuccess(t *testing.T) {
 		return nil
 	}
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
-		return nil
-	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
 		return nil
 	}
 	// ProvisionPorts needs slots in Reserved state to trigger veth creation.
@@ -1181,9 +1159,6 @@ func TestStartSuccessWithTransit(t *testing.T) {
 		return nil
 	}
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error {
-		return nil
-	}
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error {
 		return nil
 	}
 	// ProvisionPorts needs slots in Reserved state to trigger veth creation.
@@ -1350,6 +1325,14 @@ func TestRetryCleanupReturnsLastError(t *testing.T) {
 }
 
 func TestStartReservedTransitDevMTUAutoResolved(t *testing.T) {
+	startWithAutoMTU(t, false)
+}
+
+func TestStartReservedReusableDHCPConfig(t *testing.T) {
+	startWithAutoMTU(t, true)
+}
+
+func startWithAutoMTU(t *testing.T, auto bool) {
 	defer resetDeps()
 	mockStartControlDeps()
 
@@ -1368,7 +1351,6 @@ func TestStartReservedTransitDevMTUAutoResolved(t *testing.T) {
 	}
 	bpfObjectsPinMaps = func(objects *bpf.Objects, name string) error { return nil }
 	updateSwitchConfigFn = func(configMap BPFMap, cfg *Config) error { return nil }
-	updateSwitchMetadataFn = func(metadataMap BPFMap, cfg *Config) error { return nil }
 	newMmappedSlotsFn = func(slotsMap BPFArrayMap, numSlots uint32) (*MmappedSlots, error) {
 		return newMmappedSlotsForTest(numSlots), nil
 	}
@@ -1419,11 +1401,21 @@ func TestStartReservedTransitDevMTUAutoResolved(t *testing.T) {
 		// MTU intentionally 0 (not specified) — triggers slow path
 	}
 
+	if auto {
+		cfg.TransitAddr, cfg.TransitAddrAuto = nil, true
+		dhcpRequest = func(context.Context, dhcp.RequestOptions) (*dhcp.Lease, error) {
+			return &dhcp.Lease{IP: net.ParseIP("192.168.1.100"), Netmask: net.CIDRMask(24, 32), PrefixLen: 24, Gateway: net.ParseIP("192.168.1.1")}, nil
+		}
+		updateSwitchConfigFieldsFn = func(BPFMap, func(*SwitchConfig)) error { return nil }
+	}
 	_, err := StartReserved(cfg)
 	if err != nil {
 		t.Fatalf("StartReserved: %v", err)
 	}
 
+	if auto && (!cfg.TransitAddrAuto || cfg.TransitAddr != nil || cfg.TransitNexthop != nil) {
+		t.Fatal("lease replaced caller's auto address selection")
+	}
 	expectedMTU := 1500 + GeneveEthOverhead + int(MaxGeneveOptsLen)
 	if cfg.TransitDevMTU != expectedMTU {
 		t.Errorf("TransitDevMTU = %d, want %d (auto resolved)", cfg.TransitDevMTU, expectedMTU)

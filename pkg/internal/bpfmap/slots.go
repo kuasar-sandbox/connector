@@ -100,6 +100,22 @@ func (m *MmappedSlots) FindFreeSlot(innerIP uint32) (uint32, error) {
 	return 0, fmt.Errorf("no free slots available")
 }
 
+// CountSlots reads each slot once. Concurrent allocations can change the
+// distribution during a scan, but every slot contributes to exactly one count.
+func (m *MmappedSlots) CountSlots() (used, reserved, free uint32) {
+	for i := uint32(0); i < m.numSlots; i++ {
+		switch m.GetInnerIP(i) {
+		case InnerIPFree:
+			free++
+		case InnerIPReserved:
+			reserved++
+		default:
+			used++
+		}
+	}
+	return
+}
+
 // CountAllocatedSlots counts slots currently allocated (not Free, not Reserved).
 func (m *MmappedSlots) CountAllocatedSlots() uint32 {
 	var count uint32

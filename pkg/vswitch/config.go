@@ -288,6 +288,9 @@ func (c *Config) ValidateReserved() error {
 
 // validateBase runs the checks that apply to every start path.
 func (c *Config) validateBase() error {
+	if c.DefaultMode != PortKindTap && c.DefaultMode != PortKindVeth {
+		return fmt.Errorf("unsupported port mode %d", c.DefaultMode)
+	}
 	c.applyGeneveDefaults()
 	switch c.TransitDevMode {
 	case "", "managed":
@@ -315,6 +318,9 @@ func (c *Config) validateBase() error {
 	}
 	if len(c.MACAddr) != 6 {
 		return fmt.Errorf("invalid MAC address")
+	}
+	if len(c.PortMAC) != 0 && len(c.PortMAC) != 6 {
+		return fmt.Errorf("invalid port MAC address")
 	}
 	if c.FloatingIPBase == nil || c.FloatingIPBase.To4() == nil {
 		return fmt.Errorf("floating-ip-base must be IPv4")

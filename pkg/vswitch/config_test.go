@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kuasar-sandbox/connector/pkg/internal/uplink"
 )
 
 // --- ParseMgmtExtract ---
@@ -857,5 +859,59 @@ func TestFileConfigToConfigPortMACInvalid(t *testing.T) {
 	_, err := fc.ToConfig()
 	if err == nil {
 		t.Fatal("expected error for invalid port_mac_addr")
+	}
+}
+
+func TestRejectUnknownPortModeBeforeMutation(t *testing.T) {
+	cfg := validConfig()
+	cfg.PortMAC = net.HardwareAddr{2, 3}
+	if cfg.Validate() == nil {
+		t.Fatal("accepted truncated port MAC")
+	}
+	cfg.PortMAC = nil
+	cfg.DefaultMode = PortKind(99)
+	if cfg.Validate() == nil || cfg.ValidateReserved() == nil {
+		t.Fatal("accepted unknown port mode")
+	}
+	_, err := ProvisionPorts(cfg.Name, ProvisionOptions{Mode: cfg.DefaultMode})
+	if err == nil || !strings.Contains(err.Error(), "mode") {
+		t.Fatalf("provision mode: %v", err)
+	}
+}
+
+func TestSharedMetadataBudget(t *testing.T) {
+	cfg := validConfig()
+	cfg.TransitDevMode, cfg.TransitDev, cfg.TransitAddrAuto = "shared", "tx0", true
+	me, err := ParseMgmtExtract(":mg0:169.254.169.254")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MgmtExtracts = []*MgmtExtract{me}
+	for i := 0; i < 98; i++ {
+		svc, err := ParseMgmtService(fmt.Sprintf("169.254.169.254:%d:192.0.2.1:%d", 10000+i, 20000+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.MgmtServices = append(cfg.MgmtServices, svc)
+	}
+	for _, validate := range []func() error{cfg.Validate, cfg.ValidateReserved} {
+		if err := validate(); err == nil || !strings.Contains(err.Error(), "metadata too large") {
+			t.Fatalf("fixed fields: %v", err)
+		}
+	}
+	cfg.MgmtServices = cfg.MgmtServices[:85]
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	b := &uplink.Binding{Activating: true, Host: uplink.Device{Name: "ch0123456789", MAC: "02:03:04:05:06:07"}}
+	if err := cfg.validatePlannedMetadata(b); err == nil || !strings.Contains(err.Error(), "metadata too large") {
+		t.Fatalf("planned binding: %v", err)
+	}
+	cfg.MgmtServices = nil
+	if err := cfg.validatePlannedMetadata(b); err != nil {
+		t.Fatal(err)
+	}
+	if b.Host.Index != 0 || b.Tap.Name != "" || b.Filter != 0 {
+		t.Fatal("budget mutated binding")
 	}
 }

@@ -1164,12 +1164,18 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 			missing[entry.name] = entry.record.Inode
 		}
 	}
-	if current, statusErr := vswitch.Status(c.Switch); statusErr == nil {
-		if current.TransitDevMode == "shared" || current.SwitchNetNS != c.SwitchNS || current.TransitDev != c.Transit {
+	if running, openErr := vswitch.Open(c.Switch); openErr == nil {
+		old := running.Metadata()
+		_, statusErr := running.Status()
+		running.Close()
+		if statusErr != nil {
+			return nil, statusErr
+		}
+		if old.Shared != nil || old.SwitchNetNS != c.SwitchNS || old.TransitDev != c.Transit {
 			return nil, errors.New("vSwitch does not belong to managed attachment")
 		}
-	} else if !vswitch.IsNotExist(statusErr) {
-		return nil, statusErr
+	} else if !vswitch.IsNotExist(openErr) {
+		return nil, openErr
 	}
 	if _, err = verifiedPair(s); err != nil {
 		return nil, err
@@ -1183,7 +1189,7 @@ func RepairLink(c LinkConfig, sw *vswitch.Config) (*vswitch.StartOutput, error) 
 				return err
 			}
 		}
-		_, err := vswitch.ReleasePortsForRepair(c.Switch, c.OwnerNS, missing)
+		_, err := vswitch.ReleasePortsForReplacement(sw, c.OwnerNS, missing)
 		if vswitch.IsNotExist(err) {
 			return nil
 		}

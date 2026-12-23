@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
@@ -231,6 +232,7 @@ func (s *testNetlinkState) install() {
 	}
 
 	// Mock HasBlockFilter (for port shared block check)
+	mockPortIngress(nsIfindexMap)
 	netlinkHasBlockFilter = func(blockIndex uint32) bool {
 		return true // Default: block filter exists
 	}
@@ -1005,6 +1007,7 @@ func TestCheckConditionsLinkListDumpInterrupted(t *testing.T) {
 	netlinkHasTCFilter = func(link netlink.Link, direction netlink.Direction) bool {
 		return state.tcDevices[link.Attrs().Name]
 	}
+	mockPortIngress(nsIfindexMap)
 	netlinkHasBlockFilter = func(blockIndex uint32) bool {
 		return true
 	}
@@ -1195,6 +1198,7 @@ func TestCheckConditionsSlotReadBeforeLinkList(t *testing.T) {
 	netlinkHasTCFilter = func(link netlink.Link, direction netlink.Direction) bool {
 		return state.tcDevices[link.Attrs().Name]
 	}
+	mockPortIngress(nsIfindexMap)
 	netlinkHasBlockFilter = func(blockIndex uint32) bool {
 		return true
 	}
@@ -1239,5 +1243,73 @@ func TestCheckConditionsSlotReadBeforeLinkList(t *testing.T) {
 	}
 	if portReserved == nil || portReserved.Message != "2 ports reserved" {
 		t.Errorf("expected PortReserved with 2 ports, got %v", portReserved)
+	}
+}
+
+func mockPortIngress(nsIfindexMap map[int]netlink.Link) {
+	netlinkIngressBlockLinks = func(uint32) (map[int]bool, error) {
+		bound := map[int]bool{}
+		for idx := range nsIfindexMap {
+			bound[idx] = true
+		}
+		return bound, nil
+	}
+}
+
+func TestManagedTransitAddressLookup(t *testing.T) {
+	defer resetDeps()
+	meta := &SwitchMetadata{TransitDev: "tx0", TransitDevAddr: "198.18.0.2/24"}
+	links := map[int]netlink.Link{7: &vnl.Dummy{LinkAttrs: vnl.LinkAttrs{Index: 7, Name: "tx0", OperState: vnl.OperUp}}}
+	netlinkHasTCFilter = func(netlink.Link, netlink.Direction) bool { return true }
+	reads := 0
+	netlinkListIPv4 = func(name string) ([]vnl.Addr, error) { reads++; return nil, fmt.Errorf("injected lookup failure") }
+	if c := checkManagedTransit(meta, nil, links); c.Reason != "TransitAddressLookupFailed" || !strings.Contains(c.Message, "injected") || reads != 1 {
+		t.Fatal(c)
+	}
+	if c := checkManagedTransit(meta, map[int]struct{}{9: {}}, links); c.Reason != "TransitIdentityMismatch" || reads != 1 {
+		t.Fatal(c)
+	}
+}
+
+func TestStatusCapacityDuringAllocation(t *testing.T) {
+	sw := newProvisionTestSwitch("sw", []uint32{InnerIPFree})
+	defer sw.mmapSlots.Close()
+	sw.meta.SwitchNetNS = ""
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				sw.mmapSlots.TryAllocate(0, 0x0a000001)
+				sw.mmapSlots.TryRelease(0, 0x0a000001)
+			}
+		}
+	})
+	defer func() { close(stop); wg.Wait() }()
+	for range 50000 {
+		status, err := sw.Status()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.PortsReserved != 0 || status.PortsAvailable+status.PortsUsed != 1 {
+			t.Fatalf("inconsistent capacity: used=%d available=%d reserved=%d", status.PortsUsed, status.PortsAvailable, status.PortsReserved)
+		}
+	}
+}
+
+func TestStatusCapacityWhileStarting(t *testing.T) {
+	sw := newProvisionTestSwitch("sw", []uint32{InnerIPFree, InnerIPReserved, 0x0a000001})
+	defer sw.mmapSlots.Close()
+	sw.meta.SwitchNetNS = ""
+	sw.meta.ManagedStarting = true
+	status, err := sw.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.PortsUsed != 1 || status.PortsAvailable != 0 || status.PortsReserved != 2 {
+		t.Fatalf("starting capacity: %+v", status)
 	}
 }

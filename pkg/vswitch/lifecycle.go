@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -421,6 +422,15 @@ func listTransitIPv4(name string) ([]nl.Addr, error) {
 	return nl.AddrList(link, nl.FAMILY_V4)
 }
 
+func containsTransitAddress(addresses []nl.Addr, addr *net.IPNet) bool {
+	for _, actual := range addresses {
+		if actual.IPNet != nil && actual.IP.Equal(addr.IP) && bytes.Equal(actual.Mask, addr.Mask) {
+			return true
+		}
+	}
+	return false
+}
+
 func installTransitAddress(name string, addr *net.IPNet) error {
 	err := netlinkAddAddr(name, addr)
 	if err == nil {
@@ -431,10 +441,8 @@ func installTransitAddress(name string, addr *net.IPNet) error {
 		if listErr != nil {
 			return fmt.Errorf("verify existing address on %s: %w", name, listErr)
 		}
-		for _, actual := range addresses {
-			if actual.IPNet != nil && actual.IP.Equal(addr.IP) && bytes.Equal(actual.Mask, addr.Mask) {
-				return nil
-			}
+		if containsTransitAddress(addresses, addr) {
+			return nil
 		}
 	}
 	return fmt.Errorf("install transit address %s on %s: %w", addr, name, err)
@@ -443,9 +451,6 @@ func installTransitAddress(name string, addr *net.IPNet) error {
 // Publish completion and the installed DHCP lease together. Keep the
 // caller namespace open for rollback until the last metadata write.
 func commitManagedStart(cfg *Config, objects *bpf.Objects, addr *net.IPNet, hop net.IP) error {
-	if len(cfg.MgmtExtracts) == 0 && !cfg.TransitAddrAuto {
-		return nil
-	}
 	return updateSwitchMetadataFieldsFn(objects.Maps.Metadata, func(m *SwitchMetadata) {
 		m.ManagedStarting = false
 		if cfg.TransitAddrAuto && addr != nil {
@@ -698,65 +703,57 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}
 	cs.bpfLoaded = true
 
-	// 6. Pin maps
+	// The block anchor and management pairs exist before any slot
+	// contains an index. Pin the ownership plan before creating them.
+	meta := initialMetadata(cfg)
+	meta.Shared = shared
+	meta.ManagedPorts = shared == nil
+	cs.linkOwner = make(net.HardwareAddr, 6)
+	rand.Read(cs.linkOwner)
+	cs.linkOwner[0] = cs.linkOwner[0]&0xfc | 2
+	meta.LinkOwner = cs.linkOwner
+	if shared != nil {
+		meta.IngressNX, err = sharedProgramID(objects.Programs.IngressNX)
+		if err != nil {
+			cs.cleanup(cfg, switchNs, objects)
+			return nil, fmt.Errorf("record port ingress: %w", err)
+		}
+		if meta.MgmtCount() > 0 {
+			meta.IngressMX, err = sharedProgramID(objects.Programs.IngressMX)
+			if err != nil {
+				cs.cleanup(cfg, switchNs, objects)
+				return nil, fmt.Errorf("record management ingress: %w", err)
+			}
+		}
+	}
+	// Publish the pending generation before any reader can see N_ports.
+	if err = saveMetadataFn(objects.Maps.Metadata, meta); err == nil {
+		err = updateSwitchConfigFn(objects.Maps.Config, cfg)
+	}
+	if err != nil {
+		cs.cleanup(cfg, switchNs, objects)
+		return nil, err
+	}
+
+	// 6. Pin the initialized maps
 	if err := bpfObjectsPinMaps(objects, cfg.Name); err != nil {
 		cs.cleanup(cfg, switchNs, objects)
 		return nil, fmt.Errorf("failed to pin maps: %w", err)
 	}
 	cs.mapsPinned = true
 
-	// The block anchor and management pairs exist before any slot
-	// contains an index. Pin the ownership plan before creating them.
-	if shared != nil || len(cfg.MgmtExtracts) > 0 {
-		meta := initialMetadata(cfg)
-		meta.Shared = shared
-		cs.linkOwner = make(net.HardwareAddr, 6)
-		rand.Read(cs.linkOwner)
-		cs.linkOwner[0] = cs.linkOwner[0]&0xfc | 2
-		meta.LinkOwner = cs.linkOwner
-		if shared != nil {
-			meta.IngressNX, err = sharedProgramID(objects.Programs.IngressNX)
-			if err != nil {
-				cs.cleanup(cfg, switchNs, objects)
-				return nil, fmt.Errorf("record port ingress: %w", err)
-			}
-			if meta.MgmtCount() > 0 {
-				meta.IngressMX, err = sharedProgramID(objects.Programs.IngressMX)
-				if err != nil {
-					cs.cleanup(cfg, switchNs, objects)
-					return nil, fmt.Errorf("record management ingress: %w", err)
-				}
-			}
-		}
-		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
-			err = saveMetadataFn(objects.Maps.Metadata, meta)
-		}
-		if err != nil {
-			cs.cleanup(cfg, switchNs, objects)
-			return nil, err
-		}
-	}
-
-	// 6b. Create dummy device and attach shared block filter
+	// 7. Create dummy device and attach shared block filter
 	dummyDevName := cfg.DummyDeviceName()
 	if err := netnsDoFn(switchNs, func() error {
-		var err error
-		if cs.linkOwner != nil {
-			err = netlinkCreateOwnedAnchor(dummyDevName, cs.linkOwner)
-		} else {
-			err = netlinkCreateDummyLink(dummyDevName)
-		}
-		if err != nil {
+		if err := netlinkCreateOwnedAnchor(dummyDevName, cs.linkOwner); err != nil {
 			return fmt.Errorf("create block anchor device: %w", err)
 		}
 		link, err := netlinkLinkByName(dummyDevName)
 		if err != nil {
 			return fmt.Errorf("get block anchor device: %w", err)
 		}
-		if cs.linkOwner != nil {
-			if err := recordWorkerLinkFn(objects.Maps.Metadata, link, nil); err != nil {
-				return err
-			}
+		if err := recordWorkerLinkFn(objects.Maps.Metadata, link, nil); err != nil {
+			return err
 		}
 		if err := netlinkAddClsactWithBlock(link.Attrs().Index, PortIngressBlockID); err != nil {
 			return fmt.Errorf("add clsact with block: %w", err)
@@ -768,18 +765,6 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 	}); err != nil {
 		cs.cleanup(cfg, switchNs, objects)
 		return nil, err
-	}
-	cs.dummyDevCreated = true
-
-	// 7. Switches without owned links still need configuration and metadata.
-	if cs.linkOwner == nil {
-		if err = updateSwitchConfigFn(objects.Maps.Config, cfg); err == nil {
-			err = updateSwitchMetadataFn(objects.Maps.Metadata, cfg)
-		}
-		if err != nil {
-			cs.cleanup(cfg, switchNs, objects)
-			return nil, err
-		}
 	}
 
 	// 8. Create mmap'd slots (before slot init, since InitSlotReserved uses mmap)
@@ -828,7 +813,10 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 			}
 		}
 	} else {
-		transitDevIP, err = configureTransitDevice(cfg, switchNs, objects, cs)
+		// Keep the requested auto selection reusable for a later
+		// validation or repair, even after a successful DHCP lease.
+		runtimeConfig := *cfg
+		transitDevIP, err = configureTransitDevice(&runtimeConfig, switchNs, objects, cs)
 	}
 	if err != nil {
 		cs.cleanup(cfg, switchNs, objects)
@@ -865,9 +853,7 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 			return nil, err
 		}
 	}
-	used := uint32(len(sw.Ports(true)))
-	reserved := sw.MmapSlots().CountReservedSlots()
-	free := sw.MmapSlots().CountFreeSlots()
+	used, reserved, free := sw.MmapSlots().CountSlots()
 
 	out := &StartOutput{
 		Switch:         switchName,
@@ -970,6 +956,32 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 		mismatches = append(mismatches, fmt.Sprintf("generation_bits: requested %d, existing %d", requested.GenerationBits, existing.GenerationBits))
 	}
 
+	if len(requested.MACAddr) != 0 && !bytes.Equal(requested.MACAddr, existing.SwitchMac[:]) {
+		mismatches = append(mismatches, "mac_addr")
+	}
+	if len(requested.PortMAC) != 0 && !bytes.Equal(requested.PortMAC, existing.PortMac[:]) {
+		mismatches = append(mismatches, "port_mac_addr")
+	}
+	wanted := initialMetadata(requested)
+	if !slices.EqualFunc(wanted.MgmtExtracts, existingMeta.MgmtExtracts, func(a, b MgmtExtractMeta) bool {
+		return a.NetNS == b.NetNS && a.Dev == b.Dev && slices.Equal(a.ServiceRoutes, b.ServiceRoutes)
+	}) {
+		mismatches = append(mismatches, "mgmt_extracts")
+	}
+	if !slices.Equal(wanted.MgmtServices, existingMeta.MgmtServices) {
+		mismatches = append(mismatches, "mgmt_services")
+	}
+	// Static requests bind both the CIDR and its gateway. An automatic
+	// request reuses the committed lease. Preserve omitted legacy values.
+	if existingMeta.Shared == nil && !requested.TransitAddrAuto {
+		addressChanged := requested.TransitAddr != nil && wanted.TransitDevAddr != existingMeta.TransitDevAddr
+		hopChanged := requested.TransitNexthop != nil && wanted.TransitDevNexthop != existingMeta.TransitDevNexthop
+		if addressChanged || hopChanged {
+			// The local Gateway also uses this check when reopening its sender.
+			mismatches = append(mismatches, "retained transit address or next hop changed")
+		}
+	}
+
 	// Namespace fields (from metadata)
 	if requested.SwitchNetNS != existingMeta.SwitchNetnsName() {
 		mismatches = append(mismatches, fmt.Sprintf("switch_netns: requested %s, existing %s", requested.SwitchNetNS, existingMeta.SwitchNetnsName()))
@@ -1055,15 +1067,14 @@ const (
 
 // cleanupState tracks created resources for rollback on error
 type cleanupState struct {
-	linkOwner       net.HardwareAddr
-	pinDirCreated   bool // Whether pin directory was created by mkdir
-	bpfLoaded       bool
-	mapsPinned      bool
-	dummyDevCreated bool         // Whether dummy block anchor device was created
-	mgmtIfindexes   []int        // Ifindexes of created mgmt veths (in switch ns)
-	transitMoved    bool         // Whether transit device was moved
-	transitDevName  string       // Transit device name (for restoration)
-	callerNs        *netns.NetNS // Caller namespace (for transit restoration)
+	linkOwner      net.HardwareAddr
+	pinDirCreated  bool // Whether pin directory was created by mkdir
+	bpfLoaded      bool
+	mapsPinned     bool
+	mgmtIfindexes  []int        // Ifindexes of created mgmt veths (in switch ns)
+	transitMoved   bool         // Whether transit device was moved
+	transitDevName string       // Transit device name (for restoration)
+	callerNs       *netns.NetNS // Caller namespace (for transit restoration)
 }
 
 // retryCleanup executes a cleanup operation with retries
@@ -1098,24 +1109,12 @@ func (cs *cleanupState) cleanup(cfg *Config, switchNs *netns.NetNS, objects *bpf
 		cs.callerNs.Close()
 	}
 
-	// Tagged links may exist even if setup failed before returning an index.
+	// 2. Tagged links may exist even if setup failed before returning an index.
 	if cs.linkOwner != nil && cs.mapsPinned {
 		if err := removeWorkerLinks(switchNs, cfg.Name, cs.linkOwner, len(cfg.MgmtExtracts)); err != nil {
 			fmt.Fprintf(os.Stderr, "[cleanup] keep switch pins for retry: %v\n", err)
 			objects.Close()
 			return
-		}
-	}
-
-	// 2. Delete dummy block anchor device
-	if cs.dummyDevCreated && cs.linkOwner == nil {
-		dummyName := cfg.DummyDeviceName()
-		err := retryCleanup(func() error {
-			return netlinkDeleteVethPairInNs(switchNs, dummyName)
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[cleanup] failed to delete dummy device %s: %v\n", dummyName, err)
-			cleanupErrors = append(cleanupErrors, fmt.Sprintf("dummy device %s: %v", dummyName, err))
 		}
 	}
 

@@ -28,6 +28,9 @@ func (s *switchContext) SetPortUp(opts PortUpOptions) error {
 	if err := s.requireDeferredAttachmentABI(); err != nil {
 		return err
 	}
+	if err := s.requireActivation(); err != nil {
+		return err
+	}
 	id := uint32(opts.Port - 1)
 	current := s.mmapSlots.GetInnerIP(id)
 	if !IsSlotAllocated(current) {

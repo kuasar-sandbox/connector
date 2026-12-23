@@ -4,6 +4,7 @@ package vswitch
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -468,7 +469,24 @@ func TestProvisionReverseIndexRetry(t *testing.T) {
 		}
 		return int(idx), nil
 	}
-	netnsGetLinkInNs = func(*netns.NetNS, string) (nl.Link, error) { return tap, nil }
+	netnsGetLinkInNs = func(_ *netns.NetNS, name string) (nl.Link, error) {
+		if tap == nil || tap.Name != name {
+			return nil, syscall.ENODEV
+		}
+		return tap, nil
+	}
+	upCalls := 0
+	netlinkSetPortUp = func(l netlink.Link) error {
+		if l != tap {
+			t.Fatal("changed a different device")
+		}
+		upCalls++
+		if upCalls == 1 {
+			return syscall.EIO
+		}
+		tap.LinkAttrs.Flags |= net.FlagUp
+		return nil
+	}
 	provision := func(want uint32) {
 		t.Helper()
 		sw.maps.IfindexToSlot, err = reverse.Clone()
@@ -500,7 +518,15 @@ func TestProvisionReverseIndexRetry(t *testing.T) {
 	if err := reverse.Delete(idx); err != nil {
 		t.Fatal(err)
 	}
+	// A failed LinkSetUp must not expose a reserved port or its mapping.
+	provision(InnerIPReserved)
+	if upCalls != 1 || tap.Attrs().Flags&net.FlagUp != 0 || requireReverseSlot(reverse, idx, 0) == nil {
+		t.Fatal("published a DOWN port")
+	}
 	provision(InnerIPFree)
+	if upCalls != 2 || tap.Attrs().Flags&net.FlagUp == 0 {
+		t.Fatal("did not retry LinkSetUp")
+	}
 	if err := requireReverseSlot(reverse, idx, 0); err != nil {
 		t.Fatal(err)
 	}

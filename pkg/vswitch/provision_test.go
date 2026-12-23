@@ -55,7 +55,7 @@ func mockProvisionDeps(sw *switchContext, vethErr, tcErr error) {
 	}
 	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (nl.Link, error) {
 		index, err := netlinkGetLinkIndexInNs(ns, name)
-		return &nl.Veth{LinkAttrs: nl.LinkAttrs{Name: name, Index: index, ParentIndex: 42, Group: PortLinkGroup}}, err
+		return &nl.Veth{LinkAttrs: nl.LinkAttrs{Name: name, Index: index, ParentIndex: 42, Group: PortLinkGroup, Flags: net.FlagUp}}, err
 	}
 	checkWorkerPeerFn = func(*netns.NetNS, nl.Link, *netns.NetNS, string, net.HardwareAddr, bool) error { return nil }
 	netlinkCreateVethPairs = func(specs []netlink.VethSpec) error {
@@ -208,6 +208,9 @@ func TestProvisionPortsIdempotent(t *testing.T) {
 	}
 	// Peer device exists with ifindex=10
 	netlinkGetLinkIndexInNs = func(ns netlink.NetNS, name string) (int, error) {
+		if name == "sw0-t1" {
+			return 0, syscall.ENODEV
+		}
 		return 10, nil
 	}
 	// TC already attached
@@ -248,6 +251,9 @@ func TestProvisionPortsIdempotentIfindexMismatch(t *testing.T) {
 		return nil
 	}
 	netlinkGetLinkIndexInNs = func(ns netlink.NetNS, name string) (int, error) {
+		if name == "sw0-t1" {
+			return 0, syscall.ENODEV
+		}
 		return 20, nil // Different ifindex
 	}
 	netlinkHasTCFilter = func(link netlink.Link, direction netlink.Direction) bool {
@@ -284,6 +290,9 @@ func TestProvisionPortsIdempotentTCMissing(t *testing.T) {
 		return nil
 	}
 	netlinkGetLinkIndexInNs = func(ns netlink.NetNS, name string) (int, error) {
+		if name == "sw0-t1" {
+			return 0, syscall.ENODEV
+		}
 		return 10, nil
 	}
 	clsactAttached := false
@@ -601,6 +610,29 @@ func TestProvisionUnknownPortIdentity(t *testing.T) {
 			_, err := ProvisionPorts("sw0", ProvisionOptions{Port: 1, Mode: kind})
 			if !errors.Is(err, syscall.EIO) || sw.mmapSlots.GetInnerIP(0) != InnerIPReserved || sw.mmapSlots.GetSlot(0).Ifindex != 0 {
 				t.Fatalf("provision: %v", err)
+			}
+		})
+	}
+}
+
+func TestLegacyAmbiguousModeChange(t *testing.T) {
+	for _, mode := range []PortKind{PortKindTap, PortKindVeth} {
+		t.Run(mode.String(), func(t *testing.T) {
+			defer resetDeps()
+			sw := newProvisionTestSwitch("sw0", []uint32{InnerIPReserved})
+			mockProvisionDeps(sw, nil, nil)
+			slot := sw.mmapSlots.GetSlot(0)
+			slot.Mode, slot.Ifindex = uint8(mode), 12
+			netnsGetLinkInNs = func(_ *netns.NetNS, name string) (nl.Link, error) {
+				if name == "sw0-t1" {
+					return &nl.Tuntap{LinkAttrs: nl.LinkAttrs{Name: name, Index: 11, HardwareAddr: GetPortMAC(sw.cfg.SwitchMac[:], sw.cfg.PortMac[:], 0), Group: PortLinkGroup}, Mode: nl.TUNTAP_MODE_TAP}, nil
+				}
+				return &nl.Veth{LinkAttrs: nl.LinkAttrs{Name: name, Index: 12, ParentIndex: 42, Group: PortLinkGroup, Flags: net.FlagUp}}, nil
+			}
+			netlinkDelLinkByIndex = func(int) error { t.Fatal("deleted an unconfirmed endpoint"); return nil }
+			_, err := ProvisionPorts("sw0", ProvisionOptions{Port: 1, Mode: PortKindVeth})
+			if err == nil || !containsSubstring(err.Error(), "legacy") || slot.InnerIp != InnerIPReserved || slot.Ifindex != 12 {
+				t.Fatalf("interrupted legacy mode %s: %+v %v", mode, slot, err)
 			}
 		})
 	}

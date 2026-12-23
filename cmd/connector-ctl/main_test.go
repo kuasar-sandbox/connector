@@ -1205,6 +1205,29 @@ func TestServeConfigError(t *testing.T) {
 	}
 }
 
+func TestServeRejectsInvalidIntervalBeforeStart(t *testing.T) {
+	defer resetDeps()
+	original := serveWatchInterval
+	defer func() { serveWatchInterval = original }()
+	setupServeFlags()
+	vswitchStartReserved = func(*vswitch.Config) (*vswitch.StartOutput, error) {
+		t.Fatal("StartReserved called for a non-positive interval")
+		return nil, nil
+	}
+	for _, interval := range []time.Duration{0, -time.Second} {
+		serveWatchInterval = interval
+		if err := runServe(nil, []string{"sw0"}); err == nil || !strings.Contains(err.Error(), "--watch-interval") {
+			t.Fatalf("interval %s: %v", interval, err)
+		}
+	}
+}
+
+func TestProvisionVethRepairHelp(t *testing.T) {
+	if !strings.Contains(provisionCmd.Long, "connector-ctl vswitch provision sw0 --port=42 --mode=veth") {
+		t.Fatal("veth repair example would select the default TAP mode")
+	}
+}
+
 func TestServeStartReservedError(t *testing.T) {
 	defer resetDeps()
 

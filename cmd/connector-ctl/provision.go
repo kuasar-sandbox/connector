@@ -11,18 +11,19 @@ import (
 var provisionCmd = &cobra.Command{
 	Use:   "provision <switch_name>",
 	Short: "Provision port devices for reserved slots",
-	Long: `Create veth devices and attach TC programs for Reserved port slots.
+	Long: `Create TAP or veth devices and attach TC programs for Reserved port slots.
 
 Each Reserved slot transitions to Free after provisioning, making the port
 available for attach operations.
 
 Use --count to provision a limited number of ports, or --port to provision
-a specific port (useful for port repair after veth device loss).
+a specific port. Omitting --mode selects TAP even when the previous port
+was a veth. Specify --mode=veth to rebuild a veth pair.
 
 Port repair workflow:
   # Port 42's veth was deleted abnormally
   connector-ctl vswitch reserve sw0 --port=42 --force         # Isolate port (force-reserve)
-  connector-ctl vswitch provision sw0 --port=42               # Rebuild veth + TC
+  connector-ctl vswitch provision sw0 --port=42 --mode=veth   # Rebuild veth + TC
 
 Example:
   connector-ctl vswitch provision sw0            # Provision all Reserved ports

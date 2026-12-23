@@ -1,6 +1,7 @@
 package vswitch
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -8,6 +9,7 @@ import (
 	"github.com/cilium/ebpf"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
+	"github.com/kuasar-sandbox/connector/pkg/netlink"
 )
 
 // Attach allocates a port to a sandbox.
@@ -37,14 +39,14 @@ func (s *switchContext) requireAttachmentABI() error {
 
 // Only read a slot's mode after acquiring it. Skip incompatible slots
 // without changing attachment fields, and never retry the same slot.
-func (s *switchContext) claimAttachment(opts AttachOptions, innerIP uint32) (uint32, error) {
+func (s *switchContext) claimAttachment(opts AttachOptions, innerIP, first uint32) (uint32, error) {
 	if opts.Port < 0 {
 		return 0, fmt.Errorf("port %d: %w", opts.Port, ErrPortOutOfRange)
 	}
-	if opts.Port == 0 && !opts.RequireTap {
+	if first == 0 && opts.Port == 0 && !opts.RequireTap {
 		return s.mmapSlots.FindFreeSlot(innerIP)
 	}
-	first, end := uint32(0), s.cfg.N_ports
+	end := s.cfg.N_ports
 	if opts.Port > 0 {
 		if uint64(opts.Port) > uint64(end) {
 			return 0, fmt.Errorf("port %d: %w (max %d)", opts.Port, ErrPortOutOfRange, end)
@@ -114,10 +116,33 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 		}
 	}
 
-	slotID, err := s.claimAttachment(opts, innerIP)
-	if err != nil {
+	if err := s.requireActivation(); err != nil {
 		return nil, err
 	}
+	var missing error
+	for first := uint32(0); ; {
+		slotID, err := s.claimAttachment(opts, innerIP, first)
+		if err != nil {
+			if missing != nil {
+				return nil, missing
+			}
+			return nil, err
+		}
+		result, err := s.attachClaimed(opts, slotID, innerIP, geneveOptsValue, totalGeneveOptsLen)
+		if !errors.Is(err, errPeerAway) {
+			return result, err
+		}
+		// The failed claim is already released. Never revisit it in this call.
+		first = slotID + 1
+		missing = err
+	}
+}
+
+var errPeerAway = errors.New("port peer is absent from the port namespace")
+
+func (s *switchContext) attachClaimed(opts AttachOptions, slotID, innerIP uint32, geneveOptsValue GeneveOptsValue, totalGeneveOptsLen uint8) (*AttachOutput, error) {
+	cfg := s.cfg
+	locator := geneveLocatorFromConfig(cfg)
 	const unpublishedGeneration = ^uint32(0)
 
 	// From this point the claim is ours. As the first mmap update, suppress the
@@ -198,12 +223,7 @@ func (s *switchContext) Attach(opts AttachOptions) (*AttachOutput, error) {
 		}
 		defer toNs.Close()
 
-		if err := s.checkPortMove(slotID, portNs, portNs, false); err != nil {
-			rollbackClaim()
-			return nil, err
-		}
-		if err := netnsMoveDevice(portName, portNs, toNs); err != nil {
-			// Rollback: release the slot
+		if err := movePortFn(s, slotID, portNs, portNs, toNs, false, opts.Port == 0); err != nil {
 			rollbackClaim()
 			return nil, fmt.Errorf("failed to move %s to %s: %w", portName, opts.ToNetNS, err)
 		}
@@ -339,6 +359,9 @@ func (s *switchContext) Reserve(opts ReserveOptions) (*ReserveOutput, error) {
 	if uint64(opts.Port) > uint64(s.cfg.N_ports) {
 		return nil, fmt.Errorf("port %d: %w (max %d)", opts.Port, ErrPortOutOfRange, s.cfg.N_ports)
 	}
+	if err := s.requireActivation(); err != nil {
+		return nil, err
+	}
 	slotID := uint32(opts.Port - 1)
 	hasGeneveOptsMap := s.maps != nil && s.maps.GeneveOpts != nil
 	if hasGeneveOptsMap {
@@ -453,10 +476,13 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 		_, alreadyInPortNs := netnsGetLinkInNs(portNs, portName)
 
 		if alreadyInPortNs == nil {
-			if err := s.checkPortMove(slotID, portNs, portNs, returning); err != nil {
+			if err := movePortFn(s, slotID, portNs, portNs, nil, returning, false); err != nil {
 				return err
 			}
 		} else {
+			if !netlink.IsLinkNotExist(alreadyInPortNs) {
+				return fmt.Errorf("inspect destination %s: %w", portName, alreadyInPortNs)
+			}
 			// Device not in port namespace, need to move it
 			if opts.FromNetNS == "" {
 				return fmt.Errorf("port device %s not found in %s (use --from-netns if the device was moved): %w", portName, portNsName, alreadyInPortNs)
@@ -468,10 +494,7 @@ func (s *switchContext) Detach(opts DetachOptions) error {
 			}
 			defer fromNs.Close()
 
-			if err := s.checkPortMove(slotID, portNs, fromNs, returning); err != nil {
-				return err
-			}
-			if err := netnsMoveDevice(portName, fromNs, portNs); err != nil {
+			if err := movePortFn(s, slotID, portNs, fromNs, portNs, returning, false); err != nil {
 				return fmt.Errorf("failed to move %s back to %s: %w", portName, portNsName, err)
 			}
 		}

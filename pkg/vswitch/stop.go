@@ -169,7 +169,21 @@ func ReleasePortsForRepair(switchName, owner string, missing map[string]uint64) 
 	return releasePorts(switchName, ReleaseOptions{}, &managedStop{owner: owner, missing: missing, repair: true})
 }
 
+// ReleasePortsForReplacement checks the planned names under the same
+// control lock as ReleasePortsForRepair, before reserving the first port.
+// A missing previous switch still requires the names to be available.
+func ReleasePortsForReplacement(next *Config, owner string, missing map[string]uint64) (*ReleaseOutput, error) {
+	if next == nil {
+		return nil, errors.New("missing replacement configuration")
+	}
+	if err := next.Validate(); err != nil {
+		return nil, err
+	}
+	return releasePorts(next.Name, ReleaseOptions{}, &managedStop{owner: owner, missing: missing, repair: true, next: next})
+}
+
 type managedStop struct {
+	next    *Config
 	owner   string
 	missing map[string]uint64
 	repair  bool
@@ -226,6 +240,11 @@ func releasePorts(switchName string, opts ReleaseOptions, plan *managedStop) (*R
 
 	sw, err := Open(switchName)
 	if err != nil {
+		if plan != nil && plan.next != nil && IsNotExist(err) {
+			if checkErr := plan.checkReplacement(nil, nil); checkErr != nil {
+				return nil, checkErr
+			}
+		}
 		return nil, err
 	}
 	defer sw.Close()
@@ -272,16 +291,20 @@ func releasePorts(switchName string, opts ReleaseOptions, plan *managedStop) (*R
 			}
 		}
 	}
+	var inventory *workerPorts
 	var pending []portIfaceToDel
-	if ctx.meta.Shared != nil && switchNs != nil {
-		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, checkRemoval); err != nil {
-			return nil, err
+	if (ctx.meta.Shared != nil || ctx.meta.ManagedPorts) && switchNs != nil {
+		if ctx.meta.Shared != nil {
+			if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, checkRemoval); err != nil {
+				return nil, err
+			}
 		}
 		w, err := inspectWorkerPorts(switchNs, switchName, ctx.meta, ctx.cfg)
 		if err != nil {
 			return nil, err
 		}
 		defer w.close()
+		inventory = w
 		delLinkByIndex, pending, err = w.releasePlan(ctx)
 		if err != nil {
 			// A concurrent Attach can move a peer out of the port namespace
@@ -289,6 +312,14 @@ func releasePorts(switchName string, opts ReleaseOptions, plan *managedStop) (*R
 			if !opts.Force && countAllocatedSlots(ctx.mmapSlots, nPorts) != 0 {
 				return nil, fmt.Errorf("%w during port inventory: %w", ErrPortsInUse, err)
 			}
+			return nil, err
+		}
+	}
+	if plan != nil && plan.next != nil {
+		if plan.next.SwitchNetNS != ctx.meta.SwitchNetNS || plan.next.TransitDev != ctx.meta.TransitDev {
+			return nil, errors.New("managed attachment changed before repair")
+		}
+		if err := plan.checkReplacement(ctx, inventory); err != nil {
 			return nil, err
 		}
 	}
@@ -368,7 +399,7 @@ func StopReleased(switchName string) error {
 
 	// A direct StopReleased can follow an interrupted provision before the
 	// first Slot write. Recover any marked but unpublished device as well.
-	if ctx.meta.Shared != nil && switchNs != nil {
+	if (ctx.meta.Shared != nil || ctx.meta.ManagedPorts) && switchNs != nil {
 		if err := ctx.meta.checkWorkerLinks(switchNs, switchName, ctx.cfg, checkRemoval); err != nil {
 			return err
 		}
@@ -570,7 +601,7 @@ func stopCommonCleanup(ctx *switchContext, switchName string, switchNs *netns.Ne
 			return err
 		}
 		if err := removeWorkerLinks(switchNs, switchName, owner, ctx.meta.MgmtCount()); err != nil {
-			return fmt.Errorf("remove shared worker links: %w", err)
+			return fmt.Errorf("remove switch links: %w", err)
 		}
 		mgmtIfaceSet = nil
 	}

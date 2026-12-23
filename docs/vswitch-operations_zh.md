@@ -207,7 +207,7 @@ ip netns del sw_ns
 
 | 参数 | 说明 |
 | --- | --- |
-| `--watch-interval` | 健康检查间隔,默认 30s |
+| `--watch-interval` | 健康检查间隔必须为正值，默认 30s |
 | `--tapfd-listen` | 持久 vswitch/tapfd UDS。支持 `TAPFD/1 INFO` / `PREPARE` / `OPEN` / `SET_PORT_UP` / `RELEASE`;`OPEN` 返回 `TAPFD/1 OK` + metadata + SCM_RIGHTS;详见[持久 provider socket](tapfd_zh.md#持久-provider-socketnormative) |
 
 `start` 示例输出(值用于展示,不是前面 128-port 命令的实际结果):
@@ -361,6 +361,8 @@ Free slot 不会被数据面使用,下一次 Attach 在发布新 hint 前完整�
 | `--port=N` | 仅处理指定槽位(单点修复);与 `--count` 互斥 |
 | `--count=N` | 限制本次创建的设备数(0 = 全部);与 `--port` 互斥 |
 | `--mode=tap\|veth` | 端口类型(默认 `tap`);在 Reserved slot 上切换类型时先建新设备、commit 新 ifindex、再删旧设备 |
+
+修复 veth 时请显式指定 `connector-ctl vswitch provision sw0 --port=42 --mode=veth`。省略模式时始终使用 TAP。旧版交换机缺少设备归属标记，类型切换中断后如无法确认归属，端口保持 Reserved。请排空并重建交换机后重试。
 
 ### `connector-ctl vswitch open-port`
 

@@ -1,6 +1,8 @@
 package vswitch
 
 import (
+	nl "github.com/vishvananda/netlink"
+
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -26,6 +28,7 @@ var (
 	// netns operations
 	netnsGetByName    = netns.GetByName
 	netnsGetCurrent   = netns.GetCurrent
+	movePortFn        = (*switchContext).movePort
 	netnsMoveDevice   = netns.MoveDevice
 	netnsGetLinkInNs  = netns.GetLinkInNs
 	checkWorkerPeerFn = checkWorkerPeer
@@ -47,7 +50,6 @@ var (
 	newMmappedSlotsFn            = NewMmappedSlots
 	newStatsManagerFn            = NewStatsManager
 	updateSwitchConfigFn         = UpdateSwitchConfig
-	updateSwitchMetadataFn       = UpdateSwitchMetadata
 	saveMetadataFn               = SaveMetadata
 	recordWorkerLinkFn           = recordWorkerLink
 	netlinkCreateOwnedAnchor     = netlink.CreateOwnedAnchor
@@ -86,12 +88,12 @@ var (
 	netlinkGetMTUInNs           = netlink.GetMTUInNs
 	netlinkSetMTUInNs           = netlink.SetMTUInNs
 	netlinkSetMTU               = netlink.SetMTU
-	netlinkDeleteVethPairInNs   = netlink.DeleteVethPairInNs
 	netlinkDeleteVethPair       = netlink.DeleteVethPair
 	netlinkDelLinkByIndex       = netlink.DeleteLinkByIndex
 	netlinkDelLinkByIndexInNs   = netlink.DeleteLinkByIndexInNs
 	netlinkCreateVethPairs      = netlink.CreateVethPairs
 	netlinkCreateVethPair       = netlink.CreateVethPair
+	netlinkSetPortUp            = nl.LinkSetUp
 	netlinkSetLinkUp            = netlink.SetLinkUp
 	netlinkAttachTC             = netlink.AttachTC
 	netlinkSetHardwareAddr      = netlink.SetHardwareAddr
@@ -100,10 +102,10 @@ var (
 	netlinkAddDefaultRoute      = netlink.AddDefaultRoute
 	netlinkAddDeviceRoute       = netlink.AddDeviceRoute
 	netlinkGetLinkIndexInNs     = netlink.GetLinkIndexInNs
-	netlinkCreateDummyLink      = netlink.CreateDummyLink
 	netlinkDeleteLinkByNameInNs = netlink.DeleteLinkByNameInNs
 	netlinkAddClsactWithBlock   = netlink.AddClsactWithBlock
 	netlinkAddBlockFilter       = netlink.AddBlockFilter
+	netlinkIngressBlockLinks    = netlink.IngressBlockLinks
 	netlinkHasBlockFilter       = netlink.HasBlockFilter
 	netlinkCreateTapInNs        = netlink.CreateTapInNs
 	netlinkDeleteTapInNs        = netlink.DeleteTapInNs

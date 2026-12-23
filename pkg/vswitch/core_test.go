@@ -126,7 +126,6 @@ func mockStartControlDeps() {
 		return &ControlLock{}, nil
 	}
 	netnsDoFn = func(ns *netns.NetNS, f func() error) error { return f() }
-	netlinkCreateDummyLink = func(name string) error { return nil }
 	netlinkGetLinkIndexInNs = func(netlink.NetNS, string) (int, error) { return 0, syscall.ENODEV }
 	netlinkCreateOwnedAnchor = func(string, net.HardwareAddr) error { return nil }
 	saveMetadataFn = func(BPFMap, *SwitchMetadata) error { return nil }
@@ -939,7 +938,7 @@ func TestAttachWithToNetNSMoveDeviceError(t *testing.T) {
 	netnsGetByName = func(name string) (*netns.NetNS, error) {
 		return &netns.NetNS{}, nil
 	}
-	netnsMoveDevice = func(devName string, fromNs, toNs *netns.NetNS) error {
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error {
 		return errors.New("move failed")
 	}
 
@@ -985,7 +984,7 @@ func TestAttachWithToNetNSSuccess(t *testing.T) {
 	netnsGetByName = func(name string) (*netns.NetNS, error) {
 		return &netns.NetNS{}, nil
 	}
-	netnsMoveDevice = func(devName string, fromNs, toNs *netns.NetNS) error {
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error {
 		return nil
 	}
 
@@ -1180,7 +1179,7 @@ func TestDetachDeviceNotInPortNsNoFromNetNS(t *testing.T) {
 	}
 	// Device not found in port namespace
 	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (vnetlink.Link, error) {
-		return nil, errors.New("device not found")
+		return nil, syscall.ENODEV
 	}
 
 	// No fromNetNS provided
@@ -1225,7 +1224,7 @@ func TestDetachDeviceNotInPortNsFromNetNSError(t *testing.T) {
 		return nil, errors.New("from ns not found")
 	}
 	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (vnetlink.Link, error) {
-		return nil, errors.New("device not found")
+		return nil, syscall.ENODEV
 	}
 
 	err := Detach("sw0", DetachOptions{Port: 1, FromNetNS: "sandbox_ns"})
@@ -1262,9 +1261,9 @@ func TestDetachMoveDeviceBackError(t *testing.T) {
 		return &netns.NetNS{}, nil
 	}
 	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (vnetlink.Link, error) {
-		return nil, errors.New("device not found")
+		return nil, syscall.ENODEV
 	}
-	netnsMoveDevice = func(devName string, fromNs, toNs *netns.NetNS) error {
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error {
 		return errors.New("move failed")
 	}
 
@@ -1279,6 +1278,7 @@ func TestDetachMoveDeviceBackError(t *testing.T) {
 
 func TestDetachSuccessDeviceAlreadyInPortNs(t *testing.T) {
 	defer resetDeps()
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error { return nil }
 	mockAttachmentHandleOpen()
 
 	bpfPinPathExists = func(name string) (bool, error) {
@@ -1342,9 +1342,9 @@ func TestDetachWithFromNetNSMoveSuccess(t *testing.T) {
 	}
 	// Device NOT in port namespace - triggers fromNetNS path
 	netnsGetLinkInNs = func(ns *netns.NetNS, name string) (vnetlink.Link, error) {
-		return nil, errors.New("device not in port ns")
+		return nil, syscall.ENODEV
 	}
-	netnsMoveDevice = func(devName string, fromNs, toNs *netns.NetNS) error {
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error {
 		return nil // Move succeeds
 	}
 
@@ -1362,6 +1362,7 @@ func TestDetachWithFromNetNSMoveSuccess(t *testing.T) {
 func TestDetachCASFailSlotAlreadyFree(t *testing.T) {
 	// Test CAS failure path when slot is already free
 	defer resetDeps()
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error { return nil }
 	mockAttachmentHandleOpen()
 
 	bpfPinPathExists = func(name string) (bool, error) {
@@ -1401,6 +1402,7 @@ func TestDetachCASFailSlotAlreadyFree(t *testing.T) {
 func TestDetachCASFailSlotReattached(t *testing.T) {
 	// Test CAS failure path when slot was reattached
 	defer resetDeps()
+	movePortFn = func(_ *switchContext, _ uint32, _, _, _ *netns.NetNS, _, _ bool) error { return nil }
 	mockAttachmentHandleOpen()
 
 	bpfPinPathExists = func(name string) (bool, error) {
