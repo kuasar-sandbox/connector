@@ -167,7 +167,7 @@ ip netns del sw_ns
 | `detach <name> --port=N` | 释放端口(CAS Allocated→Free);不借用 Reserved 作为过渡态 |
 | `reserve <name> --port=N` | 把端口标记为 Reserved,阻止后续 attach(升级/排空) |
 | `provision <name>` | 为 Reserved slot 创建端口设备;支持批量与单点修复 |
-| `open-port <name> --port=N` | 打开 tap 端口的队列 fd,经 `TAPFD_SOCKET` 递交 consumer([TAPFD 动态获取契约](tapfd_zh.md#动态获取契约normative) 的 provider helper) |
+| `open-port <name> --port=N` | 打开队列前后都核对持久 TAP 身份，匹配后才通过 `TAPFD_SOCKET` 交付文件描述符([TAPFD 动态获取契约](tapfd_zh.md#动态获取契约normative) 的 provider helper) |
 | `status <name>` | 交换机状态(Conditions);`--ready` 以退出码表达 |
 | `stats <name>` | per-port 流量计数(mgmt/transit × rx/tx × packets/bytes) |
 | `show slots\|config <name>` | dump slot 表 / in-kernel 配置 |

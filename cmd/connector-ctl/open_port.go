@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
@@ -202,10 +203,14 @@ func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint3
 		defer switchNs.Close()
 	}
 
-	if sw.Metadata().Shared != nil {
-		if _, err := vswitch.SharedPort(sw, switchNs, slotID); err != nil {
-			return nil, err
-		}
+	index := atomic.LoadUint32(&slot.Ifindex)
+	generation := atomic.LoadUint32(&slot.Generation)
+	ip := sw.MmapSlots().GetInnerIP(slotID)
+	if ip == vswitch.InnerIPFree || ip == vswitch.InnerIPReserved || generation == ^uint32(0) {
+		return nil, vswitch.ErrPortNotAttached
+	}
+	if err := vswitch.CheckTapPort(sw, switchNs, slotID); err != nil {
+		return nil, err
 	}
 	// Open a tap fd inside switch-netns.
 	var tapFile *os.File
@@ -224,6 +229,9 @@ func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint3
 		tapFile = f
 		return nil
 	}); err != nil {
+		if tapFile != nil {
+			tapFile.Close()
+		}
 		return nil, fmt.Errorf("open tap %s: %w", tapName, err)
 	}
 	defer tapFile.Close()
@@ -233,7 +241,7 @@ func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint3
 	meta := &tapfd.PortMetadata{
 		Port:    slotID + 1,
 		MAC:     portMAC.String(),
-		InnerIP: vswitch.Uint32ToIP(slot.InnerIp).String(),
+		InnerIP: vswitch.Uint32ToIP(ip).String(),
 		FDCount: 1,
 	}
 	// The tap fd goes first; the netns fd (when requested) rides last so a
@@ -254,6 +262,12 @@ func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint3
 		if err != nil {
 			return nil, fmt.Errorf("build OK response: %w", err)
 		}
+	}
+	if err := vswitch.CheckTapPort(sw, switchNs, slotID); err != nil {
+		return nil, err
+	}
+	if atomic.LoadUint32(&slot.Ifindex) != index || atomic.LoadUint32(&slot.Generation) != generation || sw.MmapSlots().GetInnerIP(slotID) != ip {
+		return nil, fmt.Errorf("TAP port %d changed during open", slotID+1)
 	}
 	if err := tapfd.SendFd(conn, payload, fds...); err != nil {
 		return nil, fmt.Errorf("transfer tap fd: %w", err)
