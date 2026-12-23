@@ -2,9 +2,11 @@ package vswitch
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -184,6 +186,58 @@ func validConfig() *Config {
 		MACAddr:        net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
 		FloatingIPBase: net.ParseIP("100.100.96.0"),
 	}
+}
+
+func TestManagementDeviceName(t *testing.T) {
+	cfg := validConfig()
+	me, err := ParseMgmtExtract(":mgmt-1234567890:169.254.169.254")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MgmtExtracts = []*MgmtExtract{me}
+	if err := cfg.ValidateReserved(); err != nil {
+		t.Fatal(err)
+	}
+	for _, dev := range []string{"", ".", "..", "lo", "bad:name", "m%d", "mgmt-12345678901", "mgmt-12345678端", "a/b", "a b", "a\x00b"} {
+		me.Dev = dev
+		if cfg.Validate() == nil || cfg.ValidateReserved() == nil {
+			t.Errorf("accepted %q", dev)
+		}
+	}
+}
+
+func TestManagedMetadataBudget(t *testing.T) {
+	cfg := validConfig()
+	me, err := ParseMgmtExtract(":mg0:169.254.169.254")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MgmtExtracts = []*MgmtExtract{me}
+	cfg.TransitDev = "tx0"
+	for i := 0; i < 128; i++ {
+		svc, err := ParseMgmtService(fmt.Sprintf("169.254.169.254:%d:192.0.2.1:%d", 10000+i, 20000+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.MgmtServices = append(cfg.MgmtServices, svc)
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		cfg.TransitAddrAuto = true
+		if err := cfg.ValidateReserved(); err != nil {
+			if !strings.Contains(err.Error(), "metadata too large") || i < 80 {
+				t.Fatalf("unexpected rejection at %d: %v", i, err)
+			}
+			cfg.TransitAddrAuto = false
+			cfg.SwitchNetNS = strings.Repeat("x", 128)
+			if cfg.Validate() == nil {
+				t.Fatal("ignored encoded namespace size")
+			}
+			return
+		}
+		cfg.TransitAddrAuto = false
+	}
+	t.Fatal("ignored management metadata size")
 }
 
 func TestManagementIPv4Routes(t *testing.T) {

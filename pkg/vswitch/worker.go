@@ -21,6 +21,9 @@ type workerLink struct {
 	Index     int    `json:"i"`
 	Peer      int    `json:"p,omitempty"`
 	Namespace uint64 `json:"n,omitempty"`
+	// Same encoded width as Namespace. Only an absent managed peer can
+	// transition to this state, before its owner publishes a new namespace.
+	RetiredNamespace uint64 `json:"r,omitempty"`
 }
 
 func namespaceInode(ns *netns.NetNS) (uint64, error) {
@@ -199,25 +202,77 @@ func checkManagementRoutes(dev string, index, plane int, cfg *SwitchConfig) erro
 	return nil
 }
 
-func (m *SwitchMetadata) checkWorkerLinks(ns *netns.NetNS, name string, cfg *SwitchConfig, require bool) error {
-	return m.checkWorkerLinkRange(ns, name, cfg, require, 0, m.MgmtCount()+1)
+func (me MgmtExtractMeta) openPeerNamespace() (*netns.NetNS, error) {
+	if me.NetNS == "" {
+		return netnsGetCurrent()
+	}
+	return netnsGetByName(me.NetNS)
+}
+
+// A moved switch end disappears from both its original name and index.
+// Do not mistake that for a completed deletion while its peer survives.
+func (me MgmtExtractMeta) checkPeerRemoved(stamp workerLink) error {
+	if stamp.RetiredNamespace != 0 && stamp.Namespace == 0 {
+		return nil
+	}
+	peer, err := me.openPeerNamespace()
+	if errors.Is(err, netns.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer peer.Close()
+	inode, err := namespaceInode(peer)
+	if err != nil {
+		return err
+	}
+	if stamp.Namespace != inode {
+		return fmt.Errorf("management peer %s namespace changed", me.Dev)
+	}
+	return peer.Do(func() error {
+		if _, err := nl.LinkByIndex(stamp.Peer); !netlink.IsLinkNotExist(err) {
+			return fmt.Errorf("cannot confirm removal of management peer %s", me.Dev)
+		}
+		return nil
+	})
+}
+
+type linkCheck uint8
+
+const (
+	checkRemoval linkCheck = iota
+	checkReadiness
+	checkProvision
+)
+
+func (m *SwitchMetadata) checkWorkerLinks(ns *netns.NetNS, name string, cfg *SwitchConfig, check linkCheck) error {
+	return m.checkWorkerLinkRange(ns, name, cfg, check, 0, m.MgmtCount()+1)
 }
 
 // The anchor belongs to the port plane. Report its health independently
 // from the management devices, including on a switch without management.
-func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg *SwitchConfig, require bool, first, end int) error {
-	if ns == nil {
-		return nil
-	}
+func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg *SwitchConfig, check linkCheck, first, end int) error {
+	require := check != checkRemoval
 	if len(m.WorkerLinks) > m.MgmtCount()+1 || (require && len(m.WorkerLinks) < end) {
 		return fmt.Errorf("incomplete shared Worker link record")
+	}
+	if ns == nil {
+		for i, me := range m.MgmtExtracts {
+			if i+1 < len(m.WorkerLinks) {
+				if err := me.checkPeerRemoved(m.WorkerLinks[i+1]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	// Active older switches have the planned address but no saved index.
 	// During activation an unrecorded name may still be an unrelated link
 	// that predates LinkAdd. The rollback scan handles marked links only.
 	for i := first; i < end; i++ {
 		recorded := i < len(m.WorkerLinks)
-		if !recorded && m.Shared != nil && m.Shared.Activating {
+		if !recorded && (m.ManagedStarting || (m.Shared != nil && m.Shared.Activating)) {
 			break
 		}
 		var stamp workerLink
@@ -243,12 +298,20 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 			}); err != nil {
 				return err
 			}
+			if i > 0 {
+				if err := m.MgmtExtracts[i-1].checkPeerRemoved(stamp); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if err != nil {
 			return err
 		}
 		a := link.Attrs()
+		if stamp.RetiredNamespace != 0 {
+			return fmt.Errorf("management link %s remains after namespace loss", dev)
+		}
 		if recorded && (a.Index != stamp.Index || a.ParentIndex != stamp.Peer) {
 			return fmt.Errorf("shared link %s changed index or peer", dev)
 		}
@@ -269,12 +332,19 @@ func (m *SwitchMetadata) checkWorkerLinkRange(ns *netns.NetNS, name string, cfg 
 			continue
 		}
 		me := m.MgmtExtracts[i-1]
-		var peer *netns.NetNS
-		if me.NetNS == "" {
-			peer, err = netnsGetCurrent()
-		} else {
-			peer, err = netnsGetByName(me.NetNS)
+		// Managed port provisioning can run outside the original owner.
+		// The slot only uses the switch device. An unnamed management
+		// peer cannot be resolved relative to the host provisioner.
+		if check == checkProvision && m.Shared == nil && me.NetNS == "" {
+			if link.Type() != "veth" || a.Group != MgmtLinkGroup || a.Flags&net.FlagUp == 0 {
+				return fmt.Errorf("management device %s changed or down", dev)
+			}
+			if err := ns.Do(func() error { return netlink.CheckIngressProgram(link, m.IngressMX, "tc_ingress_mx") }); err != nil {
+				return err
+			}
+			continue
 		}
+		peer, err := me.openPeerNamespace()
 		if err != nil {
 			return err
 		}

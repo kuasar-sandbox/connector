@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -44,12 +45,74 @@ func writeSlotDeviceInfo(mmapSlots *MmappedSlots, slotID uint32, ifindex int, mg
 	})
 }
 
+// Existing devices are namespace-local. A matching name or even a
+// matching ifindex can denote a management peer, Transit, or a foreign
+// device. Check the port role before modifying its qdisc or slot.
+func checkManagedReuse(sw Interface, ns, portNS *netns.NetNS, id uint32, kind PortKind, index int) error {
+	name := workerPortName(sw.Name(), id, kind)
+	link, err := netnsGetLinkInNs(ns, name)
+	if err != nil {
+		return err
+	}
+	a := link.Attrs()
+	meta := sw.Metadata()
+	if index <= 0 || a.Index != index || a.Name != name || name == meta.TransitDev {
+		return fmt.Errorf("device %s is not the expected managed port", name)
+	}
+	for _, l := range meta.WorkerLinks {
+		if l.Index == index {
+			return fmt.Errorf("port %s conflicts with switch infrastructure", name)
+		}
+	}
+	var mapped bool
+	if reverse := sw.Maps().IfindexToSlot; reverse != nil {
+		mapped, err = reverseSlot(reverse, uint32(index), id)
+		if err != nil {
+			return err
+		}
+	}
+	cfg := sw.Config()
+	mac := GetPortMAC(cfg.SwitchMac[:], cfg.PortMac[:], id)
+	if kind == PortKindTap {
+		slot := sw.MmapSlots().GetSlot(id)
+		// The TUN creation path can leave group zero on an existing TAP.
+		// Require both the exact retained slot and its expected MAC.
+		if !isTAP(link) || (a.Group != 0 && a.Group != PortLinkGroup) || !slices.Equal(a.HardwareAddr, mac) || slot.Ifindex != uint32(index) || SlotPortKind(slot) != PortKindTap {
+			return fmt.Errorf("cannot verify managed TAP %s", name)
+		}
+		return nil
+	}
+	if link.Type() != "veth" || a.Group != PortLinkGroup || a.ParentIndex == 0 {
+		return fmt.Errorf("cannot verify managed veth %s", name)
+	}
+	err = checkWorkerPeerFn(ns, link, portNS, PortDeviceName(sw.Name(), id), mac, false)
+	if !netlink.IsLinkNotExist(err) {
+		return err
+	}
+	// A forced reservation does not move a guest's veth back. Permit
+	// reuse of the original switch end only when both maps agree and
+	// the peer is outside the port namespace, not just renamed in it.
+	slot := sw.MmapSlots().GetSlot(id)
+	if !mapped || slot.Ifindex != uint32(index) || SlotPortKind(slot) != PortKindVeth || a.NetNsID < 0 {
+		return err
+	}
+	portID, idErr := workerPeerNSID(ns, portNS)
+	if idErr != nil {
+		return idErr
+	}
+	if a.NetNsID == portID {
+		return err
+	}
+	return nil
+}
+
 // provisionVethSlot creates (or reuses) a veth pair for a single slot in the
 // switch namespace and attaches the shared TC ingress block. Returns the switch-
-// side peer ifindex. Shared reuse also verifies both endpoints.
+// side peer ifindex. Reuse verifies both endpoints.
 //
 // Requires the port netns to exist; caller must have set it up via openPortNetns.
-func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID uint32, cfg *SwitchConfig, w *workerPorts) (int, error) {
+func provisionVethSlot(switchNs, portNs *netns.NetNS, sw Interface, slotID uint32, w *workerPorts) (int, error) {
+	switchName, cfg := sw.Name(), sw.Config()
 	portName := fmt.Sprintf("%s-p%d", switchName, slotID+1)
 	peerName := fmt.Sprintf("%s-n%d", switchName, slotID+1)
 	peerMAC := GetPortMAC(cfg.SwitchMac[:], cfg.PortMac[:], slotID)
@@ -64,6 +127,8 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID 
 			if err := w.recheck(slotID, PortKindVeth, existing); err != nil {
 				return 0, err
 			}
+		} else if err := checkManagedReuse(sw, switchNs, portNs, slotID, PortKindVeth, existing); err != nil {
+			return 0, err
 		}
 		if err := netnsDoFn(switchNs, func() error {
 			return netlinkAddClsactWithBlock(existing, PortIngressBlockID)
@@ -71,6 +136,8 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID 
 			return 0, fmt.Errorf("ensure clsact on existing veth peer: %w", err)
 		}
 		return existing, nil
+	} else if !netlink.IsLinkNotExist(err) {
+		return 0, fmt.Errorf("inspect existing veth peer: %w", err)
 	}
 
 	spec := netlink.VethSpec{
@@ -112,7 +179,8 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, switchName string, slotID 
 // connector-ctl vswitch owns its lifecycle (provision creates, stop deletes).
 //
 // Shared ports verify the current generation before touching clsact.
-func provisionTapSlot(switchNs *netns.NetNS, switchName string, slotID uint32, cfg *SwitchConfig, w *workerPorts) (int, error) {
+func provisionTapSlot(switchNs *netns.NetNS, sw Interface, slotID uint32, w *workerPorts) (int, error) {
+	switchName, cfg := sw.Name(), sw.Config()
 	tapName := fmt.Sprintf("%s-t%d", switchName, slotID+1)
 	portMAC := GetPortMAC(cfg.SwitchMac[:], cfg.PortMac[:], slotID)
 
@@ -126,6 +194,8 @@ func provisionTapSlot(switchNs *netns.NetNS, switchName string, slotID uint32, c
 			if err := w.recheck(slotID, PortKindTap, existing); err != nil {
 				return 0, err
 			}
+		} else if err := checkManagedReuse(sw, switchNs, nil, slotID, PortKindTap, existing); err != nil {
+			return 0, err
 		}
 		if err := netnsDoFn(switchNs, func() error {
 			return netlinkAddClsactWithBlock(existing, PortIngressBlockID)
@@ -133,6 +203,8 @@ func provisionTapSlot(switchNs *netns.NetNS, switchName string, slotID uint32, c
 			return 0, fmt.Errorf("ensure clsact on existing tap: %w", err)
 		}
 		return existing, nil
+	} else if !netlink.IsLinkNotExist(err) {
+		return 0, fmt.Errorf("inspect existing tap: %w", err)
 	}
 
 	ifindex, err := netlinkCreateTapInNs(switchNs, netlink.TapSpec{
@@ -274,7 +346,19 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	defer sw.Close()
 
 	cfg := sw.Config()
+	if opts.Port < 0 || uint64(opts.Port) > uint64(cfg.N_ports) {
+		return nil, fmt.Errorf("port %d: %w (max %d)", opts.Port, ErrPortOutOfRange, cfg.N_ports)
+	}
+	if opts.Count < 0 {
+		return nil, fmt.Errorf("count must be non-negative")
+	}
+	if opts.Port != 0 && opts.Count != 0 {
+		return nil, fmt.Errorf("count and port are mutually exclusive")
+	}
 	meta := sw.Metadata()
+	if err := meta.checkManagedStart(); err != nil {
+		return nil, err
+	}
 	mmapSlots := sw.MmapSlots()
 
 	// Get switch namespace
@@ -284,11 +368,16 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	}
 	defer switchNs.Close()
 	var w *workerPorts
+	if meta.LinkOwner != nil && meta.Shared == nil {
+		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, checkProvision); err != nil {
+			return nil, err
+		}
+	}
 	if b := meta.Shared; b != nil {
 		if err := b.CheckWorkerNamespaces(switchNs); err != nil {
 			return nil, err
 		}
-		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, true); err != nil {
+		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, checkReadiness); err != nil {
 			return nil, err
 		}
 		w, err = inspectWorkerPorts(switchNs, switchName, meta, cfg)
@@ -457,9 +546,9 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			if err := openPortNetns(); err != nil {
 				return nil, err
 			}
-			newIfindex, err = provisionVethSlot(switchNs, portNs, switchName, slotID, cfg, w)
+			newIfindex, err = provisionVethSlot(switchNs, portNs, sw, slotID, w)
 		case PortKindTap:
-			newIfindex, err = provisionTapSlot(switchNs, switchName, slotID, cfg, w)
+			newIfindex, err = provisionTapSlot(switchNs, sw, slotID, w)
 		default:
 			return nil, fmt.Errorf("slot %d: unsupported mode %s", slotID, opts.Mode)
 		}

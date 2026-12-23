@@ -1760,3 +1760,10 @@ func TestRunDHCPServeNewServerError(t *testing.T) {
 		t.Error("expected error for server creation failure")
 	}
 }
+
+func TestOpenPortRejectsWrappedIndex(t *testing.T) {
+	sw := &fakeVSwitch{config: &vswitch.SwitchConfig{N_ports: 2}}
+	if _, err := validateOpenPort(sw, 1<<32+1); !errors.Is(err, vswitch.ErrPortOutOfRange) {
+		t.Fatalf("open-port: %v", err)
+	}
+}

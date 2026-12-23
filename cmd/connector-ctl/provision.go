@@ -47,7 +47,13 @@ func init() {
 func runProvision(cmd *cobra.Command, args []string) error {
 	switchName := args[0]
 
-	if provisionCount > 0 && provisionPort > 0 {
+	if provisionCount < 0 {
+		return fmt.Errorf("--count must be non-negative")
+	}
+	if provisionPort < 0 || (provisionPort == 0 && cmd != nil && cmd.Flags().Changed("port")) {
+		return fmt.Errorf("--port must be a positive integer")
+	}
+	if provisionPort > 0 && (provisionCount > 0 || (cmd != nil && cmd.Flags().Changed("count"))) {
 		return fmt.Errorf("--count and --port are mutually exclusive")
 	}
 

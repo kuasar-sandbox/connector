@@ -8,12 +8,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/cilium/ebpf"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
+	"github.com/kuasar-sandbox/connector/pkg/netns"
+	nl "github.com/vishvananda/netlink"
 )
 
 func skipIfNotRoot(t *testing.T) {
@@ -449,7 +452,23 @@ func TestProvisionReverseIndexRetry(t *testing.T) {
 	const idx = uint32(25)
 	sw := newProvisionTestSwitch("sw", []uint32{InnerIPReserved})
 	mockProvisionDeps(sw, nil, nil)
-	netlinkGetLinkIndexInNs = func(netlink.NetNS, string) (int, error) { return int(idx), nil }
+	// The first pass creates the TAP. Only a retry can reuse its
+	// published identity, even if its reverse mapping is still absent.
+	var tap *nl.Tuntap
+	netlinkCreateTapInNs = func(_ netlink.NetNS, spec netlink.TapSpec) (int, error) {
+		if tap != nil {
+			t.Fatal("unexpected second TAP creation")
+		}
+		tap = &nl.Tuntap{LinkAttrs: nl.LinkAttrs{Name: spec.Name, HardwareAddr: spec.MACAddr, Group: spec.Group, Index: int(idx)}, Mode: nl.TUNTAP_MODE_TAP}
+		return int(idx), nil
+	}
+	netlinkGetLinkIndexInNs = func(netlink.NetNS, string) (int, error) {
+		if tap == nil {
+			return 0, syscall.ENOENT
+		}
+		return int(idx), nil
+	}
+	netnsGetLinkInNs = func(*netns.NetNS, string) (nl.Link, error) { return tap, nil }
 	provision := func(want uint32) {
 		t.Helper()
 		sw.maps.IfindexToSlot, err = reverse.Clone()

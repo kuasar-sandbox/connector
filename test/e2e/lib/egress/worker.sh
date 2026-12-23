@@ -169,6 +169,13 @@ echo 'shared TAP and veth reject foreign devices, stale indices and peer changes
 # TAPFD PREPARE cannot select an explicit port. Keep a free veth before
 # the available TAP and verify that successive requests skip the veth.
 "${ctl[@]}" start "${base[@]}" --mode=tap --port-netns=ports --reserved >/dev/null
+slots=$("${ctl[@]}" show slots sw)
+for selector in --count=-1 --port=-1 --port=0 --port=5 --port=4294967297; do
+    if "${ctl[@]}" provision sw "$selector" >/run/err 2>&1; then exit 1; fi
+    [[ $("${ctl[@]}" show slots sw) == "$slots" ]]
+done
+if "${ctl[@]}" provision sw --port=1 --count=0 >/run/err 2>&1; then exit 1; fi
+[[ $("${ctl[@]}" show slots sw) == "$slots" ]]
 "${ctl[@]}" provision sw --port=1 --mode=veth >/dev/null
 "${ctl[@]}" provision sw --port=2 --mode=tap >/dev/null
 "${ctl[@]}" serve "${base[@]}" --mode=tap --port-netns=ports --tapfd-listen=/run/ctl.sock >/run/serve 2>&1 &

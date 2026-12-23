@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 
 	"github.com/cilium/ebpf"
@@ -15,6 +16,7 @@ import (
 // SwitchMetadata is the JSON metadata stored in the BPF metadata map.
 // Using JSON (rather than a fixed C struct) allows flexible schema evolution.
 type SwitchMetadata struct {
+	ManagedStarting   bool              `json:"s,omitempty"`
 	Version           int               `json:"version,omitempty"`
 	SwitchNetNS       string            `json:"switch_netns"`
 	PortNetNS         string            `json:"port_netns"`
@@ -36,6 +38,24 @@ type MgmtExtractMeta struct {
 	NetNS         string   `json:"netns"`
 	Dev           string   `json:"dev"`
 	ServiceRoutes []string `json:"service_routes"` // Extraction match CIDRs, not interface addresses
+}
+
+// A recovery record can be pinned before the anchor or first management
+// device exists. It is usable for stop/repair, never for successful reuse.
+func (m *SwitchMetadata) checkManagedStart() error {
+	if m.Shared != nil {
+		return nil
+	}
+	incomplete := m.LinkOwner != nil && (len(m.LinkOwner) != 6 || len(m.WorkerLinks) != m.MgmtCount()+1)
+	for _, link := range m.WorkerLinks {
+		if link.RetiredNamespace != 0 {
+			return fmt.Errorf("managed repair incomplete: %w", ErrConfigMismatch)
+		}
+	}
+	if m.ManagedStarting || incomplete {
+		return fmt.Errorf("managed switch activation incomplete, stop or repair before retrying: %w", ErrConfigMismatch)
+	}
+	return nil
 }
 
 // Accessor methods for backward compatibility.
@@ -117,18 +137,48 @@ func (m *SwitchMetadata) MgmtServiceInfos() []MgmtServiceInfo {
 	return MgmtServiceInfosFromStrings(m.MgmtServices)
 }
 
-// SaveMetadata serializes metadata as JSON and writes it to the BPF metadata map.
-func SaveMetadata(metadataMap BPFMap, meta *SwitchMetadata) error {
+// Reject an unrepresentable managed replacement before releasing any
+// ports. Link indices, namespace inodes and leases are not known yet.
+// Reserve their maximum encoded widths, including the block anchor.
+func (cfg *Config) validateMetadataSize() error {
+	meta := initialMetadata(cfg)
+	if cfg.TransitDevMode != "shared" {
+		if len(cfg.MgmtExtracts) != 0 {
+			meta.LinkOwner = make(net.HardwareAddr, 6)
+			meta.WorkerLinks = []workerLink{{Index: math.MaxInt32}}
+			for range cfg.MgmtExtracts {
+				meta.WorkerLinks = append(meta.WorkerLinks, workerLink{Index: math.MaxInt32, Peer: math.MaxInt32, Namespace: math.MaxUint64})
+			}
+		}
+		if cfg.TransitAddrAuto {
+			meta.TransitDevAddr = "255.255.255.255/32"
+			meta.TransitDevNexthop = "255.255.255.255"
+		}
+	}
+	_, err := encodeMetadata(meta)
+	return err
+}
+
+func encodeMetadata(meta *SwitchMetadata) ([]byte, error) {
 	var value any = meta
 	if meta.Shared != nil {
 		value = sharedMetadata{meta, meta.Shared}
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
-		return fmt.Errorf("failed to marshal metadata: %w", err)
+		return nil, fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 	if len(data) > bpf.MetadataMaxSize {
-		return fmt.Errorf("metadata too large: %d bytes exceeds max %d", len(data), bpf.MetadataMaxSize)
+		return nil, fmt.Errorf("metadata too large: %d bytes exceeds max %d", len(data), bpf.MetadataMaxSize)
+	}
+	return data, nil
+}
+
+// SaveMetadata serializes metadata as JSON and writes it to the BPF metadata map.
+func SaveMetadata(metadataMap BPFMap, meta *SwitchMetadata) error {
+	data, err := encodeMetadata(meta)
+	if err != nil {
+		return err
 	}
 	if meta.Version == 0 {
 		meta.Version = 1
@@ -180,11 +230,18 @@ func initialMetadata(cfg *Config) *SwitchMetadata {
 	if cfg.TransitDevMode == "shared" {
 		meta.TransitDev = ""
 	}
-	if cfg.TransitAddr != nil {
-		meta.TransitDevAddr = cfg.TransitAddr.String()
+	if cfg.TransitDevMode != "shared" && (len(cfg.MgmtExtracts) > 0 || cfg.TransitAddrAuto) {
+		meta.ManagedStarting = true
 	}
-	if cfg.TransitNexthop != nil {
-		meta.TransitDevNexthop = cfg.TransitNexthop.String()
+	// A Config may be reused after a previous lease. Never publish its old
+	// address or next hop until the current acquisition actually succeeds.
+	if !cfg.TransitAddrAuto || cfg.TransitDevMode == "shared" {
+		if cfg.TransitAddr != nil {
+			meta.TransitDevAddr = cfg.TransitAddr.String()
+		}
+		if cfg.TransitNexthop != nil {
+			meta.TransitDevNexthop = cfg.TransitNexthop.String()
+		}
 	}
 	for _, me := range cfg.MgmtExtracts {
 		routes := make([]string, len(me.ServiceRoutes))

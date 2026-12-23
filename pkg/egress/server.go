@@ -339,6 +339,9 @@ func serve(ctx context.Context, path string, log io.Writer, state string, receiv
 		snapshot["configuration_generation"] = generation
 		snapshot["reload_error"] = lastError
 		snapshot["interfaces"] = InterfaceStatus(*c)
+		if receiver != nil && receiver.Switch.TransitAddrAuto {
+			snapshot["local_receiver_lease"] = receiver.checkLease(source)
+		}
 		if len(shared.all) > 0 {
 			state := map[string]any{}
 			for name, r := range shared.links {

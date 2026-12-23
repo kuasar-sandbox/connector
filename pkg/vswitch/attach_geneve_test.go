@@ -696,3 +696,36 @@ func TestAttachmentRejectsUnsupportedSwitchBeforeMutation(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectInvalidPortBeforeSlotAccess(t *testing.T) {
+	defer resetDeps()
+	s, slots := newGeneveAttachTestContext(&SwitchConfig{}, true)
+	defer slots.Close()
+	for _, port := range []int{-1, 3, 1<<32 + 1} {
+		if _, err := s.Attach(AttachOptions{Port: port, InnerIP: net.ParseIP("10.0.0.1"), SkipDevice: true}); !errors.Is(err, ErrPortOutOfRange) {
+			t.Errorf("attach %d: %v", port, err)
+		}
+		if _, err := s.Reserve(ReserveOptions{Port: port, Force: true}); err == nil {
+			t.Errorf("reserved %d", port)
+		}
+		for i := uint32(0); i < 2; i++ {
+			if slots.GetInnerIP(i) != InnerIPFree {
+				t.Fatalf("slot %d changed", i)
+			}
+		}
+	}
+	for i := uint32(0); i < 2; i++ {
+		slots.GetSlot(i).InnerIp = 100 + i
+		slots.GetSlot(i).Mode = uint8(PortKindTap)
+	}
+	for _, port := range []int{-1, 3, 1<<32 + 1} {
+		if err := s.Detach(DetachOptions{Port: port}); err == nil {
+			t.Errorf("detached %d", port)
+		}
+		for i := uint32(0); i < 2; i++ {
+			if slots.GetInnerIP(i) != 100+i {
+				t.Fatalf("slot %d changed", i)
+			}
+		}
+	}
+}

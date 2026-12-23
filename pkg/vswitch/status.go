@@ -204,7 +204,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 	// Provisioning order: create device → CAS(Reserved→Free).
 	// By reading slots first, a non-Reserved slot guarantees its device already exists.
 	portsToCheck, mgmtIfindexes, transitIfindexes := buildPortsToCheck(cfg.N_ports, mmapSlots)
-	hasMgmt := len(mgmtIfindexes) > 0 || (meta.Shared != nil && meta.MgmtCount() != 0)
+	hasMgmt := len(mgmtIfindexes) > 0 || ((meta.Shared != nil || meta.LinkOwner != nil) && meta.MgmtCount() != 0)
 	if meta.Shared != nil {
 		transitIfindexes[meta.Shared.Private.Index] = struct{}{}
 	}
@@ -257,19 +257,28 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 		return nil, fmt.Errorf("check devices in switch namespace: %w", err)
 	}
 
-	if meta.Shared != nil {
+	if err := meta.checkManagedStart(); err != nil {
+		portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "ActivationIncomplete", Message: err.Error()}
+	}
+	if meta.Shared != nil || meta.LinkOwner != nil {
+		reason := "Shared"
+		if meta.Shared == nil {
+			reason = "Managed"
+		}
 		// Start creates these links before any slot is provisioned. Resolve
 		// unnamed peers in the owner namespace, outside the switch callback.
 		if portCond.Status == ConditionTrue {
-			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, true, 0, 1); err != nil {
-				portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "SharedAnchorUnavailable", Message: err.Error()}
+			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, checkReadiness, 0, 1); err != nil {
+				portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: reason + "AnchorUnavailable", Message: err.Error()}
 			}
 		}
 		if hasMgmt && mgmtCond.Status == ConditionTrue {
-			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, true, 1, meta.MgmtCount()+1); err != nil {
-				mgmtCond = Condition{Type: ConditionMgmtDevicesReady, Status: ConditionFalse, Reason: "SharedManagementUnavailable", Message: err.Error()}
+			if err := meta.checkWorkerLinkRange(switchNs, switchName, cfg, checkReadiness, 1, meta.MgmtCount()+1); err != nil {
+				mgmtCond = Condition{Type: ConditionMgmtDevicesReady, Status: ConditionFalse, Reason: reason + "ManagementUnavailable", Message: err.Error()}
 			}
 		}
+	}
+	if meta.Shared != nil {
 		if portCond.Status == ConditionTrue {
 			for _, p := range portsToCheck {
 				slot := mmapSlots.GetSlot(p.slotID)
@@ -340,7 +349,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 func (m *SwitchMetadata) checkPortDevices(portsToCheck []portCheck, nsIfindexMap map[int]netlink.Link) Condition {
 	// The shared classifier is installed before the first port. No ports
 	// means no per-device checks, but provisioning still needs the program.
-	if len(portsToCheck) == 0 && m.Shared == nil {
+	if len(portsToCheck) == 0 && m.Shared == nil && m.LinkOwner == nil {
 		return Condition{Type: ConditionPortDevicesReady, Status: ConditionTrue, Message: "0 ports to check (all reserved)"}
 	}
 

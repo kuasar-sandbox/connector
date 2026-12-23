@@ -3,6 +3,7 @@ package vswitch
 import (
 	"errors"
 	"fmt"
+	"net"
 	"syscall"
 	"testing"
 
@@ -243,6 +244,23 @@ func TestStopUnpinMapsError(t *testing.T) {
 	}
 }
 
+func TestStopReleasedLegacyManagementNeedsEvidence(t *testing.T) {
+	defer resetDeps()
+	mockStartControlDeps()
+	meta := &SwitchMetadata{SwitchNetNS: "switch", MgmtExtracts: []MgmtExtractMeta{{Dev: "mg0"}}}
+	mockStopSwitchWithMeta(2, meta, func(slots *MmappedSlots) {
+		for i := uint32(0); i < 2; i++ {
+			slots.TryReserve(i, InnerIPFree)
+		}
+	})
+	netnsGetByName = func(string) (*netns.NetNS, error) { return &netns.NetNS{}, nil }
+	netnsGetLinkInNs = func(*netns.NetNS, string) (nl.Link, error) { return &nl.Veth{}, nil }
+	bpfUnpinMaps = func(string) error { t.Fatal("unpin without evidence"); return nil }
+	if err := StopReleased("sw0"); err == nil || !containsSubstring(err.Error(), "legacy management") {
+		t.Fatalf("stop: %v", err)
+	}
+}
+
 func TestStopGetCurrentNSFailure(t *testing.T) {
 	defer resetDeps()
 	mockStartControlDeps()
@@ -267,48 +285,46 @@ func TestStopGetCurrentNSFailure(t *testing.T) {
 	}
 }
 
-func TestStopSuccessWithDevices(t *testing.T) {
-	defer resetDeps()
-	mockStartControlDeps()
-
-	mockStopSwitchWithMeta(4, &SwitchMetadata{
-		SwitchNetNS:  "switch_ns",
-		TransitDev:   "eth0",
-		MgmtExtracts: []MgmtExtractMeta{{}, {}},
-	}, func(slots *MmappedSlots) {
-		for i := uint32(0); i < 4; i++ {
-			slots.UpdateSlotFields(i, func(s *SlotItem) {
-				s.Ifindex = 100 + i
-				s.MgmtCidrCount = 1
-				s.MgmtCidrs0.Ifindex = 200 + (i % 2)
+func TestStopLegacyManagementCoverage(t *testing.T) {
+	for _, count := range []int{3, 2} {
+		t.Run(fmt.Sprintf("%d+1", count), func(t *testing.T) {
+			defer resetDeps()
+			mockStartControlDeps()
+			first := MgmtCIDR{Ifindex: 200}
+			slots := mockStopSwitchWithMeta(4, &SwitchMetadata{
+				SwitchNetNS: "switch_ns", TransitDev: "eth0",
+				MgmtExtracts: []MgmtExtractMeta{{Dev: "mg0", ServiceRoutes: make([]string, count)}, {Dev: "mg1", ServiceRoutes: []string{"192.0.2.1"}}},
+			}, func(slots *MmappedSlots) {
+				for i := uint32(0); i < 4; i++ {
+					writeSlotDeviceInfo(slots, i, 100+int(i), []mgmtInfo{
+						{cidrs: []MgmtCIDR{first, first, first}[:count]},
+						{cidrs: []MgmtCIDR{{Ifindex: 201}}},
+					}, 0, 0)
+				}
 			})
-		}
-	})
-
-	netnsGetByName = func(name string) (*netns.NetNS, error) {
-		return &netns.NetNS{}, nil
-	}
-	netnsGetCurrent = func() (*netns.NetNS, error) {
-		return &netns.NetNS{}, nil
-	}
-	netnsMoveDevice = func(devName string, fromNs, toNs *netns.NetNS) error {
-		return nil
-	}
-	var deletedIfindexes []int
-	netlinkDelLinkByIndexInNs = func(ns netlink.NetNS, ifindex int) error {
-		deletedIfindexes = append(deletedIfindexes, ifindex)
-		return nil
-	}
-
-	err := Stop("sw0", StopOptions{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Port ifindexes (100-103) + mgmt ifindexes (200, 201) should be deleted individually
-	// 4 ports + 2 deduplicated mgmt = 6 total
-	if len(deletedIfindexes) != 6 {
-		t.Errorf("expected 6 delete calls, got %d: %v", len(deletedIfindexes), deletedIfindexes)
+			netnsGetByName = func(string) (*netns.NetNS, error) { return &netns.NetNS{}, nil }
+			netnsGetCurrent = func() (*netns.NetNS, error) { return &netns.NetNS{}, nil }
+			netnsGetLinkInNs = func(_ *netns.NetNS, dev string) (nl.Link, error) {
+				id := map[string]int{"sw0-m0": 200, "sw0-m1": 201}[dev]
+				return &nl.Veth{LinkAttrs: nl.LinkAttrs{Index: id, Group: MgmtLinkGroup}}, nil
+			}
+			checkWorkerPeerFn = func(_ *netns.NetNS, _ nl.Link, _ *netns.NetNS, _ string, _ net.HardwareAddr, _ bool) error {
+				return nil
+			}
+			netnsMoveDevice = func(string, *netns.NetNS, *netns.NetNS) error { return nil }
+			var deleted []int
+			netlinkDelLinkByIndexInNs = func(_ netlink.NetNS, id int) error { deleted = append(deleted, id); return nil }
+			unpinned := false
+			bpfUnpinMaps = func(string) error { unpinned = true; return nil }
+			err := Stop("sw0", StopOptions{})
+			if count == 3 {
+				if err == nil || !containsSubstring(err.Error(), "sw0-m1") || len(deleted) != 0 || unpinned || slots.GetInnerIP(0) != InnerIPFree {
+					t.Fatalf("incomplete record: err=%v deleted=%v unpinned=%v", err, deleted, unpinned)
+				}
+			} else if err != nil || len(deleted) != 6 || !unpinned {
+				t.Fatalf("complete record: err=%v deleted=%v unpinned=%v", err, deleted, unpinned)
+			}
+		})
 	}
 }
 
@@ -402,8 +418,7 @@ func TestStopVethDeletionError(t *testing.T) {
 	mockStartControlDeps()
 
 	mockStopSwitchWithMeta(2, &SwitchMetadata{
-		SwitchNetNS:  "switch_ns",
-		MgmtExtracts: []MgmtExtractMeta{{}},
+		SwitchNetNS: "switch_ns",
 	}, func(slots *MmappedSlots) {
 		for i := uint32(0); i < 2; i++ {
 			slots.UpdateSlotFields(i, func(s *SlotItem) {
@@ -968,7 +983,7 @@ func TestSharedAnchorBeforeAndAfterActivation(t *testing.T) {
 		}
 		return anchor, nil
 	}
-	check := func() error { return meta.checkWorkerLinks(ns, "sw", &SwitchConfig{}, false) }
+	check := func() error { return meta.checkWorkerLinks(ns, "sw", &SwitchConfig{}, checkRemoval) }
 	if err := check(); err != nil {
 		t.Fatal("unrelated name before LinkAdd blocked rollback", err)
 	}
