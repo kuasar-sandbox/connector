@@ -16,6 +16,9 @@ import (
 // SwitchMetadata is the JSON metadata stored in the BPF metadata map.
 // Using JSON (rather than a fixed C struct) allows flexible schema evolution.
 type SwitchMetadata struct {
+	// ManagedPorts distinguishes generation-tagged ports from legacy
+	// switches where only the management devices were tagged.
+	ManagedPorts      bool              `json:"p,omitempty"`
 	ManagedStarting   bool              `json:"s,omitempty"`
 	Version           int               `json:"version,omitempty"`
 	SwitchNetNS       string            `json:"switch_netns"`
@@ -46,7 +49,7 @@ func (m *SwitchMetadata) checkManagedStart() error {
 	if m.Shared != nil {
 		return nil
 	}
-	incomplete := m.LinkOwner != nil && (len(m.LinkOwner) != 6 || len(m.WorkerLinks) != m.MgmtCount()+1)
+	incomplete := (m.ManagedPorts || m.LinkOwner != nil) && (len(m.LinkOwner) != 6 || len(m.WorkerLinks) != m.MgmtCount()+1)
 	for _, link := range m.WorkerLinks {
 		if link.RetiredNamespace != 0 {
 			return fmt.Errorf("managed repair incomplete: %w", ErrConfigMismatch)
@@ -137,19 +140,40 @@ func (m *SwitchMetadata) MgmtServiceInfos() []MgmtServiceInfo {
 	return MgmtServiceInfosFromStrings(m.MgmtServices)
 }
 
-// Reject an unrepresentable managed replacement before releasing any
-// ports. Link indices, namespace inodes and leases are not known yet.
-// Reserve their maximum encoded widths, including the block anchor.
+// The anchor and management devices are recorded before provisioning.
+// Reserve their largest possible indexes and the namespace inodes.
 func (cfg *Config) validateMetadataSize() error {
+	return cfg.validatePlannedMetadata(nil)
+}
+
+func (cfg *Config) validatePlannedMetadata(binding *uplink.Binding) error {
 	meta := initialMetadata(cfg)
-	if cfg.TransitDevMode != "shared" {
-		if len(cfg.MgmtExtracts) != 0 {
-			meta.LinkOwner = make(net.HardwareAddr, 6)
-			meta.WorkerLinks = []workerLink{{Index: math.MaxInt32}}
-			for range cfg.MgmtExtracts {
-				meta.WorkerLinks = append(meta.WorkerLinks, workerLink{Index: math.MaxInt32, Peer: math.MaxInt32, Namespace: math.MaxUint64})
-			}
+	meta.LinkOwner = make(net.HardwareAddr, 6)
+	meta.WorkerLinks = []workerLink{{Index: math.MaxInt32}}
+	for range cfg.MgmtExtracts {
+		meta.WorkerLinks = append(meta.WorkerLinks, workerLink{Index: math.MaxInt32, Peer: math.MaxInt32, Namespace: math.MaxUint64})
+	}
+	if cfg.TransitDevMode == "shared" {
+		meta.IngressNX = math.MaxUint32
+		if meta.MgmtCount() > 0 {
+			meta.IngressMX = math.MaxUint32
 		}
+		if cfg.PortNetNS != "" {
+			meta.PortNamespace = math.MaxUint64
+		}
+		if binding != nil {
+			// PlanWorkerPair supplied names, addresses and namespace IDs.
+			// Check the largest intermediate record before loading or pinning.
+			b := *binding
+			b.Host.Index, b.Private.Index = math.MaxInt32, math.MaxInt32
+			b.Tap = uplink.Device{Name: b.Host.Name, Index: math.MaxInt32, MAC: b.Host.MAC}
+			b.Filter, b.FilterPriority = math.MaxUint32, math.MaxUint16
+			b.TransitIngress, b.Outbound, b.Reinject, b.AfterPacket = math.MaxUint32, math.MaxUint32, math.MaxUint32, math.MaxUint32
+			b.GuardianConfirmed = true
+			meta.Shared = &b
+		}
+	} else {
+		meta.ManagedPorts = true
 		if cfg.TransitAddrAuto {
 			meta.TransitDevAddr = "255.255.255.255/32"
 			meta.TransitDevNexthop = "255.255.255.255"
@@ -230,7 +254,7 @@ func initialMetadata(cfg *Config) *SwitchMetadata {
 	if cfg.TransitDevMode == "shared" {
 		meta.TransitDev = ""
 	}
-	if cfg.TransitDevMode != "shared" && (len(cfg.MgmtExtracts) > 0 || cfg.TransitAddrAuto) {
+	if cfg.TransitDevMode != "shared" {
 		meta.ManagedStarting = true
 	}
 	// A Config may be reused after a previous lease. Never publish its old

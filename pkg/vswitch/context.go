@@ -2,6 +2,7 @@ package vswitch
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 )
@@ -122,4 +123,33 @@ func (s *switchContext) Ports(allocatedOnly bool) []PortSlot {
 		})
 	}
 	return result
+}
+
+// A handle can be opened between publishing the plan and initializing
+// the slots. Re-read only that incomplete snapshot, through its pinned
+// map, without changing fields shared by concurrent SDK calls.
+func (s *switchContext) activationSnapshot() (*SwitchMetadata, error) {
+	m := s.meta
+	if m == nil || !m.ManagedStarting || s.maps == nil || s.maps.Metadata == nil {
+		return m, nil
+	}
+	current, err := getSwitchMetadataFn(s.maps.Metadata)
+	if err != nil {
+		return nil, fmt.Errorf("refresh managed activation: %w", err)
+	}
+	if current == nil || current.Shared != nil || !slices.Equal(current.LinkOwner, m.LinkOwner) || current.SwitchNetNS != m.SwitchNetNS || current.PortNetNS != m.PortNetNS || current.TransitDev != m.TransitDev || current.ManagedPorts != m.ManagedPorts {
+		return nil, fmt.Errorf("switch changed during activation: %w", ErrConfigMismatch)
+	}
+	return current, nil
+}
+
+func (s *switchContext) requireActivation() error {
+	m, err := s.activationSnapshot()
+	if err != nil || m == nil {
+		return err
+	}
+	if m.Shared != nil && m.Shared.Activating {
+		return fmt.Errorf("shared switch activation incomplete, reopen after startup: %w", ErrConfigMismatch)
+	}
+	return m.checkManagedStart()
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -726,6 +727,65 @@ func TestRejectInvalidPortBeforeSlotAccess(t *testing.T) {
 			if slots.GetInnerIP(i) != 100+i {
 				t.Fatalf("slot %d changed", i)
 			}
+		}
+	}
+}
+
+func TestManagedActivationAdmission(t *testing.T) {
+	defer resetDeps()
+	static := initialMetadata(&Config{TransitDev: "egress-tx", TransitAddr: &net.IPNet{IP: net.ParseIP("198.18.0.2"), Mask: net.CIDRMask(24, 32)}})
+	if !static.ManagedStarting || static.checkManagedStart() == nil {
+		t.Error("static Transit was published before activation")
+	}
+	sw, slots := newGeneveAttachTestContext(&SwitchConfig{}, true)
+	opts := AttachOptions{Port: 1, InnerIP: net.IPv4(10, 0, 0, 2)}
+	sw.meta = &SwitchMetadata{ManagedStarting: true, SwitchNetNS: "sw"}
+	sw.maps.Metadata = &ebpf.Map{}
+	current := *sw.meta
+	getSwitchMetadataFn = func(BPFMap) (*SwitchMetadata, error) { return &current, nil }
+	writeGeneveOptsFn = func(BPFMap, uint32, *GeneveOptsValue) error { return nil }
+	if _, err := sw.Attach(opts); err == nil || slots.CountAllocatedSlots() != 0 {
+		t.Fatalf("claimed uninitialized slot: %v allocated=%d", err, slots.CountAllocatedSlots())
+	}
+	if _, err := sw.Reserve(ReserveOptions{Port: 1}); err == nil || slots.CountReservedSlots() != 0 {
+		t.Fatal("reserved uninitialized slot")
+	}
+	current.ManagedStarting = false
+	current.SwitchNetNS = "other"
+	if _, err := sw.Attach(opts); err == nil || slots.CountAllocatedSlots() != 0 {
+		t.Fatal("accepted changed identity")
+	}
+	current.SwitchNetNS = "sw"
+	slots.GetSlot(0).Ifindex = 42
+	if _, err := sw.Attach(opts); err != nil {
+		t.Fatalf("handle opened during startup: %v", err)
+	}
+	if !sw.meta.ManagedStarting {
+		t.Fatal("changed cached metadata")
+	}
+}
+
+func TestAutoMovePreservesLookupFailures(t *testing.T) {
+	defer resetDeps()
+	sw, slots := newGeneveAttachTestContext(&SwitchConfig{}, true)
+	sw.meta.PortNetNS = "ports"
+	writeGeneveOptsFn = func(BPFMap, uint32, *GeneveOptsValue) error { return nil }
+	netnsGetByName = func(string) (*netns.NetNS, error) { return &netns.NetNS{}, nil }
+	opts := AttachOptions{InnerIP: net.ParseIP("10.0.0.1"), ToNetNS: "sandbox"}
+	for _, tc := range []struct {
+		move, lookup, want error
+		moves, lookups     int
+	}{
+		{syscall.EPERM, syscall.ENODEV, syscall.EPERM, 1, 0},
+		{syscall.ENODEV, nil, syscall.ENODEV, 1, 1},
+		{syscall.ENODEV, syscall.EIO, syscall.EIO, 1, 1},
+		{syscall.ENODEV, syscall.ENODEV, syscall.ENODEV, 2, 2},
+	} {
+		moves, lookups := 0, 0
+		netnsMoveDevice = func(string, *netns.NetNS, *netns.NetNS) error { moves++; return tc.move }
+		netnsGetLinkInNs = func(*netns.NetNS, string) (connectornetlink.Link, error) { lookups++; return nil, tc.lookup }
+		if _, err := sw.Attach(opts); !errors.Is(err, tc.want) || moves != tc.moves || lookups != tc.lookups || slots.CountFreeSlots() != 2 {
+			t.Errorf("move=%v lookup=%v: err=%v moves=%d lookups=%d free=%d", tc.move, tc.lookup, err, moves, lookups, slots.CountFreeSlots())
 		}
 	}
 }

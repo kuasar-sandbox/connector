@@ -127,8 +127,11 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, sw Interface, slotID uint3
 			if err := w.recheck(slotID, PortKindVeth, existing); err != nil {
 				return 0, err
 			}
-		} else if err := checkManagedReuse(sw, switchNs, portNs, slotID, PortKindVeth, existing); err != nil {
-			return 0, err
+		}
+		if sw.Metadata().Shared == nil {
+			if err := checkManagedReuse(sw, switchNs, portNs, slotID, PortKindVeth, existing); err != nil {
+				return 0, err
+			}
 		}
 		if err := netnsDoFn(switchNs, func() error {
 			return netlinkAddClsactWithBlock(existing, PortIngressBlockID)
@@ -178,7 +181,7 @@ func provisionVethSlot(switchNs, portNs *netns.NetNS, sw Interface, slotID uint3
 // Returns the tap's ifindex. The tap is created persistent so that
 // connector-ctl vswitch owns its lifecycle (provision creates, stop deletes).
 //
-// Shared ports verify the current generation before touching clsact.
+// Marked ports verify the current generation before touching clsact.
 func provisionTapSlot(switchNs *netns.NetNS, sw Interface, slotID uint32, w *workerPorts) (int, error) {
 	switchName, cfg := sw.Name(), sw.Config()
 	tapName := fmt.Sprintf("%s-t%d", switchName, slotID+1)
@@ -331,6 +334,9 @@ func ProvisionPorts(switchName string, opts ProvisionOptions) (*ProvisionOutput,
 }
 
 func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput) (*ProvisionOutput, error) {
+	if opts.Mode != PortKindTap && opts.Mode != PortKindVeth {
+		return nil, fmt.Errorf("unsupported port mode %d", opts.Mode)
+	}
 	// Acquire control lock (ensures bpffs is mounted)
 	lock, err := acquireControlLockFn(switchName)
 	if err != nil {
@@ -380,6 +386,8 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		if err := meta.checkWorkerLinks(switchNs, switchName, cfg, checkReadiness); err != nil {
 			return nil, err
 		}
+	}
+	if meta.Shared != nil || meta.ManagedPorts {
 		w, err = inspectWorkerPorts(switchNs, switchName, meta, cfg)
 		if err != nil {
 			return nil, err
@@ -394,7 +402,7 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 	portNsName := meta.PortNetnsName()
 	var portNs *netns.NetNS
 	defer func() {
-		if portNs != nil && w == nil {
+		if portNs != nil && meta.Shared == nil {
 			portNs.Close()
 		}
 	}()
@@ -405,7 +413,7 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 		if portNsName == "" {
 			return fmt.Errorf("port-netns is required for veth-mode provision but switch has none configured")
 		}
-		if w != nil {
+		if meta.Shared != nil {
 			var err error
 			portNs, err = w.portNS(sw.Maps().Metadata)
 			return err
@@ -572,6 +580,8 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 			if err = netlinkSetMTUInNs(switchNs, name, b.PortMTU); err != nil {
 				return nil, fmt.Errorf("shared port MTU: %w", err)
 			}
+		}
+		if w != nil {
 			if err := w.ensurePortUp(slotID, opts.Mode, newIfindex); err != nil {
 				return nil, err
 			}
@@ -596,13 +606,13 @@ func provisionPorts(switchName string, opts ProvisionOptions, start *StartOutput
 
 		// Step 3: Even if the index did not change, a retry must complete
 		// the reverse mapping before making this Slot available.
-		if sw.Maps().IfindexToSlot != nil || meta.Shared != nil {
+		if sw.Maps().IfindexToSlot != nil || w != nil {
 			if err := ensureReverseSlot(sw.Maps().IfindexToSlot, uint32(newIfindex), slotID); err != nil {
 				return nil, err
 			}
 		}
 
-		// Step 4: Shared ports stay Reserved until any previous device
+		// Step 4: Marked ports stay Reserved until any previous device
 		// has been verified and removed. A retry can rediscover both kinds.
 		if isModeSwitch {
 			if w != nil {

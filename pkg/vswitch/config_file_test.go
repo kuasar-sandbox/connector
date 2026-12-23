@@ -231,3 +231,20 @@ func TestLoadConfigFilePathErrors(t *testing.T) {
 		t.Fatalf("missing final config diagnostics: %v", err)
 	}
 }
+
+func TestLoadConfigFileWithReader(t *testing.T) {
+	var names []string
+	cfg, err := LoadConfigFileWithReader("base:site:site", func(path string) ([]byte, error) {
+		names = append(names, path)
+		if path == "base" {
+			return []byte(configFileBase), nil
+		}
+		return []byte(fmt.Sprintf("num_ports: %d", len(names))), nil
+	})
+	if err != nil || cfg.NumPorts != 3 || strings.Join(names, ":") != "base:site:site" {
+		t.Fatalf("layers %v, config %+v, err %v", names, cfg, err)
+	}
+	if _, err := LoadConfigFileWithReader("base", nil); err == nil {
+		t.Fatal("missing reader")
+	}
+}

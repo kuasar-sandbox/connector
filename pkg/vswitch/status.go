@@ -27,10 +27,16 @@ func Status(switchName string) (*StatusOutput, error) {
 // Returns the switch status using the pre-loaded context.
 func (s *switchContext) Status() (*StatusOutput, error) {
 	cfg := s.cfg
-	meta := s.meta
+	meta, err := s.activationSnapshot()
+	if err != nil {
+		return nil, err
+	}
 	used := s.mmapSlots.CountAllocatedSlots()
 	reserved := s.mmapSlots.CountReservedSlots()
 	free := s.mmapSlots.CountFreeSlots()
+	if meta.ManagedStarting || meta.Shared != nil && meta.Shared.Activating {
+		free = 0
+	}
 
 	output := &StatusOutput{
 		Switch:         s.name,
@@ -229,8 +235,8 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 
 		// All checks use nsIfindexMap (TC FilterList calls also happen here, in ns context)
 		portCond = meta.checkPortDevices(portsToCheck, nsIfindexMap)
-		if meta.Shared != nil && portCond.Status == ConditionTrue && len(portsToCheck) > 0 {
-			bound, err := netlink.IngressBlockLinks(PortIngressBlockID)
+		if portCond.Status == ConditionTrue && len(portsToCheck) > 0 {
+			bound, err := netlinkIngressBlockLinks(PortIngressBlockID)
 			if err != nil {
 				return fmt.Errorf("inspect port ingress blocks: %w", err)
 			}
@@ -278,7 +284,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 			}
 		}
 	}
-	if meta.Shared != nil {
+	if meta.Shared != nil || meta.ManagedPorts {
 		if portCond.Status == ConditionTrue {
 			for _, p := range portsToCheck {
 				slot := mmapSlots.GetSlot(p.slotID)
@@ -292,6 +298,8 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 				}
 			}
 		}
+	}
+	if meta.Shared != nil {
 		if portCond.Status == ConditionTrue {
 			if err := meta.checkFreeWorkerPeers(maps.Metadata, switchNs, switchName, cfg, mmapSlots, portsToCheck, nsIfindexMap); err != nil {
 				portCond = Condition{Type: ConditionPortDevicesReady, Status: ConditionFalse, Reason: "PortPeerUnavailable", Message: err.Error()}

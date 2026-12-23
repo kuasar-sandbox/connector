@@ -47,7 +47,6 @@ var (
 	newMmappedSlotsFn            = NewMmappedSlots
 	newStatsManagerFn            = NewStatsManager
 	updateSwitchConfigFn         = UpdateSwitchConfig
-	updateSwitchMetadataFn       = UpdateSwitchMetadata
 	saveMetadataFn               = SaveMetadata
 	recordWorkerLinkFn           = recordWorkerLink
 	netlinkCreateOwnedAnchor     = netlink.CreateOwnedAnchor
@@ -86,7 +85,6 @@ var (
 	netlinkGetMTUInNs           = netlink.GetMTUInNs
 	netlinkSetMTUInNs           = netlink.SetMTUInNs
 	netlinkSetMTU               = netlink.SetMTU
-	netlinkDeleteVethPairInNs   = netlink.DeleteVethPairInNs
 	netlinkDeleteVethPair       = netlink.DeleteVethPair
 	netlinkDelLinkByIndex       = netlink.DeleteLinkByIndex
 	netlinkDelLinkByIndexInNs   = netlink.DeleteLinkByIndexInNs
@@ -100,10 +98,10 @@ var (
 	netlinkAddDefaultRoute      = netlink.AddDefaultRoute
 	netlinkAddDeviceRoute       = netlink.AddDeviceRoute
 	netlinkGetLinkIndexInNs     = netlink.GetLinkIndexInNs
-	netlinkCreateDummyLink      = netlink.CreateDummyLink
 	netlinkDeleteLinkByNameInNs = netlink.DeleteLinkByNameInNs
 	netlinkAddClsactWithBlock   = netlink.AddClsactWithBlock
 	netlinkAddBlockFilter       = netlink.AddBlockFilter
+	netlinkIngressBlockLinks    = netlink.IngressBlockLinks
 	netlinkHasBlockFilter       = netlink.HasBlockFilter
 	netlinkCreateTapInNs        = netlink.CreateTapInNs
 	netlinkDeleteTapInNs        = netlink.DeleteTapInNs

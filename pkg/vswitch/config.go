@@ -288,6 +288,9 @@ func (c *Config) ValidateReserved() error {
 
 // validateBase runs the checks that apply to every start path.
 func (c *Config) validateBase() error {
+	if c.DefaultMode != PortKindTap && c.DefaultMode != PortKindVeth {
+		return fmt.Errorf("unsupported port mode %d", c.DefaultMode)
+	}
 	c.applyGeneveDefaults()
 	switch c.TransitDevMode {
 	case "", "managed":

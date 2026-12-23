@@ -416,7 +416,7 @@ func checkWorkerPort(name string, meta *SwitchMetadata, cfg *SwitchConfig, id ui
 		valid = a.HardwareAddr.String() == alias && a.Name == PeerDeviceName(name, id) && l.Type() == "veth" && a.ParentIndex != 0
 	}
 	if !valid || a.Group != PortLinkGroup || alias == "" {
-		return fmt.Errorf("cannot verify shared port %s for slot %d", a.Name, id)
+		return fmt.Errorf("cannot verify %s port %s for slot %d", meta.transitMode(), a.Name, id)
 	}
 	return nil
 }
@@ -434,7 +434,7 @@ type workerPorts struct {
 
 func inspectWorkerPorts(ns *netns.NetNS, name string, meta *SwitchMetadata, cfg *SwitchConfig) (*workerPorts, error) {
 	if len(meta.LinkOwner) != 6 {
-		return nil, fmt.Errorf("missing shared Worker owner")
+		return nil, fmt.Errorf("missing switch port owner")
 	}
 	w := &workerPorts{name: name, meta: meta, cfg: cfg, ns: ns, index: make(map[int]nl.Link), names: make(map[string]nl.Link), markers: make(map[string]nl.Link)}
 	err := ns.Do(func() error {
@@ -501,7 +501,10 @@ func (w *workerPorts) verify(l nl.Link, id uint32, kind PortKind) error {
 	if err := checkWorkerPort(w.name, w.meta, w.cfg, id, kind, l); err != nil {
 		return err
 	}
-	if kind == PortKindVeth {
+	// A managed peer can be in a guest after force-reserve. Its
+	// switch end has a per-generation MAC. Provision also checks
+	// peer placement before reusing the link.
+	if kind == PortKindVeth && w.meta.Shared != nil {
 		peer, err := w.portNS(nil)
 		if err != nil {
 			return err
@@ -524,6 +527,9 @@ func (w *workerPorts) find(id uint32, kind PortKind, idx uint32, requested bool)
 		return nil, nil
 	}
 	if l == nil || w.names[name] != l || idx != 0 && w.index[int(idx)] != l {
+		if w.meta.ManagedPorts {
+			return nil, fmt.Errorf("cannot verify managed port %s (ifindex %d)", name, idx)
+		}
 		return nil, fmt.Errorf("shared port %s identity conflict (ifindex %d)", name, idx)
 	}
 	if err := w.verify(l, id, kind); err != nil {
@@ -587,7 +593,7 @@ func (w *workerPorts) inspectSlot(m *Maps, id uint32, slot *SlotItem, requested 
 	mode := SlotPortKind(slot)
 	if slot.Ifindex != 0 {
 		if mode != PortKindTap && mode != PortKindVeth {
-			return nil, fmt.Errorf("invalid shared slot %d mode", id)
+			return nil, fmt.Errorf("invalid slot %d mode", id)
 		}
 		if _, err := reverseSlot(m.IfindexToSlot, slot.Ifindex, id); err != nil {
 			return nil, err
@@ -650,7 +656,7 @@ func (w *workerPorts) releasePlan(ctx *switchContext) (func(int) error, []portIf
 			return nil
 		} // already absent; never delete a new occupant
 		if err := w.recheck(p.id, p.kind, idx); err != nil {
-			return fmt.Errorf("shared device changed during cleanup: %v", err)
+			return fmt.Errorf("port device changed during cleanup: %w", err)
 		}
 		return netlinkDelLinkByIndexInNs(w.ns, idx)
 	}

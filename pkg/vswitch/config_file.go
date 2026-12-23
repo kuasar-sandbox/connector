@@ -32,6 +32,16 @@ type configMember struct {
 // name. Layers are combined before FileConfig decoding and ToConfig defaults.
 // Directories are not discovered and colons cannot occur in individual paths.
 func LoadConfigFile(path string) (*Config, error) {
+	return LoadConfigFileWithReader(path, os.ReadFile)
+}
+
+// LoadConfigFileWithReader applies the same ordered overlays and defaults
+// as LoadConfigFile. Each layer is read exactly once, so callers can bind
+// a deployment digest to the bytes actually parsed.
+func LoadConfigFileWithReader(path string, readFile func(string) ([]byte, error)) (*Config, error) {
+	if readFile == nil {
+		return nil, fmt.Errorf("missing configuration reader")
+	}
 	paths := strings.Split(path, ":")
 	for _, name := range paths {
 		if name == "" {
@@ -40,7 +50,7 @@ func LoadConfigFile(path string) (*Config, error) {
 	}
 	var merged *configValue
 	for i, name := range paths {
-		data, err := os.ReadFile(name)
+		data, err := readFile(name)
 		if err != nil {
 			return nil, fmt.Errorf("read config %q: %w", name, err)
 		}

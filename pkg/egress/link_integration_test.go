@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	cnl "github.com/kuasar-sandbox/connector/pkg/netlink"
 	"github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -1266,6 +1267,7 @@ func TestLocalLinkManagedPreflight(t *testing.T) {
 	sw, err := vswitch.Open(c.Switch)
 	must(err)
 	meta := sw.Metadata()
+	meta.ManagedPorts = false
 	meta.LinkOwner = nil
 	meta.WorkerLinks = nil
 	original := meta.MgmtExtracts[0].ServiceRoutes
@@ -1557,7 +1559,7 @@ func TestLocalLinkManagedReservedVeth(t *testing.T) {
 	c := testLink(t, "r")
 	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
 	cfg := testLocalSender(c)
-	cfg.NumPorts = 1
+	cfg.NumPorts = 2
 	cfg.PortNetNS = c.GatewayNS
 	cfg.DefaultMode = vswitch.PortKindVeth
 	_, err := StartLocalSwitch(c, cfg)
@@ -1635,5 +1637,242 @@ func TestLocalLinkManagedReservedVeth(t *testing.T) {
 	if l, err := findLink(c.OwnerNS, name); err != nil || l == nil {
 		t.Fatalf("guest endpoint moved: %v", err)
 	}
+	opts := vswitch.AttachOptions{Port: 1, InnerIP: net.ParseIP("169.254.1.2"), ToNetNS: c.OwnerNS}
+	if _, err := sw.Attach(opts); err == nil {
+		t.Fatal("explicit move silently used a different port")
+	}
+	opts.Port = 0
+	for range 3 {
+		got, err := sw.Attach(opts)
+		must(err)
+		if got.Port != 2 || sw.MmapSlots().GetInnerIP(0) != vswitch.InnerIPFree {
+			t.Fatalf("unexpected automatic allocation: %+v", got)
+		}
+		must(sw.Detach(vswitch.DetachOptions{Port: 2, FromNetNS: c.OwnerNS}))
+	}
+	opts.Port, opts.SkipDevice = 1, true
+	got, err := sw.Attach(opts)
+	must(err)
+	if got.Port != 1 {
+		t.Fatal("lost in-place repair")
+	}
+	must(sw.Detach(vswitch.DetachOptions{Port: 1, SkipDevice: true}))
 	must(StopLocalSwitch(c))
+}
+
+func TestLocalLinkManagedUnpublishedPort(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "u")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 1
+	cfg.PortNetNS = c.GatewayNS
+	opts := vswitch.ProvisionOptions{Mode: vswitch.PortKindTap, Port: 1}
+	provision := func() error { _, err := vswitch.ProvisionPorts(c.Switch, opts); return err }
+	device := func() netlink.Link {
+		t.Helper()
+		l, err := findLink(c.SwitchNS, cfg.TapDeviceName(0))
+		must(err)
+		return l
+	}
+	// Recreate the two crash windows around the slot index and mode writes.
+	interrupt := func(keepIndex bool) int {
+		t.Helper()
+		sw, err := vswitch.Open(c.Switch)
+		must(err)
+		defer sw.Close()
+		_, err = sw.Reserve(vswitch.ReserveOptions{Port: 1})
+		must(err)
+		slot := sw.MmapSlots().GetSlot(0)
+		idx := slot.Ifindex
+		must(sw.Maps().IfindexToSlot.Delete(idx))
+		if !keepIndex {
+			slot.Ifindex = 0
+		}
+		slot.Mode = uint8(vswitch.PortKindVeth)
+		return int(idx)
+	}
+	_, err := StartLocalSwitch(c, cfg)
+	must(err)
+	idx := interrupt(false)
+	removeTapIngress(t, c, cfg.TapDeviceName(0))
+	if err := provision(); err != nil {
+		t.Errorf("retry unpublished TAP: %v", err)
+	} else {
+		if l := device(); l == nil || l.Attrs().Index != idx {
+			t.Fatal("replaced owned TAP")
+		}
+		interrupt(true)
+		must(provision())
+		interrupt(false)
+	}
+	must(StopLocalSwitch(c))
+	if device() != nil {
+		t.Fatal("unpublished TAP still present after Stop")
+	}
+	_, err = StartLocalSwitch(c, cfg)
+	must(err)
+	interrupt(false)
+	_, err = RepairLink(c, cfg)
+	must(err)
+	if device() == nil {
+		t.Fatal("repair failed to recreate TAP")
+	}
+	interrupt(true)
+	link := device()
+	alias := link.Attrs().Alias
+	setAlias := func(value string) error {
+		return inNamespace(c.SwitchNS, func() error { return netlink.LinkSetAlias(link, value) })
+	}
+	for _, other := range []string{"", "different-owner"} {
+		must(setAlias(other))
+		if provision() == nil || StopLocalSwitch(c) == nil || device() == nil {
+			t.Fatal("claimed or removed an unowned TAP")
+		}
+	}
+	must(setAlias(alias))
+	must(provision())
+	interrupt(false)
+	must(inNamespace(c.OwnerNS, func() error { return vswitch.StopReleased(c.Switch) }))
+	if device() != nil {
+		t.Fatal("direct StopReleased left owned TAP")
+	}
+	must(StopLocalSwitch(c))
+}
+
+func removeTapIngress(t *testing.T, c LinkConfig, name string) {
+	t.Helper()
+	err := inNamespace(c.SwitchNS, func() error {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			return err
+		}
+		qs, err := netlink.QdiscList(l)
+		if err != nil {
+			return err
+		}
+		for _, q := range qs {
+			if q.Type() == "clsact" {
+				return netlink.QdiscDel(q)
+			}
+		}
+		return errors.New("missing clsact")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalLinkManagedTapIngress(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "b")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 2
+	_, err := StartLocalSwitch(c, cfg)
+	must(err)
+	ready := func(want bool) {
+		t.Helper()
+		s, err := vswitch.Status(c.Switch)
+		must(err)
+		if s.IsReady() != want {
+			t.Fatalf("ready=%v, want %v: %+v", s.IsReady(), want, s.Conditions)
+		}
+		if !want {
+			for _, cond := range s.Conditions {
+				if cond.Reason == "IngressBlockMissing" {
+					return
+				}
+			}
+			t.Fatalf("unexpected conditions: %+v", s.Conditions)
+		}
+	}
+	ready(true)
+	name := cfg.TapDeviceName(0)
+	removeTapIngress(t, c, name)
+	ready(false)
+	l, err := findLink(c.SwitchNS, name)
+	must(err)
+	must(inNamespace(c.SwitchNS, func() error { return cnl.AddClsactWithBlock(l.Attrs().Index, vswitch.PortIngressBlockID+1) }))
+	ready(false)
+	removeTapIngress(t, c, name)
+	_, err = vswitch.Reserve(c.Switch, vswitch.ReserveOptions{Port: 1})
+	must(err)
+	_, err = vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap, Port: 1})
+	must(err)
+	ready(true)
+	cfg.DefaultMode = vswitch.PortKind(99)
+	cfg.PortNetNS = c.GatewayNS
+	if _, err := RepairLink(c, cfg); err == nil {
+		t.Fatal("accepted invalid repair mode")
+	}
+	if after, err := findLink(c.SwitchNS, name); err != nil || after == nil || after.Attrs().Index != l.Attrs().Index {
+		t.Fatalf("repair modified old TAP: %v", err)
+	}
+	ready(true)
+	must(StopLocalSwitch(c))
+}
+
+func TestLocalLinkManagedPendingSlots(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "z")
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	_, err := PrepareLink(c)
+	must(err)
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 1
+	start := func() error {
+		return inNamespace(c.OwnerNS, func() error { _, err := vswitch.StartReserved(cfg); return err })
+	}
+	for _, resume := range []bool{false, true} {
+		must(start())
+		sw, err := vswitch.Open(c.Switch)
+		must(err)
+		pending := *sw.Metadata()
+		pending.ManagedStarting = true
+		must(vswitch.SaveMetadata(sw.Maps().Metadata, &pending))
+		if !sw.MmapSlots().TryUnreserve(0) {
+			t.Fatal("expected reserved slot")
+		}
+		must(sw.Close())
+		sw, err = vswitch.Open(c.Switch)
+		must(err)
+		opts := vswitch.AttachOptions{Port: 1, InnerIP: net.ParseIP("169.254.1.2")}
+		if _, err = sw.Attach(opts); err == nil {
+			t.Fatal("claimed pending port")
+		}
+		status, err := sw.Status()
+		must(err)
+		if status.IsReady() || status.PortsAvailable != 0 || status.PortsUsed != 0 || start() == nil {
+			t.Fatalf("pending switch admitted work: %+v", status)
+		}
+		if _, err := cfg.WithRetainedTransit(); err == nil {
+			t.Fatal("consumed a pending static Transit")
+		}
+		if _, err := vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap}); err == nil {
+			t.Fatal("provisioned a pending slot")
+		}
+		if resume {
+			pending.ManagedStarting = false
+			must(vswitch.SaveMetadata(sw.Maps().Metadata, &pending))
+			_, err = sw.Reserve(vswitch.ReserveOptions{Port: 1})
+			must(err)
+			_, err = vswitch.ProvisionPorts(c.Switch, vswitch.ProvisionOptions{Mode: vswitch.PortKindTap})
+			must(err)
+			_, err = sw.Attach(opts)
+			must(err)
+			must(sw.Detach(vswitch.DetachOptions{Port: 1, SkipDevice: true}))
+		}
+		must(sw.Close())
+		must(StopLocalSwitch(c))
+	}
 }

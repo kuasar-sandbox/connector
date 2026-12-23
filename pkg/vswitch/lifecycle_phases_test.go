@@ -991,12 +991,14 @@ func TestValidateMTUSlowPathGeneveEthOverhead(t *testing.T) {
 // --- configureTransitDevice tests ---
 
 func TestConfigureTransitDeviceNoTransitDev(t *testing.T) {
+	defer resetDeps()
+	mockStartControlDeps()
 	cfg := &Config{
 		TransitDev: "", // No transit device
 	}
 	cs := &cleanupState{}
 
-	ip, err := configureTransitDevice(cfg, nil, nil, cs)
+	ip, err := configureTransitDevice(cfg, nil, mockBPFObjects(), cs)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -1484,6 +1486,7 @@ func TestCreateMgmtPlanesNoMTU(t *testing.T) {
 
 func TestConfigureTransitDeviceSuccess(t *testing.T) {
 	defer resetDeps()
+	updateSwitchMetadataFieldsFn = func(BPFMap, func(*SwitchMetadata)) error { return nil }
 
 	netnsGetCurrent = func() (*netns.NetNS, error) {
 		return &netns.NetNS{}, nil
@@ -1642,6 +1645,7 @@ func TestConfigureTransitDeviceAttachTCError(t *testing.T) {
 
 func TestConfigureTransitDeviceNoMTU(t *testing.T) {
 	defer resetDeps()
+	updateSwitchMetadataFieldsFn = func(BPFMap, func(*SwitchMetadata)) error { return nil }
 
 	// Test path where TransitDevMTU is 0 (skip MTU setting)
 	mtuCalled := false
@@ -1688,6 +1692,7 @@ func TestConfigureTransitDeviceNoMTU(t *testing.T) {
 
 func TestConfigureTransitDeviceNoAddress(t *testing.T) {
 	defer resetDeps()
+	updateSwitchMetadataFieldsFn = func(BPFMap, func(*SwitchMetadata)) error { return nil }
 
 	// Test path where TransitAddr is nil
 	netnsGetCurrent = func() (*netns.NetNS, error) {

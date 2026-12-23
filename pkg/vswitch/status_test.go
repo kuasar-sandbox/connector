@@ -231,6 +231,7 @@ func (s *testNetlinkState) install() {
 	}
 
 	// Mock HasBlockFilter (for port shared block check)
+	mockPortIngress(nsIfindexMap)
 	netlinkHasBlockFilter = func(blockIndex uint32) bool {
 		return true // Default: block filter exists
 	}
@@ -1005,6 +1006,7 @@ func TestCheckConditionsLinkListDumpInterrupted(t *testing.T) {
 	netlinkHasTCFilter = func(link netlink.Link, direction netlink.Direction) bool {
 		return state.tcDevices[link.Attrs().Name]
 	}
+	mockPortIngress(nsIfindexMap)
 	netlinkHasBlockFilter = func(blockIndex uint32) bool {
 		return true
 	}
@@ -1195,6 +1197,7 @@ func TestCheckConditionsSlotReadBeforeLinkList(t *testing.T) {
 	netlinkHasTCFilter = func(link netlink.Link, direction netlink.Direction) bool {
 		return state.tcDevices[link.Attrs().Name]
 	}
+	mockPortIngress(nsIfindexMap)
 	netlinkHasBlockFilter = func(blockIndex uint32) bool {
 		return true
 	}
@@ -1239,5 +1242,15 @@ func TestCheckConditionsSlotReadBeforeLinkList(t *testing.T) {
 	}
 	if portReserved == nil || portReserved.Message != "2 ports reserved" {
 		t.Errorf("expected PortReserved with 2 ports, got %v", portReserved)
+	}
+}
+
+func mockPortIngress(nsIfindexMap map[int]netlink.Link) {
+	netlinkIngressBlockLinks = func(uint32) (map[int]bool, error) {
+		bound := map[int]bool{}
+		for idx := range nsIfindexMap {
+			bound[idx] = true
+		}
+		return bound, nil
 	}
 }
