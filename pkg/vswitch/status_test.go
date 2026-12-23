@@ -233,8 +233,11 @@ func (s *testNetlinkState) install() {
 
 	// Mock HasBlockFilter (for port shared block check)
 	mockPortIngress(nsIfindexMap)
-	netlinkHasBlockFilter = func(blockIndex uint32) bool {
-		return true // Default: block filter exists
+	netlinkCheckIngressProgram = func(link vnl.Link, _ int, _ string) error {
+		if !s.tcDevices[link.Attrs().Name] {
+			return fmt.Errorf("missing classifier")
+		}
+		return nil
 	}
 }
 
@@ -351,9 +354,7 @@ func TestCheckPortDevicesMissingBlockFilter(t *testing.T) {
 	state.install()
 
 	// Mock block filter check to return false
-	netlinkHasBlockFilter = func(blockIndex uint32) bool {
-		return false
-	}
+	netlinkCheckNamedBlockProgram = func(uint32, string) error { return fmt.Errorf("missing port classifier") }
 
 	// Create mmapSlots with proper ifindexes
 	mmapSlots := newMmappedSlotsForTest(4)
@@ -530,7 +531,7 @@ func TestCheckTransitDeviceReady(t *testing.T) {
 		state.getIfindex("eth0"): {},
 	}
 
-	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap())
+	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap(), false)
 
 	if cond.Type != ConditionTransitDeviceReady {
 		t.Errorf("Type = %q, want %q", cond.Type, ConditionTransitDeviceReady)
@@ -551,7 +552,7 @@ func TestCheckTransitDeviceMissing(t *testing.T) {
 		999: {}, // non-existent
 	}
 
-	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap())
+	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap(), false)
 
 	if cond.Status != ConditionFalse {
 		t.Errorf("Status = %q, want %q", cond.Status, ConditionFalse)
@@ -574,7 +575,7 @@ func TestCheckTransitDeviceDown(t *testing.T) {
 		state.getIfindex("eth0"): {},
 	}
 
-	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap())
+	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap(), false)
 
 	if cond.Status != ConditionFalse {
 		t.Errorf("Status = %q, want %q", cond.Status, ConditionFalse)
@@ -597,7 +598,7 @@ func TestCheckTransitDeviceMissingTC(t *testing.T) {
 		state.getIfindex("eth0"): {},
 	}
 
-	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap())
+	cond := checkTransitDevice(transitIfindexes, state.buildNsIfindexMap(), false)
 
 	if cond.Status != ConditionFalse {
 		t.Errorf("Status = %q, want %q", cond.Status, ConditionFalse)
@@ -1008,9 +1009,6 @@ func TestCheckConditionsLinkListDumpInterrupted(t *testing.T) {
 		return state.tcDevices[link.Attrs().Name]
 	}
 	mockPortIngress(nsIfindexMap)
-	netlinkHasBlockFilter = func(blockIndex uint32) bool {
-		return true
-	}
 
 	// Create mmapSlots with proper ifindexes
 	mmapSlots := newMmappedSlotsForTest(2)
@@ -1199,9 +1197,6 @@ func TestCheckConditionsSlotReadBeforeLinkList(t *testing.T) {
 		return state.tcDevices[link.Attrs().Name]
 	}
 	mockPortIngress(nsIfindexMap)
-	netlinkHasBlockFilter = func(blockIndex uint32) bool {
-		return true
-	}
 
 	cfg := &SwitchConfig{N_ports: 4}
 	meta := &SwitchMetadata{}
@@ -1247,6 +1242,7 @@ func TestCheckConditionsSlotReadBeforeLinkList(t *testing.T) {
 }
 
 func mockPortIngress(nsIfindexMap map[int]netlink.Link) {
+	netlinkCheckNamedBlockProgram = func(uint32, string) error { return nil }
 	netlinkIngressBlockLinks = func(uint32) (map[int]bool, error) {
 		bound := map[int]bool{}
 		for idx := range nsIfindexMap {
@@ -1260,7 +1256,7 @@ func TestManagedTransitAddressLookup(t *testing.T) {
 	defer resetDeps()
 	meta := &SwitchMetadata{TransitDev: "tx0", TransitDevAddr: "198.18.0.2/24"}
 	links := map[int]netlink.Link{7: &vnl.Dummy{LinkAttrs: vnl.LinkAttrs{Index: 7, Name: "tx0", OperState: vnl.OperUp}}}
-	netlinkHasTCFilter = func(netlink.Link, netlink.Direction) bool { return true }
+	netlinkCheckIngressProgram = func(vnl.Link, int, string) error { return nil }
 	reads := 0
 	netlinkListIPv4 = func(name string) ([]vnl.Addr, error) { reads++; return nil, fmt.Errorf("injected lookup failure") }
 	if c := checkManagedTransit(meta, nil, links); c.Reason != "TransitAddressLookupFailed" || !strings.Contains(c.Message, "injected") || reads != 1 {

@@ -518,6 +518,17 @@ func TestCheckBlockProgram(t *testing.T) {
 		}
 		return []netlink.Filter{&netlink.BpfFilter{Id: 18}, &active}, nil
 	}
+	prog.Name = "SchedCLS(tc_ingress_nx)#27"
+	active = prog
+	if err := CheckNamedBlockProgram(100, "tc_ingress_nx"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"SchedCLS(statistics)#27", "SchedCLS(tc_ingress_nx_other)#27", ""} {
+		active.Name = name
+		if CheckNamedBlockProgram(100, "tc_ingress_nx") == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
 	active = prog
 	if err := CheckBlockProgram(100, 17); err != nil {
 		t.Fatal(err)
@@ -538,6 +549,9 @@ func TestCheckBlockProgram(t *testing.T) {
 		alter()
 		if err := CheckBlockProgram(100, 17); err == nil {
 			t.Errorf("accepted changed %s", name)
+		}
+		if name != "program" && CheckNamedBlockProgram(100, "tc_ingress_nx") == nil {
+			t.Errorf("accepted changed %s for a named filter", name)
 		}
 	}
 	active = netlink.BpfFilter{}

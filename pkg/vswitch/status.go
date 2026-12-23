@@ -252,7 +252,7 @@ func checkConditions(switchName string, cfg *SwitchConfig, meta *SwitchMetadata,
 			if checkAddress {
 				transitCond = checkManagedTransit(meta, transitIfindexes, nsIfindexMap)
 			} else {
-				transitCond = checkTransitDevice(transitIfindexes, nsIfindexMap)
+				transitCond = checkTransitDevice(transitIfindexes, nsIfindexMap, meta.Shared != nil)
 			}
 			if b := meta.Shared; b != nil {
 				if err := b.CheckTransitIngress(); err != nil {
@@ -400,7 +400,13 @@ func (m *SwitchMetadata) checkPortDevices(portsToCheck []portCheck, nsIfindexMap
 	}
 
 	// Check shared block filter (1 FilterList instead of N per-port checks)
-	if err := m.checkPortFilter(); err != nil {
+	var err error
+	if m.Shared != nil {
+		err = m.checkPortFilter()
+	} else {
+		err = netlinkCheckNamedBlockProgram(PortIngressBlockID, "tc_ingress_nx")
+	}
+	if err != nil {
 		return Condition{
 			Type:    ConditionPortDevicesReady,
 			Status:  ConditionFalse,
@@ -481,7 +487,7 @@ func checkManagedTransit(meta *SwitchMetadata, indices map[int]struct{}, links m
 			return fail("TransitIdentityMismatch", fmt.Errorf("Transit index differs for %s", meta.TransitDev))
 		}
 	}
-	cond := checkTransitDevice(map[int]struct{}{idx: {}}, links)
+	cond := checkTransitDevice(map[int]struct{}{idx: {}}, links, false)
 	if cond.Status != ConditionTrue {
 		return cond
 	}
@@ -501,7 +507,7 @@ func checkManagedTransit(meta *SwitchMetadata, indices map[int]struct{}, links m
 }
 
 // checkTransitDevice checks transit devices by ifindex using nsIfindexMap.
-func checkTransitDevice(transitIfindexes map[int]struct{}, nsIfindexMap map[int]netlink.Link) Condition {
+func checkTransitDevice(transitIfindexes map[int]struct{}, nsIfindexMap map[int]netlink.Link, shared bool) Condition {
 	var missingDevices, downDevices, missingTC []string
 
 	for ifindex := range transitIfindexes {
@@ -515,8 +521,13 @@ func checkTransitDevice(transitIfindexes map[int]struct{}, nsIfindexMap map[int]
 			downDevices = append(downDevices, devName)
 			continue
 		}
-		if !netlinkHasTCFilter(link, netlink.Ingress) {
-			missingTC = append(missingTC, devName)
+		// Shared bindings verify their own saved program ID in CheckTransitIngress.
+		if shared {
+			if !netlinkHasTCFilter(link, netlink.Ingress) {
+				missingTC = append(missingTC, devName)
+			}
+		} else if netlinkCheckIngressProgram(link, 0, "tc_ingress_transit") != nil {
+			missingTC = append(missingTC, devName+" (tc_ingress_transit)")
 		}
 	}
 

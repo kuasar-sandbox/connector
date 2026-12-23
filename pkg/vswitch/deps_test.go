@@ -64,6 +64,8 @@ func resetDeps() {
 	netlinkIsLinkAdminUp = netlink.IsLinkAdminUp
 	netlinkIsLinkDown = netlink.IsLinkDown
 	netlinkHasTCFilter = netlink.HasTCFilter
+	netlinkCheckIngressProgram = netlink.CheckIngressProgram
+	netlinkCheckNamedBlockProgram = netlink.CheckNamedBlockProgram
 
 	netlinkGetMTUInNs = netlink.GetMTUInNs
 	netlinkSetMTUInNs = netlink.SetMTUInNs

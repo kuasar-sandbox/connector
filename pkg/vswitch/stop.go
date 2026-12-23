@@ -179,6 +179,9 @@ func ReleasePortsForReplacement(next *Config, owner string, missing map[string]u
 	if err := next.Validate(); err != nil {
 		return nil, err
 	}
+	if err := next.validateNewTransitAddress(); err != nil {
+		return nil, err
+	}
 	return releasePorts(next.Name, ReleaseOptions{}, &managedStop{owner: owner, missing: missing, repair: true, next: next})
 }
 

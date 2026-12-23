@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kuasar-sandbox/connector/pkg/dhcp"
@@ -460,6 +461,23 @@ func commitManagedStart(cfg *Config, objects *bpf.Objects, addr *net.IPNet, hop 
 	})
 }
 
+// Only a fresh or replacement switch needs a new address source. A
+// retained switch can still use a committed lease with no address request.
+func (cfg *Config) validateNewTransitAddress() error {
+	if cfg.TransitDev == "" || cfg.TransitDevMode == "shared" || cfg.TransitAddrAuto {
+		return nil
+	}
+	usable := func(ip net.IP) bool {
+		return ip.To4() != nil && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.Equal(net.IPv4bcast)
+	}
+	if addr := cfg.TransitAddr; addr != nil && usable(addr.IP) && usable(cfg.TransitNexthop) {
+		if _, bits := addr.Mask.Size(); bits == 32 {
+			return nil
+		}
+	}
+	return fmt.Errorf("managed Transit %s requires transit_dev_addr with IPv4 prefix and next hop or explicit auto", cfg.TransitDev)
+}
+
 // configureTransitDevice moves and configures the transit device.
 // Returns the transit device IP string.
 func configureTransitDevice(cfg *Config, switchNs *netns.NetNS, objects *bpf.Objects, cs *cleanupState) (string, error) {
@@ -689,6 +707,11 @@ func StartReserved(cfg *Config) (*StartOutput, error) {
 		return nil, err
 	}
 
+	if err := cfg.validateNewTransitAddress(); err != nil {
+		cs.cleanup(cfg, switchNs, nil)
+		return nil, err
+	}
+
 	// 5. Load BPF objects
 	var objects *bpf.Objects
 	var shared *uplink.Binding
@@ -843,14 +866,24 @@ func getExistingSwitch(switchName string, requestedCfg *Config) (*StartOutput, e
 		return nil, err
 	}
 
-	if meta.LinkOwner != nil && meta.Shared == nil {
+	// Reopening the Worker is the only place that can accept a new MTU
+	// request. Gateway lease polling must not enter the Worker namespace.
+	checkMTU := meta.TransitDev != "" && (requestedCfg.TransitDevMTUAuto || requestedCfg.TransitDevMTU != 0)
+	if meta.Shared == nil && (meta.LinkOwner != nil || checkMTU) {
 		ns, err := netnsGetByName(meta.SwitchNetNS)
 		if err != nil {
 			return nil, err
 		}
 		defer ns.Close()
-		if err := meta.checkWorkerLinks(ns, switchName, cfg, checkReadiness); err != nil {
-			return nil, err
+		if checkMTU {
+			if err := checkRetainedTransitMTU(*requestedCfg, ns, sw.MmapSlots()); err != nil {
+				return nil, err
+			}
+		}
+		if meta.LinkOwner != nil {
+			if err := meta.checkWorkerLinks(ns, switchName, cfg, checkReadiness); err != nil {
+				return nil, err
+			}
 		}
 	}
 	used, reserved, free := sw.MmapSlots().CountSlots()
@@ -1043,6 +1076,50 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 	if len(mismatches) > 0 {
 		return fmt.Errorf("switch %s already exists with different config (%s): %w",
 			requested.Name, strings.Join(mismatches, "; "), ErrConfigMismatch)
+	}
+	return nil
+}
+
+// A retained switch can have both TAP and veth ports, including ones
+// provisioned with a different MTU than the original startup estimate.
+// Read one inventory in its own namespace. Never resize a live device.
+func checkRetainedTransitMTU(cfg Config, ns *netns.NetNS, slots *MmappedSlots) error {
+	mtus := make(map[string]int)
+	ports := make(map[uint32]int)
+	if err := netnsDoFn(ns, func() error {
+		links, err := netlinkLinkList()
+		if err != nil {
+			return err
+		}
+		for _, l := range links {
+			mtus[l.Attrs().Name] = l.Attrs().MTU
+			ports[uint32(l.Attrs().Index)] = l.Attrs().MTU
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("inspect retained transit MTU: %w", err)
+	}
+	actual, exists := mtus[cfg.TransitDev]
+	if !exists {
+		return fmt.Errorf("retained Transit device %s missing: %w", cfg.TransitDev, ErrConfigMismatch)
+	}
+	port := cfg.MTU
+	for i := uint32(0); i < cfg.NumPorts; i++ {
+		if idx := atomic.LoadUint32(&slots.GetSlot(i).Ifindex); idx != 0 {
+			port = max(port, ports[idx])
+		}
+	}
+	for i := range cfg.MgmtExtracts {
+		port = max(port, mtus[cfg.MgmtDeviceName(i)])
+	}
+	if port == 0 {
+		port = defaultPortMTU
+	}
+	if err := resolveTransitMTU(&cfg, port); err != nil {
+		return fmt.Errorf("%w: %v; drain and recreate the switch", ErrConfigMismatch, err)
+	}
+	if actual < cfg.TransitDevMTU || (!cfg.TransitDevMTUAuto && actual != cfg.TransitDevMTU) {
+		return fmt.Errorf("%w: retained %s MTU %d cannot satisfy transit_dev_mtu %d; drain and recreate the switch", ErrConfigMismatch, cfg.TransitDev, actual, cfg.TransitDevMTU)
 	}
 	return nil
 }
