@@ -976,11 +976,11 @@ func validateConfigMatch(requested *Config, existing *SwitchConfig, existingMeta
 	// Static requests bind both the CIDR and its gateway. An automatic
 	// request reuses the committed lease. Preserve omitted legacy values.
 	if existingMeta.Shared == nil && !requested.TransitAddrAuto {
-		if requested.TransitAddr != nil && wanted.TransitDevAddr != existingMeta.TransitDevAddr {
-			mismatches = append(mismatches, "transit_dev_addr")
-		}
-		if requested.TransitNexthop != nil && wanted.TransitDevNexthop != existingMeta.TransitDevNexthop {
-			mismatches = append(mismatches, "transit_dev_nexthop")
+		addressChanged := requested.TransitAddr != nil && wanted.TransitDevAddr != existingMeta.TransitDevAddr
+		hopChanged := requested.TransitNexthop != nil && wanted.TransitDevNexthop != existingMeta.TransitDevNexthop
+		if addressChanged || hopChanged {
+			// The local Gateway also uses this check when reopening its sender.
+			mismatches = append(mismatches, "retained transit address or next hop changed")
 		}
 	}
 

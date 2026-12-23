@@ -311,3 +311,18 @@ func TestManagedRestartMatchesEffectiveConfiguration(t *testing.T) {
 		t.Fatal("ignored management service change")
 	}
 }
+
+func TestRetainedTransitMismatchDiagnostic(t *testing.T) {
+	req := testRequestedConfig()
+	req.TransitAddr = &net.IPNet{IP: net.ParseIP("198.18.0.3"), Mask: net.CIDRMask(24, 32)}
+	req.TransitNexthop = net.ParseIP("198.18.0.1")
+	meta := testSwitchMetadata()
+	meta.TransitDevAddr, meta.TransitDevNexthop = "198.18.0.2/24", "198.18.0.1"
+	for range 2 {
+		if err := validateConfigMatch(req, testSwitchConfig(), meta); !IsConfigMismatch(err) || !strings.Contains(err.Error(), "retained transit address") {
+			t.Errorf("unexpected error: %v", err)
+		}
+		req.TransitAddr.IP = net.ParseIP("198.18.0.2")
+		req.TransitNexthop = net.ParseIP("198.18.0.9")
+	}
+}
