@@ -675,6 +675,54 @@ func (m *SwitchMetadata) checkPortFilter() error {
 	return nil
 }
 
+// CheckTapPort verifies the persistent endpoint on both sides of
+// TUNSETIFF. Opening by name alone can create a new, unconnected TAP.
+func CheckTapPort(sw Interface, ns *netns.NetNS, id uint32) error {
+	if ns == nil || id >= sw.Config().N_ports {
+		return fmt.Errorf("invalid TAP port %d", id+1)
+	}
+	slot := sw.MmapSlots().GetSlot(id)
+	idx := atomic.LoadUint32(&slot.Ifindex)
+	if idx == 0 || SlotPortKind(slot) != PortKindTap {
+		return fmt.Errorf("port %d: %w", id+1, ErrPortNotProvisioned)
+	}
+	meta := sw.Metadata()
+	if meta.Shared != nil {
+		_, err := SharedPort(sw, ns, id)
+		return err
+	}
+	if err := meta.checkManagedStart(); err != nil {
+		return err
+	}
+	link, err := netnsGetLinkInNs(ns, TapDeviceName(sw.Name(), id))
+	if err != nil {
+		return err
+	}
+	if uint32(link.Attrs().Index) != idx {
+		return fmt.Errorf("TAP port %d index changed", id+1)
+	}
+	if err := requireReverseSlot(sw.Maps().IfindexToSlot, idx, id); err != nil {
+		return err
+	}
+	if meta.ManagedPorts {
+		err = checkWorkerPort(sw.Name(), meta, sw.Config(), id, PortKindTap, link)
+	} else {
+		err = verifyManagedReuse(sw, ns, nil, id, PortKindTap, int(idx), link)
+	}
+	if err != nil {
+		return err
+	}
+	if err := checkPortUp(id, link); err != nil {
+		return err
+	}
+	return ns.Do(func() error {
+		if err := netlink.CheckIngressBlock(int(idx), PortIngressBlockID); err != nil {
+			return err
+		}
+		return meta.checkPortFilter()
+	})
+}
+
 // SharedPort verifies the switch endpoint and its reverse entry before a
 // shared port is published, moved or opened by the TAP fd service.
 func SharedPort(sw Interface, ns *netns.NetNS, id uint32) (nl.Link, error) {

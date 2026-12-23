@@ -623,6 +623,98 @@ test_t8_stop_deletes_taps() {
     fi
 }
 
+test_t12_missing_tap() {
+    echo "[T12] missing persistent TAP cannot produce a queue"
+    if python3 - "$BIN/connector-ctl" "$TAP_TMP_DIR" "$SW_NAME" <<'PY'
+import array
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+ctl, tmp, name = sys.argv[1:]
+sock = os.path.join(tmp, "tapfd.sock")
+switch = [ctl, "vswitch"]
+plane = ["ip", "netns", "exec", "sw_ns", "ip"]
+
+def receive(client, expected):
+    client.settimeout(5)
+    data, ancillary, _, _ = client.recvmsg(4096, socket.CMSG_SPACE(4))
+    fds = array.array("i")
+    for level, kind, payload in ancillary:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            fds.frombytes(payload)
+    for fd in fds:
+        os.close(fd)
+    if len(fds) != expected:
+        raise RuntimeError((data, len(fds), expected))
+    return data
+
+def check_open(expected):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(sock)
+        client.sendall(f"TAPFD/1 OPEN VSWITCH={name} PORT={port}\n".encode())
+        data = receive(client, expected)
+        if not data.startswith(b"TAPFD/1 OK" if expected else b"TAPFD/1 ERR"):
+            raise RuntimeError(data)
+    check_cli(["open-port", *target], expected)
+
+def check_cli(args, expected):
+    client, server = socket.socketpair()
+    with client, server:
+        fd = server.fileno()
+        result = subprocess.run([*switch, *args], timeout=10, pass_fds=(fd,),
+                                env=dict(os.environ, TAPFD_SOCKET=f"fd={fd}"),
+                                capture_output=True)
+        server.close()
+        receive(client, expected)
+        if (result.returncode == 0) != bool(expected):
+            raise RuntimeError(result.stderr)
+
+process = subprocess.Popen([*switch, "serve", name, "--netns=sw_ns", "--ports=2",
+                            "--mac-addr=02:00:00:00:00:01", "--floating-ip-base=100.100.96.0",
+                            "--mode=tap", "--tapfd-listen=" + sock], stdout=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if process.poll() is not None:
+            raise RuntimeError("TAP service exited")
+        if os.path.exists(sock):
+            status = subprocess.run([*switch, "status", name], capture_output=True, timeout=5)
+            if status.returncode == 0 and json.loads(status.stdout)["ports_available"] == 2:
+                break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("TAP service did not become ready")
+    for port in (1, 2):
+        target = [name, f"--port={port}"]
+        attach = ["attach", *target, f"--inner-ip=10.1.0.{port}", "--open-port"]
+        check_cli(attach, 1)
+        check_open(1)
+        dev = f"{name}-t{port}"
+        remove = [*plane, "tuntap", "del", "dev", dev, "mode", "tap"]
+        subprocess.run(remove, check=True)
+        if port == 2:
+            subprocess.run([*plane, "tuntap", "add", "dev", dev, "mode", "tap", "vnet_hdr"], check=True)
+            subprocess.run([*plane, "link", "set", dev, "up"], check=True)
+        check_open(0)
+        subprocess.run([*switch, "detach", *target], check=True, stdout=subprocess.DEVNULL)
+        check_cli(attach, 0)
+        if port == 2:
+            subprocess.run(remove, check=True)
+finally:
+    process.terminate()
+    process.wait(timeout=10)
+PY
+    then
+        pass "T12: missing or replaced TAP rejected by TAPFD OPEN, open-port and attach"
+    else
+        fail "T12: deleted TAP handoff"
+    fi
+    ${SWITCH_BIN} stop "$SW_NAME" --force --force-clean > /dev/null
+}
+
 run_tests() {
     echo ""
     echo "========================================="
@@ -640,6 +732,7 @@ run_tests() {
     test_t10_open_port_gating
     test_t8_stop_deletes_taps
     test_t9_mode_switch_cleanup
+    test_t12_missing_tap
 
     echo ""
     echo "========================================="

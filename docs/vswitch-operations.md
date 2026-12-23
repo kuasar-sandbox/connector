@@ -155,7 +155,7 @@ Most query and one-shot commands emit JSON; `serve` stays resident and reports h
 | `detach <name> --port=N` | CAS Allocated→Free; Reserved is not a temporary detach state. |
 | `reserve <name> --port=N` | Mark a slot Reserved to prevent subsequent attachment, for upgrade/drain. |
 | `provision <name>` | Create devices for Reserved slots, in bulk or for one repair. |
-| `open-port <name> --port=N` | Open a TAP queue and send its descriptor to `TAPFD_SOCKET`; provider helper in [Dynamic acquisition contract (normative)](tapfd.md#dynamic-acquisition-contract-normative). |
+| `open-port <name> --port=N` | Verify the persistent TAP before and after opening its queue. Only hand off a matching device through `TAPFD_SOCKET`. See [Dynamic acquisition contract (normative)](tapfd.md#dynamic-acquisition-contract-normative). |
 | `status <name>` | Conditions-based status; `--ready` expresses readiness as an exit code. |
 | `stats <name>` | Management/transit × rx/tx × packets/bytes per port. |
 | `show slots\|config <name>` | Dump slots or in-kernel configuration. |
