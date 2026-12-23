@@ -184,6 +184,7 @@ func LoadConfig(path string) (*Config, error) {
 	if err = Decode(f, &c); err != nil {
 		return nil, err
 	}
+	inputs := []string{path}
 	for _, name := range c.AreaFiles {
 		if !filepath.IsAbs(name) {
 			name = filepath.Join(filepath.Dir(path), name)
@@ -201,10 +202,36 @@ func LoadConfig(path string) (*Config, error) {
 		if closeErr != nil {
 			return nil, closeErr
 		}
+		inputs = append(inputs, name)
 		c.Areas = append(c.Areas, area)
 	}
 	if err = c.Validate(); err != nil {
 		return nil, err
+	}
+	// Check the same reserved names as the deployment journal on both
+	// startup and reload. Inputs already exist, so file identity covers
+	// relative paths, symlinks, bind mounts and hard links alike.
+	outputs := make([]os.FileInfo, 0, len(gatewayRuntimeFiles))
+	for _, name := range gatewayRuntimeFiles {
+		info, err := os.Stat(filepath.Join(c.RuntimeDir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		outputs = append(outputs, info)
+	}
+	for _, input := range inputs {
+		info, err := os.Stat(input)
+		if err != nil {
+			return nil, err
+		}
+		for _, output := range outputs {
+			if os.SameFile(info, output) {
+				return nil, fmt.Errorf("configuration %s conflicts with gateway output %s", input, output.Name())
+			}
+		}
 	}
 	return &c, nil
 }

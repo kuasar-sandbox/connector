@@ -380,6 +380,32 @@ except TimeoutError:print('timeout')'''
         run(*ip,'route','add','192.0.2.0/24','dev',out,'src','192.0.2.1')
         run(*ip,'route','add','203.0.113.0/24','via','192.0.2.2','dev',out)
         wait_status(lambda st:not st['shared_uplinks'][key]['mtu_error'])
+        active=reload_area(initial)
+        through(8,'192.0.2.1')
+        # Permanently isolate just the shared exit. The interface remains
+        # admitted, but the next generation has no Pool referencing it.
+        private=active['shared_uplinks'][key]['pool_interface']
+        run(*ip,'link','set',private,'mtu','1400')
+        wait_status(lambda st:st['disabled_interfaces'].get(private))
+        isolated=reload_area(moved)
+        check('last Pool can leave an isolated exit',
+              isolated['disabled_interfaces'].get(private) and not isolated['reload_error']
+              and isolated['shared_uplinks'][key]['udp']==0,isolated)
+        through(9,'198.19.0.1')
+        reload_area(revoked)
+        wait_status(lambda st:st['shared_uplinks'][key]['draining']==0)
+        idle=reload_area(moved)
+        check('isolated idle exit allows unrelated policy updates',
+              idle['disabled_interfaces'].get(private) and idle['native_pid']==active['native_pid'])
+        through(10,'198.19.0.1')
+        before=idle['configuration_generation']
+        write_json(areafile,initial)
+        service.send_signal(signal.SIGHUP)
+        denied=wait_status(lambda st:st['reload_error'] or st['configuration_generation']!=before)
+        check('isolated exit cannot be reactivated',
+              denied['configuration_generation']==before and 'isolated' in denied['reload_error']
+              and denied['disabled_interfaces'].get(private),denied['reload_error'])
+        write_json(areafile,moved)
     def fragment_handoff():
         for n,(order,values,want) in enumerate([((0,1),(0xa2,3),'163'),((1,0),(0xa2,3),'163'),
                                                 ((0,1),(0xa0,2),'no'),((1,0),(0xa0,2),'no')]):
@@ -1150,12 +1176,33 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
         if dedicated_gre:
             migrate_standalone_exit()
         if not args.remote and not args.legacy and args.locator=='port' and args.encap=='ether':
+            # Keep a less specific DNAT behind the healthy first match.
+            # Reordering these entries introduces no new rule.
+            shadow=copy.deepcopy(area)
+            shadow['dnat'].append(dict(area['dnat'][0],destination='198.18.1.0/24',pool='primary'))
+            live=reload_area(shadow)
+            lease=live.get('local_receiver_lease',{})
+            check('static sender confirmed by running Gateway',
+                  lease.get('address')=='198.18.0.2/24' and lease.get('next_hop')=='198.18.0.1'
+                  and not lease.get('error'),lease)
             # Restoring the Linux MTU does not undo a permanent VPP disable.
-            reload_area(area)
             failed=tag+'x0'
             run('ip','-n',names['eg'],'link','set',failed,'mtu','1400')
             paused=wait_status(lambda st: st['disabled_interfaces'].get(failed))
             run('ip','-n',names['eg'],'link','set',failed,'mtu','1500','up')
+            for action in ('withdraw route','reorder DNAT'):
+                blocked=copy.deepcopy(shadow)
+                if action=='withdraw route':blocked['routes']=blocked['routes'][:1]
+                else:blocked['dnat'].reverse()
+                generation=paused['configuration_generation']
+                write_json(areafile,blocked)
+                service.send_signal(signal.SIGHUP)
+                rejected=wait_status(lambda st:st['reload_error'] or st['configuration_generation']!=generation)
+                check('disabled exit rejects '+action,
+                      rejected['configuration_generation']==generation and failed in rejected['reload_error']
+                      and 'primary' in rejected['reload_error'] and call('ga','y1',31100,'203.0.113.12')['ok'],
+                      rejected['reload_error'])
+                paused=reload_area(shadow)
             blocked=copy.deepcopy(area)
             blocked['pools'][1].update(blocked['pools'][0],name='secondary')
             write_json(areafile,blocked)

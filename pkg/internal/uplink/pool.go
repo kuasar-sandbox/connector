@@ -119,6 +119,33 @@ func (r *Relay) dropResource(k Resource) {
 	delete(r.leases, k)
 }
 
+// Reuse current leases before draining ones. An earlier unavailable
+// port must not consume the FD budget of an otherwise unchanged Pool.
+func (r *Relay) reusePool(next Allocation, proto uint16, limit int, excluded []uint16) int {
+	var current, draining []uint16
+	for k := range r.fds {
+		if k[0] != proto {
+			continue
+		}
+		if _, found := slices.BinarySearch(excluded, k[1]); found {
+			continue
+		}
+		if r.active[k] {
+			current = append(current, k[1])
+		} else {
+			draining = append(draining, k[1])
+		}
+	}
+	slices.Sort(current)
+	slices.Sort(draining)
+	ports := append(current, draining...)
+	n := min(len(ports), limit)
+	for _, p := range ports[:n] {
+		next[Resource{proto, p}] = true
+	}
+	return n
+}
+
 // ReservePool acquires additions before the worker barrier. Draining
 // resources stay bound and cannot become Geneve ports during this reload.
 func (r *Relay) ReservePool(explicit, excluded []uint16, exclusive []uint16) (result Allocation, failure error) {
@@ -168,6 +195,13 @@ func (r *Relay) ReservePool(explicit, excluded []uint16, exclusive []uint16) (re
 	active := Allocation{}
 	for _, proto := range []uint16{UDP, TCP} {
 		count := 0
+		if explicit == nil {
+			var skip []uint16
+			if proto == UDP {
+				skip = excluded
+			}
+			count = r.reusePool(active, proto, 1024, skip)
+		}
 		for i := 0; i < 65535; i++ {
 			var p uint16
 			if explicit != nil {
@@ -190,6 +224,9 @@ func (r *Relay) ReservePool(explicit, excluded []uint16, exclusive []uint16) (re
 				}
 			}
 			key := Resource{proto, p}
+			if active[key] {
+				continue
+			}
 			if err := acquire(key); err != nil {
 				if explicit == nil && (errors.Is(err, unix.EADDRINUSE) || errors.Is(err, unix.EACCES)) {
 					continue
@@ -213,9 +250,12 @@ func (r *Relay) ReservePool(explicit, excluded []uint16, exclusive []uint16) (re
 	// Ping sockets claim identifiers independently of TCP/UDP. Restrictive
 	// ping_group_range or an exhausted ID space leaves Echo unavailable.
 	r.EchoError = ""
-	acquired := 0
+	acquired := r.reusePool(active, Echo, 256, nil)
 	for id := 1; id <= 65535 && acquired < 256; id++ {
 		key := Resource{Echo, uint16(id)}
+		if active[key] {
+			continue
+		}
 		if err := acquire(key); err != nil {
 			if errors.Is(err, unix.EADDRINUSE) {
 				continue
@@ -233,7 +273,10 @@ func (r *Relay) ReservePool(explicit, excluded []uint16, exclusive []uint16) (re
 }
 
 func (r *Relay) ActivatePool(next Allocation) error {
-	if r.isolated {
+	// On rollback a previous allocation can still be referenced by
+	// native flows. Evacuation must drop the active set so TrimPool
+	// can retire those leases once the last reference disappears.
+	if r.isolated && len(next) != 0 {
 		return nil
 	}
 	if len(next) == 0 {

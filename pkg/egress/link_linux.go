@@ -768,9 +768,13 @@ func checkLocalDeviceNames(c LinkConfig, sw *vswitch.Config, atOwner bool) error
 	if err := claim("transit", c.Transit, c.SwitchNS); err != nil {
 		return err
 	}
-	// The owner holds Transit only during management creation. By the
-	// time ports are provisioned the device has moved into the switch.
-	used[c.Transit] = append(used[c.Transit], c.OwnerNS)
+	// Management and stop look for the transit in both namespaces, even
+	// while the device is in the switch. Keep its return name free too.
+	if c.OwnerNS != c.SwitchNS {
+		if err := claim("transit", c.Transit, c.OwnerNS); err != nil {
+			return err
+		}
+	}
 	if err := claim("gateway", c.Gateway, c.GatewayNS); err != nil {
 		return err
 	}
