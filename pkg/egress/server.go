@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -99,7 +100,16 @@ func startup(c Config) string {
 	return b.String()
 }
 func checkInterfaces(c Config, requireUp bool) error {
+	return checkActiveInterfaces(c, requireUp, nil)
+}
+
+func checkActiveInterfaces(c Config, requireUp bool, disabled map[string]bool) error {
 	for _, i := range c.Interfaces {
+		// A disabled VPP interface stays down until restart. Linux drift on
+		// this path must not prevent evacuation to a healthy interface.
+		if disabled[i.Name] {
+			continue
+		}
 		link, err := netlink.LinkByName(i.Name)
 		if err != nil {
 			return err
@@ -404,21 +414,18 @@ func serve(ctx context.Context, path string, log io.Writer, state string, receiv
 				next, e = shared.materialize(candidate)
 			}
 			if e == nil {
+				e = checkReloadPaths(c, next, failedInterfaces)
+			}
+			if e == nil {
 				e = shared.reserve(candidate)
 			}
 			if e == nil {
-				e = checkInterfaces(*next, false)
+				e = checkActiveInterfaces(*next, false, failedInterfaces)
 			}
 			if e == nil {
-				err = uplink.CommitReload(shared.all, func(begin func() error) (bool, error) {
-					e = engine.reload(ctx, *next, begin)
-					if e != nil {
-						return false, nil
-					}
-					return true, shared.publish(candidate, next)
-				})
+				e, err = shared.commitReload(ctx, engine, candidate, next)
 				if err != nil {
-					return fmt.Errorf("publish shared leases: %w", err)
+					return err
 				}
 			}
 			if e != nil {
@@ -482,6 +489,95 @@ func serve(ctx context.Context, path string, log io.Writer, state string, receiv
 			publish()
 		}
 	}
+}
+
+// Match materialized device names. Keep existing disabled bindings during
+// unrelated policy changes, but never add or retarget traffic to them.
+func checkReloadPaths(current, next *Config, disabled map[string]bool) error {
+	if len(disabled) == 0 {
+		return nil
+	}
+	type poolKey struct {
+		vni  uint32
+		name string
+	}
+	oldPools := map[poolKey]Pool{}
+	oldAreas := map[uint32]Area{}
+	for _, a := range current.Areas {
+		for _, p := range a.Pools {
+			if disabled[p.Interface] {
+				oldPools[poolKey{a.VNI, p.Name}] = p
+				oldAreas[a.VNI] = a
+			}
+		}
+	}
+	for _, a := range next.Areas {
+		down := map[string]string{}
+		for _, p := range a.Pools {
+			if !disabled[p.Interface] {
+				continue
+			}
+			if !reflect.DeepEqual(oldPools[poolKey{a.VNI, p.Name}], p) {
+				return fmt.Errorf("area %d Pool %s references disabled interface %s", a.VNI, p.Name, p.Interface)
+			}
+			down[p.Name] = p.Interface
+		}
+		if len(down) == 0 {
+			continue
+		}
+		// Reusing a Pool name must not route additional destinations to
+		// the disabled path. Existing references can be removed.
+		old := oldAreas[a.VNI]
+		routes := make(map[Route]bool, len(old.Routes))
+		for _, r := range old.Routes {
+			routes[r] = true
+		}
+		dnat := make(map[DNAT]bool, len(old.DNAT))
+		for _, r := range old.DNAT {
+			dnat[r] = true
+		}
+		for _, r := range a.Routes {
+			if dev := down[r.Pool]; dev != "" && !routes[r] {
+				return fmt.Errorf("area %d route to Pool %s references disabled interface %s", a.VNI, r.Pool, dev)
+			}
+		}
+		for _, r := range a.DNAT {
+			if dev := down[r.Pool]; dev != "" && !dnat[r] {
+				return fmt.Errorf("area %d DNAT to Pool %s references disabled interface %s", a.VNI, r.Pool, dev)
+			}
+		}
+	}
+	oldAttachments := map[string]Attachment{}
+	for _, a := range current.Attachments {
+		if disabled[a.Interface] {
+			oldAttachments[a.Name] = a
+		}
+	}
+	for _, a := range next.Attachments {
+		if disabled[a.Interface] && !reflect.DeepEqual(oldAttachments[a.Name], a) {
+			return fmt.Errorf("attachment %s references disabled interface %s", a.Name, a.Interface)
+		}
+	}
+	return nil
+}
+
+// Only a known rejection permits restoring the previous leases. A missing
+// commit reply is fatal even if subsequent abort commands succeed.
+func (s *sharedGateways) commitReload(ctx context.Context, engine *Engine, source, next *Config) (rejected, fatal error) {
+	err := uplink.CommitReload(s.all, func(begin func() error) (bool, error) {
+		rejected = engine.reload(ctx, *next, begin)
+		if rejected != nil {
+			return false, nil
+		}
+		return true, s.publish(source, next)
+	})
+	if err != nil {
+		err = fmt.Errorf("publish shared leases: %w", err)
+	}
+	if fatal = errors.Join(engine.Failure(), err); fatal != nil {
+		return nil, fatal
+	}
+	return rejected, nil
 }
 
 // The control loop serializes reassembly failures with health checks and
