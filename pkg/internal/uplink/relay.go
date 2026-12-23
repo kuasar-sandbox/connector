@@ -202,6 +202,10 @@ func (r *Relay) Isolate() error {
 	r.isolated = true
 	return nil
 }
+
+// Isolated reports permanent withdrawal of this binding until restart.
+func (r *Relay) Isolated() bool { return r.isolated }
+
 func (r *Relay) Check() error { return r.CheckHealth(false) }
 
 // CheckHealth allows only the private receiver's expected admin-down state

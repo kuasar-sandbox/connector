@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,6 +169,56 @@ func TestAreaFilesLoadAsOneValidatedConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestGatewayInputOutputCollision(t *testing.T) {
+	dir := t.TempDir()
+	runtime := filepath.Join(dir, "runtime")
+	if err := os.Mkdir(runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(runtime, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, output := range append(append([]string(nil), gatewayRuntimeFiles...), "area.yaml") {
+		for _, main := range []bool{true, false} {
+			c := validConfig()
+			c.RuntimeDir = runtime
+			input := filepath.Join(dir, "alias", output)
+			path := input
+			write := func(path string, value any) string {
+				t.Helper()
+				b, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, b, 0600); err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			var expected string
+			if main {
+				expected = write(input, c)
+			} else {
+				path = filepath.Join(dir, "gateway.yaml")
+				expected = write(input, c.Areas[0])
+				c.Areas, c.AreaFiles = nil, []string{"alias/" + output}
+				write(path, c)
+			}
+			_, err := LoadConfig(path)
+			if output == "area.yaml" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "conflicts with gateway output") {
+				t.Errorf("input %s (main %t): %v", input, main, err)
+			}
+			if data, err := os.ReadFile(input); err != nil || string(data) != expected {
+				t.Fatalf("input %s changed: %v", input, err)
+			}
+		}
+	}
+}
+
 func TestReloadStagesWholeFileSetBeforePublication(t *testing.T) {
 	c := validConfig()
 	r := &recordingRunner{}
@@ -541,7 +592,7 @@ func TestReloadDisabledPaths(t *testing.T) {
 	if err := checkReloadPaths(&current, &next, failed); err != nil {
 		t.Fatal(err)
 	}
-	if reject, fatal := shared.commitReload(t.Context(), engine, &next, &next); reject != nil || fatal != nil {
+	if reject, fatal := shared.commitReload(t.Context(), engine, &next, &next, nil); reject != nil || fatal != nil {
 		t.Fatalf("evacuation: %v %v", reject, fatal)
 	}
 	if !failed["backup"] || runner.commands[len(runner.commands)-1] != "egress-geneve commit" {
@@ -562,10 +613,145 @@ func TestReloadCommitClassification(t *testing.T) {
 				t.Fatal(err)
 			}
 			shared := &sharedGateways{}
-			reject, fatal := shared.commitReload(t.Context(), engine, &c, &c)
+			reject, fatal := shared.commitReload(t.Context(), engine, &c, &c, nil)
 			if (reject != nil) != (outcome == "rejected") || (fatal != nil) != (outcome == "unknown") || fatal != nil && !strings.Contains(fatal.Error(), "outcome unknown") {
 				t.Fatalf("rejection %v, fatal %v", reject, fatal)
 			}
 		})
+	}
+}
+
+func TestReloadEffectivePolicy(t *testing.T) {
+	const ip = "203.0.113.7/32"
+	config := func() Config {
+		c := validConfig()
+		c.Interfaces = append(c.Interfaces, Interface{Name: "backup", Address: "192.0.3.1/24", MTU: 1500})
+		a := &c.Areas[0]
+		a.Pools = append(a.Pools, Pool{Name: "fallback", Interface: "backup", Addresses: StringSet{"192.0.3.1"}, NextHop: "192.0.3.2", MaxConnections: 2})
+		a.Routes = []Route{{Destination: "0.0.0.0/0", Pool: "fallback"}, {Destination: "203.0.113.0/24", Pool: "public"}}
+		a.ACL = []ACL{{Match: Match{Destination: "255.255.255.255/32", Protocol: "udp", PortFirst: 65535, PortLast: 65535}, Action: "deny"}}
+		a.DNAT = []DNAT{
+			{Match: Match{Destination: ip, Protocol: "tcp", PortFirst: 443, PortLast: 443}, Pool: "public", Target: "192.0.2.7"},
+			{Match: Match{Destination: "203.0.113.0/24", Protocol: "tcp", PortFirst: 441, PortLast: 444}, Pool: "fallback", Target: "192.0.3.7"},
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Area)
+		bad    bool
+	}{
+		{"withdraw", func(a *Area) { a.Routes = a.Routes[:1] }, true},
+		{"narrow", func(a *Area) { a.Routes[1].Destination = "203.0.113.128/25" }, true},
+		{"first", func(a *Area) { a.DNAT[0], a.DNAT[1] = a.DNAT[1], a.DNAT[0] }, true},
+		{"delete", func(a *Area) { a.DNAT = a.DNAT[1:] }, true},
+		{"port", func(a *Area) { a.DNAT[0].PortFirst = 444; a.DNAT[0].PortLast = 444 }, true},
+		{"allow last", func(a *Area) { a.ACL = nil }, true},
+		{"same", func(a *Area) {}, false},
+		{"route order", func(a *Area) { a.Routes[0], a.Routes[1] = a.Routes[1], a.Routes[0] }, false},
+		{"split", func(a *Area) {
+			a.Routes[1].Destination = "203.0.113.128/25"
+			a.Routes = append(a.Routes, Route{Destination: "203.0.113.0/25", Pool: "public"})
+		}, false},
+		{"evacuate", func(a *Area) { a.Routes[0].Pool = "public"; a.DNAT[1].Pool = "public" }, false},
+		{"deny", func(a *Area) {
+			a.Routes = a.Routes[:1]
+			a.ACL = append(a.ACL, ACL{Match: Match{Destination: "203.0.113.0/24", Protocol: "any"}, Action: "deny"})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, next := config(), config()
+			tc.change(&next.Areas[0])
+			for _, c := range []*Config{&old, &next} {
+				if err := c.Validate(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := checkReloadPaths(&old, &next, map[string]bool{"backup": true})
+			if (err != nil) != tc.bad || err != nil && !strings.Contains(err.Error(), "disabled interface backup") {
+				t.Fatalf("rejected=%v: %v", tc.bad, err)
+			}
+		})
+	}
+}
+
+func TestReloadComparisonBudget(t *testing.T) {
+	// Many distinct address boundaries share all the same TCP rules.
+	// Count work instead of asserting wall-clock timing on a CI host.
+	config := func(count int, change bool) Config {
+		c := validConfig()
+		c.Interfaces = append(c.Interfaces, Interface{Name: "backup", Address: "192.0.3.1/24", MTU: 1500})
+		a := &c.Areas[0]
+		a.Pools = append(a.Pools, Pool{Name: "fallback", Interface: "backup", Addresses: StringSet{"192.0.3.1"}, NextHop: "192.0.3.2", MaxConnections: 2})
+		a.Routes[0].Pool = "fallback"
+		a.ACL = nil
+		for i := 0; i < count; i++ {
+			port := uint16(2*i + 1)
+			a.ACL = append(a.ACL, ACL{Match: Match{Destination: "0.0.0.0/0", Protocol: "tcp", PortFirst: port, PortLast: port}, Action: "allow"})
+			a.Routes = append(a.Routes, Route{Destination: fmt.Sprintf("203.0.%d.%d/32", i/128, 2*(i%128)), Pool: "public"})
+		}
+		if change {
+			a.ACL[0].Action = "deny"
+		}
+		return c
+	}
+	failed := map[string]bool{"backup": true}
+	check := func(old, next Config, wantLimit bool) {
+		t.Helper()
+		for _, c := range []*Config{&old, &next} {
+			if err := c.Validate(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := checkReloadPaths(&old, &next, nil); err != nil {
+			t.Fatal(err)
+		}
+		err := checkReloadPaths(&old, &next, failed)
+		if (err != nil) != wantLimit || err != nil && !strings.Contains(err.Error(), "comparison limit") {
+			t.Fatalf("want limit %t, got %v", wantLimit, err)
+		}
+	}
+	old, next := config(384, false), config(384, false)
+	check(old, next, false)
+	old.Areas[0].Routes = old.Areas[0].Routes[:384]
+	check(old, next, false) // pure healthy append
+	next.Areas[0].ACL[0].Action = "deny"
+	check(old, next, true)
+	next.Areas[0].Routes[0].Pool = "public"
+	check(old, next, false) // no paths to the idle disabled Pool
+
+	// Either Area fits individually, but both share one reload budget.
+	old, next = config(43, false), config(43, true)
+	check(old, next, false)
+	for _, c := range []*Config{&old, &next} {
+		c.Areas = append(c.Areas, c.Areas[0])
+		c.Areas[1].VNI++
+	}
+	check(old, next, true)
+}
+
+func TestReloadIdleIsolatedPool(t *testing.T) {
+	r := &uplink.Relay{Binding: &uplink.Binding{Main: uplink.Device{Name: "idle"}, Private: uplink.Device{Name: "cp-two"}}}
+	if err := r.Isolate(); err != nil {
+		t.Fatal(err)
+	}
+	r.Addresses = []netip.Prefix{netip.MustParsePrefix("192.0.3.1/24")}
+	s := sharedGateways{all: []*uplink.Relay{r}, pools: map[string]*uplink.Relay{"idle": r}}
+	c := validConfig()
+	c.Interfaces = append(c.Interfaces, Interface{Name: "idle"})
+	c.Areas[0].Routes = append(c.Areas[0].Routes, Route{Destination: "203.0.113.0/24", Pool: "public"})
+	next, err := s.materialize(&c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.Interfaces) != 3 || next.Interfaces[2].Name != "cp-two" || len(next.sharedPools["cp-two"].ports) > 0 {
+		t.Fatal("missing isolated placeholder")
+	}
+	p := &c.Areas[0].Pools[0]
+	p.Interface = "idle"
+	p.NextHop = ""
+	p.Addresses = nil
+	if _, err := s.materialize(&c); err == nil || !strings.Contains(err.Error(), "isolated") {
+		t.Fatalf("reused isolated Pool: %v", err)
 	}
 }

@@ -232,20 +232,25 @@ func (plan *managedStop) retireMissing(meta *SwitchMetadata) (bool, error) {
 }
 
 func releasePorts(switchName string, opts ReleaseOptions, plan *managedStop) (*ReleaseOutput, error) {
-	lock, err := acquireControlLockFn(switchName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to acquire control lock: %w", err)
-	}
-	defer lock.Release()
-
-	sw, err := Open(switchName)
-	if err != nil {
+	// Stopped switches may lack the pin directory itself or just its
+	// contents. In both cases repair must check targets before teardown.
+	missing := func(err error) (*ReleaseOutput, error) {
 		if plan != nil && plan.next != nil && IsNotExist(err) {
 			if checkErr := plan.checkReplacement(nil, nil); checkErr != nil {
 				return nil, checkErr
 			}
 		}
 		return nil, err
+	}
+	lock, err := acquireControlLockFn(switchName)
+	if err != nil {
+		return missing(fmt.Errorf("failed to acquire control lock: %w", err))
+	}
+	defer lock.Release()
+
+	sw, err := Open(switchName)
+	if err != nil {
+		return missing(err)
 	}
 	defer sw.Close()
 

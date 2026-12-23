@@ -4,8 +4,10 @@ package egress
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -2118,4 +2120,172 @@ func TestLocalLinkManagedRetainedIdentity(t *testing.T) {
 	_, err = vswitch.StartReserved(cfg)
 	must(err)
 	must(StopLocalSwitch(c))
+}
+
+func TestLocalLinkManagedStoppedRepair(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	for i, stop := range []bool{false, true} {
+		c := testLink(t, fmt.Sprintf("z%d", i))
+		must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+		cfg := testLocalSender(c)
+		cfg.NumPorts = 1
+		if stop {
+			_, err := StartLocalSwitch(c, cfg)
+			must(err)
+			must(StopLocalSwitch(c))
+		} else {
+			_, err := PrepareLink(c)
+			must(err)
+		}
+		pair, err := findLink(c.GatewayNS, c.Gateway)
+		must(err)
+		state := filepath.Join(c.StateDir, "state.json")
+		before, err := os.ReadFile(state)
+		must(err)
+		me, err := vswitch.ParseMgmtExtract(":mg1:169.254.169.254")
+		must(err)
+		cfg.MgmtExtracts = []*vswitch.MgmtExtract{me}
+		dummy(t, c.OwnerNS, "mg1", false)
+		for range 2 {
+			_, err = RepairLink(c, cfg)
+			if err == nil || !strings.Contains(err.Error(), "mg1") || !strings.Contains(err.Error(), "occupied") {
+				t.Errorf("stopped=%t conflict: %v", stop, err)
+			}
+			now, err := findLink(c.GatewayNS, c.Gateway)
+			must(err)
+			data, err := os.ReadFile(state)
+			must(err)
+			if now == nil || now.Attrs().Index != pair.Attrs().Index || !bytes.Equal(data, before) {
+				t.Errorf("stopped=%t repair changed original installation", stop)
+				break
+			}
+		}
+		dummy(t, c.OwnerNS, "mg1", true)
+		_, err = RepairLink(c, cfg)
+		must(err)
+		must(StopLocalSwitch(c))
+	}
+}
+
+func TestLocalLinkManagedOwnerPortName(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := testLink(t, "a")
+	cfg := testLocalSender(c)
+	cfg.NumPorts = 1
+	cfg.DefaultMode = vswitch.PortKindVeth
+	c.Transit = cfg.PortDeviceName(0)
+	cfg.TransitDev = c.Transit
+	must(ensureNamespace(c.SwitchNS, &namespaceRecord{}, nil))
+	must(ensureNamespace(c.OwnerNS, &namespaceRecord{}, nil))
+	alias := filepath.Join("/var/run/netns", c.Name+"alias")
+	must(os.WriteFile(alias, nil, 0600))
+	must(unix.Mount(filepath.Join("/var/run/netns", c.OwnerNS), alias, "", unix.MS_BIND, ""))
+	for _, ports := range []string{c.OwnerNS, filepath.Base(alias)} {
+		cfg.PortNetNS = ports
+		if err := checkSwitchConfig(c, cfg, true); err == nil || !strings.Contains(err.Error(), c.Transit) {
+			t.Errorf("accepted %s collision in %s: %v", c.Transit, ports, err)
+		}
+	}
+	must(unix.Unmount(alias, 0))
+	must(os.Remove(alias))
+	cfg.PortNetNS = c.GatewayNS
+	_, err := StartLocalSwitch(c, cfg)
+	must(err)
+	st, err := CheckLink(c)
+	must(err)
+	if !st.PairValid || !st.SwitchRunning {
+		t.Fatal("distinct port namespace rejected")
+	}
+	must(StopLocalSwitch(c))
+}
+
+func TestLocalLinkReloadIdentity(t *testing.T) {
+	must := privateSwitch(t)
+	if must == nil {
+		return
+	}
+	c := validConfig()
+	c.Interfaces = append(c.Interfaces, Interface{Name: "backup", Address: "192.0.3.1/24", MTU: 1500})
+	add := func(name string) {
+		dev := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: 1500, HardwareAddr: net.HardwareAddr{2, 1, 2, 3, 4, name[0]}}}
+		must(netlink.LinkAdd(dev))
+		must(netlink.LinkSetUp(dev))
+	}
+	for _, i := range c.Interfaces {
+		add(i.Name)
+	}
+	next, err := snapshotConfig(c)
+	must(err)
+	p := &next.Areas[0].Pools[0]
+	p.Interface, p.Addresses, p.NextHop = "backup", StringSet{"192.0.3.1"}, "192.0.3.2"
+	must(c.Validate())
+	must(next.Validate())
+	replace := func() {
+		dev, err := netlink.LinkByName("backup")
+		must(err)
+		must(netlink.LinkDel(dev))
+		add("backup")
+	}
+	for _, order := range []string{"unchanged", "tick", "reload", "stage"} {
+		ids, err := interfaceIdentities(c)
+		must(err)
+		shared := &sharedGateways{}
+		failed := map[string]bool{}
+		runner := &recordingRunner{}
+		var control Runner = runner
+		if order == "stage" {
+			control = &replaceOnStage{Runner: runner, replace: replace}
+		}
+		engine, err := NewEngine(c, control)
+		must(err)
+		if order == "tick" || order == "reload" {
+			replace()
+		}
+		if order == "tick" {
+			must(shared.checkHealth(t.Context(), engine, &c, ids, failed, io.Discard))
+		}
+		_, rejected, fatal := shared.reload(t.Context(), engine, &c, &c, &next, ids, failed, io.Discard)
+		must(fatal)
+		if order == "unchanged" {
+			must(rejected)
+		} else if rejected == nil {
+			t.Fatalf("%s accepted a new interface", order)
+		}
+		if order != "unchanged" && !failed["backup"] {
+			t.Fatalf("%s left a replaced interface enabled until the next health check", order)
+		}
+		must(shared.checkHealth(t.Context(), engine, &c, ids, failed, io.Discard))
+		transcript := strings.Join(runner.commands, "\n")
+		if strings.Contains(transcript, "egress-geneve commit") != (order == "unchanged") ||
+			failed["backup"] != (order != "unchanged") || len(failed) > 1 {
+			t.Fatalf("%s: %v %v", order, failed, runner.commands)
+		}
+		if order != "unchanged" {
+			_, rejected, fatal = shared.reload(t.Context(), engine, &c, &c, &c, ids, failed, io.Discard)
+			must(fatal)
+			must(rejected)
+			if strings.Count(strings.Join(runner.commands, "\n"), "set interface state host-backup down") != 1 {
+				t.Fatal("lost isolation")
+			}
+		}
+	}
+}
+
+type replaceOnStage struct {
+	Runner
+	replace func()
+}
+
+func (r *replaceOnStage) Run(ctx context.Context, command string) (string, error) {
+	if r.replace != nil && strings.HasPrefix(command, "egress-policy route ") {
+		r.replace()
+		r.replace = nil
+	}
+	return r.Runner.Run(ctx, command)
 }

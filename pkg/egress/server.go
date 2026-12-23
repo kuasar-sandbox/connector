@@ -148,6 +148,11 @@ type interfaceIdentity struct {
 	kind, mac string
 }
 
+func deviceIdentity(link netlink.Link) interfaceIdentity {
+	a := link.Attrs()
+	return interfaceIdentity{a.Index, link.Type(), a.HardwareAddr.String()}
+}
+
 func interfaceIdentities(c Config) (map[string]interfaceIdentity, error) {
 	result := map[string]interfaceIdentity{}
 	for _, i := range c.Interfaces {
@@ -155,10 +160,9 @@ func interfaceIdentities(c Config) (map[string]interfaceIdentity, error) {
 		if err != nil {
 			return nil, err
 		}
-		a := link.Attrs()
 		// A veth peer can receive a different index when vSwitch moves it into
 		// its namespace. Only this dataplane endpoint's identity is immutable.
-		result[i.Name] = interfaceIdentity{a.Index, link.Type(), a.HardwareAddr.String()}
+		result[i.Name] = deviceIdentity(link)
 	}
 	return result, nil
 }
@@ -349,7 +353,7 @@ func serve(ctx context.Context, path string, log io.Writer, state string, receiv
 		snapshot["configuration_generation"] = generation
 		snapshot["reload_error"] = lastError
 		snapshot["interfaces"] = InterfaceStatus(*c)
-		if receiver != nil && receiver.Switch.TransitAddrAuto {
+		if receiver != nil {
 			snapshot["local_receiver_lease"] = receiver.checkLease(source)
 		}
 		if len(shared.all) > 0 {
@@ -405,25 +409,9 @@ func serve(ctx context.Context, path string, log io.Writer, state string, receiv
 			return fmt.Errorf("native dataplane stopped: %v", err)
 		case <-reloads:
 			candidate, e := load()
-			// Compare the source configurations before materialization drops idle exits.
-			if e == nil && !slices.Equal(source.SharedInterfaces(), candidate.SharedInterfaces()) {
-				e = errors.New("changing shared interfaces requires restart")
-			}
 			var next *Config
 			if e == nil {
-				next, e = shared.materialize(candidate)
-			}
-			if e == nil {
-				e = checkReloadPaths(c, next, failedInterfaces)
-			}
-			if e == nil {
-				e = shared.reserve(candidate)
-			}
-			if e == nil {
-				e = checkActiveInterfaces(*next, false, failedInterfaces)
-			}
-			if e == nil {
-				e, err = shared.commitReload(ctx, engine, candidate, next)
+				next, e, err = shared.reload(ctx, engine, source, c, candidate, identities, failedInterfaces, log)
 				if err != nil {
 					return err
 				}
@@ -462,33 +450,96 @@ func serve(ctx context.Context, path string, log io.Writer, state string, receiv
 			if err = engine.Failure(); err != nil {
 				return err
 			}
-			for _, iface := range c.Interfaces {
-				single := *c
-				single.Interfaces = []Interface{iface}
-				current, e := interfaceIdentities(single)
-				if e == nil && current[iface.Name] != identities[iface.Name] {
-					e = errors.New("device identity changed")
-				}
-				if e == nil {
-					e = checkInterfaces(single, false)
-				}
-				if !failedInterfaces[iface.Name] && e == nil {
-					for _, r := range shared.all {
-						if r.Private.Name == iface.Name {
-							e = r.CheckHealth(shared.paths[iface.Name].failure != "")
-							break
-						}
-					}
-				}
-				if e != nil {
-					if err := shared.disable(ctx, engine, failedInterfaces, iface.Name, e, log); err != nil {
-						return err
-					}
-				}
+			if err = shared.checkHealth(ctx, engine, c, identities, failedInterfaces, log); err != nil {
+				return err
 			}
 			publish()
 		}
 	}
+}
+
+// A reload can run before the next health tick. Observe and isolate
+// changed devices before allocating resources or checking the new policy.
+func (s *sharedGateways) reload(ctx context.Context, engine *Engine, source, current, candidate *Config,
+	identities map[string]interfaceIdentity, failed map[string]bool, log io.Writer) (next *Config, rejected, fatal error) {
+	if err := s.checkHealth(ctx, engine, current, identities, failed, log); err != nil {
+		return nil, nil, err
+	}
+	if !slices.Equal(source.SharedInterfaces(), candidate.SharedInterfaces()) {
+		return nil, errors.New("changing shared interfaces requires restart"), nil
+	}
+	next, err := s.materialize(candidate)
+	if err != nil {
+		return nil, err, nil
+	}
+	if err := checkReloadPaths(current, next, failed); err != nil {
+		return nil, err, nil
+	}
+	if err := s.reserve(candidate); err != nil {
+		return nil, err, nil
+	}
+	if err := checkActiveInterfaces(*next, false, failed); err != nil {
+		return nil, err, nil
+	}
+	// Native staging can be long. Abort before commit on any new
+	// replacement. Already isolated devices may stay absent during evacuation.
+	var changed string
+	var cause error
+	verify := func() error {
+		for _, iface := range next.Interfaces {
+			if failed[iface.Name] {
+				continue
+			}
+			if err := s.verifyDevice(iface.Name, identities[iface.Name]); err != nil {
+				changed, cause = iface.Name, err
+				return err
+			}
+		}
+		return nil
+	}
+	rejected, fatal = s.commitReload(ctx, engine, candidate, next, verify)
+	// Disable only after the rejected native transaction has released
+	// its reassembly gates. Keep even a transient identity failure sticky.
+	if fatal == nil && cause != nil {
+		fatal = s.disable(ctx, engine, failed, changed, cause, log)
+	}
+	return next, rejected, fatal
+}
+
+func (s *sharedGateways) verifyDevice(name string, expected interfaceIdentity) error {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return err
+	}
+	if deviceIdentity(link) != expected {
+		return fmt.Errorf("device identity changed: %s", name)
+	}
+	for _, r := range s.all {
+		if r.Private.Name == name {
+			return r.CheckHealth(s.paths[name].failure != "")
+		}
+	}
+	return nil
+}
+
+func (s *sharedGateways) checkHealth(ctx context.Context, engine *Engine, c *Config, identities map[string]interfaceIdentity, failed map[string]bool, log io.Writer) error {
+	for _, iface := range c.Interfaces {
+		if failed[iface.Name] {
+			continue
+		}
+		err := s.verifyDevice(iface.Name, identities[iface.Name])
+		if err == nil {
+			single := *c
+			single.Interfaces = []Interface{iface}
+			err = checkInterfaces(single, false)
+		}
+		if err != nil {
+			if err := s.disable(ctx, engine, failed, iface.Name, err, log); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Match materialized device names. Keep existing disabled bindings during
@@ -501,6 +552,7 @@ func checkReloadPaths(current, next *Config, disabled map[string]bool) error {
 		vni  uint32
 		name string
 	}
+	remaining := reloadWorkLimit
 	oldPools := map[poolKey]Pool{}
 	oldAreas := map[uint32]Area{}
 	for _, a := range current.Areas {
@@ -528,6 +580,9 @@ func checkReloadPaths(current, next *Config, disabled map[string]bool) error {
 		// Reusing a Pool name must not route additional destinations to
 		// the disabled path. Existing references can be removed.
 		old := oldAreas[a.VNI]
+		if err := checkEffectivePaths(old, a, down, &remaining); err != nil {
+			return err
+		}
 		routes := make(map[Route]bool, len(old.Routes))
 		for _, r := range old.Routes {
 			routes[r] = true
@@ -563,9 +618,16 @@ func checkReloadPaths(current, next *Config, disabled map[string]bool) error {
 
 // Only a known rejection permits restoring the previous leases. A missing
 // commit reply is fatal even if subsequent abort commands succeed.
-func (s *sharedGateways) commitReload(ctx context.Context, engine *Engine, source, next *Config) (rejected, fatal error) {
+func (s *sharedGateways) commitReload(ctx context.Context, engine *Engine, source, next *Config, verify func() error) (rejected, fatal error) {
 	err := uplink.CommitReload(s.all, func(begin func() error) (bool, error) {
-		rejected = engine.reload(ctx, *next, begin)
+		rejected = engine.reload(ctx, *next, func() error {
+			if verify != nil {
+				if err := verify(); err != nil {
+					return err
+				}
+			}
+			return begin()
+		})
 		if rejected != nil {
 			return false, nil
 		}

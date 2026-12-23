@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -368,6 +369,24 @@ func testPool(t *testing.T) {
 	}
 	if r.PoolCapacity()["tcp"] != 1024 || r.PoolCapacity()["udp"] != 1024 {
 		t.Fatal(r.PoolCapacity())
+	}
+	// 49152 is busy and 49153 excluded. With no room for additional
+	// sockets, a reload must still reuse the later, already bound range.
+	opened, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	low.Cur = uint64(len(opened) + 12)
+	if err = unix.Setrlimit(unix.RLIMIT_NOFILE, &low); err != nil {
+		t.Fatal(err)
+	}
+	reused, reuseErr := r.ReservePool(nil, []uint16{49153}, []uint16{47})
+	_, missing := r.ReservePool([]uint16{41000}, nil, nil)
+	if err = unix.Setrlimit(unix.RLIMIT_NOFILE, &prior); err != nil {
+		t.Fatal(err)
+	}
+	if reuseErr != nil || !maps.Equal(reused, next) || missing == nil {
+		t.Fatalf("retained %d of %d leases: reload %v, new reservation %v", len(reused), len(next), reuseErr, missing)
 	}
 	if listener, err := net.Listen("tcp4", ":49152"); err == nil {
 		listener.Close()

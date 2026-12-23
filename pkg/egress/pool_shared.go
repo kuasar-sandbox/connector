@@ -32,9 +32,12 @@ func (s *sharedGateways) outside(c *Config, next *Config, i Interface, r *uplink
 	if used && paused {
 		return fmt.Errorf("shared Pool interface %s is paused", i.Name)
 	}
-	// Keep validating ownership and filters while draining a paused exit.
-	if err := r.CheckHealth(!used && paused); err != nil {
-		return err
+	// An isolated exit remains in the native interface inventory. It
+	// cannot allocate again, but the last Pool must be able to leave.
+	if used || !r.Isolated() {
+		if err := r.CheckHealth(!used && paused); err != nil {
+			return err
+		}
 	}
 	var explicit []uint16
 	for _, span := range i.SNATPorts.normalized() {
