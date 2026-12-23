@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
-	nl "github.com/vishvananda/netlink"
 
 	"github.com/kuasar-sandbox/connector/pkg/internal/bpf"
 	"github.com/kuasar-sandbox/connector/pkg/netlink"
@@ -63,7 +62,7 @@ func checkManagedReuse(sw Interface, ns, portNS *netns.NetNS, id uint32, kind Po
 	if sw.Metadata().ManagedPorts || link.Attrs().Flags&net.FlagUp != 0 {
 		return nil
 	}
-	if err := netnsDoFn(ns, func() error { return nl.LinkSetUp(link) }); err != nil {
+	if err := netnsDoFn(ns, func() error { return netlinkSetPortUp(link) }); err != nil {
 		return fmt.Errorf("bring up managed port %s: %w", name, err)
 	}
 	link, err = netnsGetLinkInNs(ns, name)

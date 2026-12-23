@@ -1,6 +1,8 @@
 package vswitch
 
 import (
+	nl "github.com/vishvananda/netlink"
+
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -90,6 +92,7 @@ var (
 	netlinkDelLinkByIndexInNs   = netlink.DeleteLinkByIndexInNs
 	netlinkCreateVethPairs      = netlink.CreateVethPairs
 	netlinkCreateVethPair       = netlink.CreateVethPair
+	netlinkSetPortUp            = nl.LinkSetUp
 	netlinkSetLinkUp            = netlink.SetLinkUp
 	netlinkAttachTC             = netlink.AttachTC
 	netlinkSetHardwareAddr      = netlink.SetHardwareAddr

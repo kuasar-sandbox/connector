@@ -1,6 +1,8 @@
 package vswitch
 
 import (
+	nl "github.com/vishvananda/netlink"
+
 	"os"
 	"syscall"
 
@@ -70,6 +72,7 @@ func resetDeps() {
 	netlinkDelLinkByIndexInNs = netlink.DeleteLinkByIndexInNs
 	netlinkCreateVethPairs = netlink.CreateVethPairs
 	netlinkCreateVethPair = netlink.CreateVethPair
+	netlinkSetPortUp = nl.LinkSetUp
 	netlinkSetLinkUp = netlink.SetLinkUp
 	netlinkAttachTC = netlink.AttachTC
 	netlinkSetHardwareAddr = netlink.SetHardwareAddr

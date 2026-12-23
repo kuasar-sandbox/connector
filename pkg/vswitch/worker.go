@@ -570,7 +570,7 @@ func (w *workerPorts) ensurePortUp(id uint32, kind PortKind, idx int) error {
 		return err
 	}
 	if l.Attrs().Flags&net.FlagUp == 0 {
-		if err := w.ns.Do(func() error { return nl.LinkSetUp(l) }); err != nil {
+		if err := w.ns.Do(func() error { return netlinkSetPortUp(l) }); err != nil {
 			return fmt.Errorf("bring up port %d: %w", id+1, err)
 		}
 		l, err = w.verifiedPort(id, kind, idx)
