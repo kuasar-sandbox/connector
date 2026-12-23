@@ -552,6 +552,7 @@ func checkReloadPaths(current, next *Config, disabled map[string]bool) error {
 		vni  uint32
 		name string
 	}
+	remaining := reloadWorkLimit
 	oldPools := map[poolKey]Pool{}
 	oldAreas := map[uint32]Area{}
 	for _, a := range current.Areas {
@@ -579,7 +580,7 @@ func checkReloadPaths(current, next *Config, disabled map[string]bool) error {
 		// Reusing a Pool name must not route additional destinations to
 		// the disabled path. Existing references can be removed.
 		old := oldAreas[a.VNI]
-		if err := checkEffectivePaths(old, a, down); err != nil {
+		if err := checkEffectivePaths(old, a, down, &remaining); err != nil {
 			return err
 		}
 		routes := make(map[Route]bool, len(old.Routes))

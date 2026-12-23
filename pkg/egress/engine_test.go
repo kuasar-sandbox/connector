@@ -675,6 +675,61 @@ func TestReloadEffectivePolicy(t *testing.T) {
 	}
 }
 
+func TestReloadComparisonBudget(t *testing.T) {
+	// Many distinct address boundaries share all the same TCP rules.
+	// Count work instead of asserting wall-clock timing on a CI host.
+	config := func(count int, change bool) Config {
+		c := validConfig()
+		c.Interfaces = append(c.Interfaces, Interface{Name: "backup", Address: "192.0.3.1/24", MTU: 1500})
+		a := &c.Areas[0]
+		a.Pools = append(a.Pools, Pool{Name: "fallback", Interface: "backup", Addresses: StringSet{"192.0.3.1"}, NextHop: "192.0.3.2", MaxConnections: 2})
+		a.Routes[0].Pool = "fallback"
+		a.ACL = nil
+		for i := 0; i < count; i++ {
+			port := uint16(2*i + 1)
+			a.ACL = append(a.ACL, ACL{Match: Match{Destination: "0.0.0.0/0", Protocol: "tcp", PortFirst: port, PortLast: port}, Action: "allow"})
+			a.Routes = append(a.Routes, Route{Destination: fmt.Sprintf("203.0.%d.%d/32", i/128, 2*(i%128)), Pool: "public"})
+		}
+		if change {
+			a.ACL[0].Action = "deny"
+		}
+		return c
+	}
+	failed := map[string]bool{"backup": true}
+	check := func(old, next Config, wantLimit bool) {
+		t.Helper()
+		for _, c := range []*Config{&old, &next} {
+			if err := c.Validate(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := checkReloadPaths(&old, &next, nil); err != nil {
+			t.Fatal(err)
+		}
+		err := checkReloadPaths(&old, &next, failed)
+		if (err != nil) != wantLimit || err != nil && !strings.Contains(err.Error(), "comparison limit") {
+			t.Fatalf("want limit %t, got %v", wantLimit, err)
+		}
+	}
+	old, next := config(384, false), config(384, false)
+	check(old, next, false)
+	old.Areas[0].Routes = old.Areas[0].Routes[:384]
+	check(old, next, false) // pure healthy append
+	next.Areas[0].ACL[0].Action = "deny"
+	check(old, next, true)
+	next.Areas[0].Routes[0].Pool = "public"
+	check(old, next, false) // no paths to the idle disabled Pool
+
+	// Either Area fits individually, but both share one reload budget.
+	old, next = config(43, false), config(43, true)
+	check(old, next, false)
+	for _, c := range []*Config{&old, &next} {
+		c.Areas = append(c.Areas, c.Areas[0])
+		c.Areas[1].VNI++
+	}
+	check(old, next, true)
+}
+
 func TestReloadIdleIsolatedPool(t *testing.T) {
 	r := &uplink.Relay{Binding: &uplink.Binding{Main: uplink.Device{Name: "idle"}, Private: uplink.Device{Name: "cp-two"}}}
 	if err := r.Isolate(); err != nil {

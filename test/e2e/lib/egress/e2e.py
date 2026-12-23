@@ -1203,6 +1203,20 @@ with socket.create_connection(('198.18.0.1',int(sys.argv[1])),2) as c:
                       and 'primary' in rejected['reload_error'] and call('ga','y1',31100,'203.0.113.12')['ok'],
                       rejected['reload_error'])
                 paused=reload_area(shadow)
+            # Each route boundary also matches the entire port set.
+            # Rejection must leave both the old generation and traffic intact.
+            blocked=copy.deepcopy(shadow)
+            blocked['acl'].insert(0,dict(action='deny',protocol='tcp',ports=list(range(1,193,2))))
+            blocked['routes'].extend(dict(destination=f'203.0.114.{n}/32',pool='secondary')
+                                     for n in range(0,192,2))
+            generation=paused['configuration_generation']
+            write_json(areafile,blocked)
+            service.send_signal(signal.SIGHUP)
+            rejected=wait_status(lambda st: st['reload_error'] or st['configuration_generation']!=generation)
+            check('disabled exit limits comparison before commit',
+                  rejected['configuration_generation']==generation and 'comparison limit' in rejected['reload_error']
+                  and call('ga','y1',31100,'203.0.113.12')['ok'],rejected['reload_error'])
+            paused=reload_area(shadow)
             blocked=copy.deepcopy(area)
             blocked['pools'][1].update(blocked['pools'][0],name='secondary')
             write_json(areafile,blocked)

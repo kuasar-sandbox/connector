@@ -248,7 +248,7 @@ connector-ctl egress status --runtime-dir /var/lib/connector-egress/egress-local
 
 启动或修复本地链路前，确保交换机命名空间和外部管理命名空间可用。veth 模式还要求端口命名空间可用，TAP 模式无此要求。修复会在释放端口前检查这些外部依赖。由本地链路管理的所有者和网关命名空间可按需重建。
 
-丢失或替换一个物理接口只禁用该接口并等待受控修复，其他路径继续工作；同名新设备不会自动被接纳。即使 Linux 设备重新恢复，重载也会拒绝把新增或变更的 Pool 和接入规则指向已停用的专用接口。即使只删除更具体的路由、调整 DNAT 顺序或放宽 ACL，重载也不能把新增流量引向停用的出口。共享出口隔离后，保留接口声明，将剩余的 Pool 迁往健康接口。旧引用可以继续排空，其他健康路径仍可独立更新。重新启用已隔离的出口需要重启。本地修复时，停止受影响流量，通过正常 Detach 排空 vSwitch 已分配端口，在更换 Egress 端点前停止 Egress，运行 `egress link repair --config link.json --switch-config switch.json --mode tap`（或原来的 `veth` 模式），重新启动 Egress 并验证流量。共享网关重启会丢失其 NAT 状态。修复包装流程拒绝活动端口，不强制删除沙箱。
+丢失或替换一个物理接口只禁用该接口并等待受控修复，其他路径继续工作；同名新设备不会自动被接纳。即使 Linux 设备重新恢复，重载也会拒绝把新增或变更的 Pool 和接入规则指向已停用的专用接口。即使只删除更具体的路由、调整 DNAT 顺序或放宽 ACL，重载也不能把新增流量引向停用的出口。出口停用期间，每次重载的所有 Area 共用策略比较上限。超限时原配置继续生效，请先将流量迁出停用的 Pool，再做其他修改。仅追加指向健康出口的路由或撤去所有指向停用 Pool 的规则时，无需逐段比较。若仅共享出口角色被隔离，可保留接口声明，将剩余的 Pool 迁往健康接口，旧引用继续排空。重新启用该出口或恢复同一主口上已隔离的 Geneve 入口需要受控重启。本地修复时，停止受影响流量，通过正常 Detach 排空 vSwitch 已分配端口，在更换 Egress 端点前停止 Egress，运行 `egress link repair --config link.json --switch-config switch.json --mode tap`（或原来的 `veth` 模式），重新启动 Egress 并验证流量。共享网关重启会丢失其 NAT 状态。修复包装流程拒绝活动端口，不强制删除沙箱。
 
 普通 `link stop` 将 switch 端点归还稳定 owner 并保留 pair。显式卸载应在 Detach 和停止两端后运行 `egress link uninstall --config link.json`。仅删除自有资源，保留借用 namespace 和 Pool 接口。仍有进程或其他设备的 namespace 保留供重试。这些操作不向 Egress 发送沙箱级通知。
 
