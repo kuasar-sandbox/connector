@@ -367,7 +367,7 @@ Free slot 不会被数据面使用,下一次 Attach 在发布新 hint 前完整�
 ### `connector-ctl vswitch open-port`
 
 [TAPFD 动态获取契约](tapfd_zh.md#动态获取契约normative) 动态获取契约的 provider helper:进入 switch netns,对持久 tap
-执行 `open(/dev/net/tun)` + `TUNSETIFF(IFF_TAP|IFF_NO_PI|IFF_VNET_HDR)`,把队列 fd 连同
+默认执行 `open(/dev/net/tun)` + `TUNSETIFF(IFF_TAP|IFF_NO_PI|IFF_VNET_HDR)`,把队列 fd 连同
 元数据经 `SCM_RIGHTS` 发往 `TAPFD_SOCKET` 指定的套接字(`fd=N` 或路径,tapfd.md [套接字位置的通告:`TAPFD_SOCKET`](tapfd_zh.md#套接字位置的通告tapfd_socket))。
 环境变量 `TAPFD_WANT_NETNS` 为真值时在 tap fd 后追加 switch netns fd 并置
 `netns_fd=1`(tapfd.md [请求 netns fd:`TAPFD_WANT_NETNS`](tapfd_zh.md#请求-netns-fdtapfd_want_netns))。
@@ -493,8 +493,7 @@ per-port 流量计数,从沙箱视角:mgmt/transit × rx/tx × packets/bytes。
 
 ### `connector-ctl tapfd get`
 
-这是同一个 connector-ctl 二进制中、与 switch 状态无关的 tapfd provider 子命令:打开 tap,把其
-`IFF_VNET_HDR` 队列 fd 经 `TAPFD_SOCKET` 以 `SCM_RIGHTS` 递交 consumer。用于不经
+与 `vswitch open-port` 一样，本命令接受 `TAPFD_FRAMING=ethernet` 以交付原始帧。它独立于 switch，打开 tap 后把队列 fd（默认 `IFF_VNET_HDR`） 经 `TAPFD_SOCKET` 以 `SCM_RIGHTS` 递交 consumer。用于不经
 vswitch 数据面、只需要“拿一个 tap fd”的场景（测试、简单拓扑）。交接前总会把
 TAP 置 UP，包括已存在的设备；`--host-cidr` 额外配置地址。因此它不是对既有 TAP
 的只读打开操作。

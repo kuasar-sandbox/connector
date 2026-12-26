@@ -1,12 +1,12 @@
 // connector-ctl tapfd get opens a tap device and hands its queue fd to a consumer over
 // TAPFD_SOCKET via SCM_RIGHTS — the tapfd handoff protocol.
 // It is a complete, standalone provider helper: a VMM orchestrator (or a test)
-// sets TAPFD_SOCKET and execs it to obtain a virtio-net-framed tap fd.
+// sets TAPFD_SOCKET and execs it to obtain a tap fd.
 //
 //	connector-ctl tapfd get <tap>          open an existing tap and hand off its queue fd
 //	connector-ctl tapfd get --new [<tap>]  create a tap (auto-named when <tap> is omitted)
 //
-// The delivered fd carries IFF_TAP|IFF_NO_PI|IFF_VNET_HDR (the framing
+// By default the delivered fd carries IFF_TAP|IFF_NO_PI|IFF_VNET_HDR (the framing
 // cloud-hypervisor / Firecracker / QEMU expect on a tap fd). Optional
 // --host-cidr assigns a host-side IP and brings the tap up (a point-to-point
 // peer, handy for connectivity tests); --mac/--ip populate the handoff
@@ -26,23 +26,18 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/kuasar-sandbox/connector/pkg/tapfd"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 )
-
-// ifReq mirrors struct ifreq (name + flags, padded to the ABI size).
-type ifReq struct {
-	Name  [16]byte
-	Flags uint16
-	_     [22]byte
-}
 
 var tapfdGetCmd = &cobra.Command{
 	Use:                "get [tap]",
 	Short:              "Open a tap and hand its queue fd to TAPFD_SOCKET",
 	DisableFlagParsing: true,
 	Long: `Open an existing tap device, or create one with --new, and hand its
-IFF_VNET_HDR queue fd to TAPFD_SOCKET via SCM_RIGHTS.
+queue fd to TAPFD_SOCKET via SCM_RIGHTS. Set TAPFD_FRAMING=ethernet to
+request raw frames instead of the default virtio-net framing.
 
 The optional metadata flags populate the tapfd handoff line consumed by the
 VMM side.`,
@@ -58,7 +53,7 @@ func runTapfdGetCmd(cmd *cobra.Command, args []string) error {
 	ip := fs.String("ip", "", "guest inner IP in the metadata (bare or CIDR)")
 	fs.Usage = func() {
 		fmt.Fprintf(cmd.ErrOrStderr(), "usage: connector-ctl tapfd get [flags] [<tap>]\n\n"+
-			"Opens <tap> and hands its IFF_VNET_HDR queue fd to TAPFD_SOCKET via\n"+
+			"Opens <tap> and hands its TAP queue fd to TAPFD_SOCKET via\n"+
 			"SCM_RIGHTS (tapfd handoff protocol). <tap> must already exist unless\n"+
 			"--new; with --new and no name, a tap is auto-allocated.\n\nflags:\n")
 		fs.PrintDefaults()
@@ -83,39 +78,35 @@ func runTapfdGet(tap string, create bool, hostCIDR, mac, ip string) error {
 	if sockSpec == "" {
 		return fmt.Errorf("%s not set (run me as a tapfd helper)", tapSocketEnv)
 	}
-	if !create {
-		if _, err := os.Stat("/sys/class/net/" + tap); err != nil {
-			return fmt.Errorf("tap %q does not exist (pass --new to create it)", tap)
+	open := tapfd.OpenTapWithFraming
+	if create {
+		open = tapfd.OpenOrCreateTapWithFraming
+		if tap == "" {
+			tap = "tap%d"
 		}
-	} else if tap == "" {
-		tap = "tap%d" // kernel picks the lowest free number (one-shot, disposable)
 	}
-
-	conn, err := dial(sockSpec)
+	if strings.ContainsAny(mac+ip, " \t\r\n\x00") {
+		return fmt.Errorf("invalid TAP metadata")
+	}
+	framing := os.Getenv(tapFramingEnv)
+	conn, err := dialTapSocket(sockSpec)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-
-	// TUNSETIFF attaches a queue, creating the (non-persistent) device if absent
-	// (only reachable with --new) and resolving any "%d" template to the real
-	// name. The handed-off fd keeps the device alive for the consumer.
-	queue, name, err := openTap(tap)
+	queue, err := open(tap, framing)
 	if err != nil {
 		return err
 	}
-	defer unix.Close(queue)
+	defer queue.Close()
+	name := queue.Name()
 	fmt.Fprintf(os.Stderr, "connector-ctl tapfd get: handing off tap %s\n", name)
 
 	if err := prepareTap(name, hostCIDR); err != nil {
 		return err
 	}
 
-	payload := buildPayload(mac, ip)
-	if _, _, err := conn.WriteMsgUnix(payload, unix.UnixRights(queue), nil); err != nil {
-		return fmt.Errorf("send fd: %w", err)
-	}
-	return nil
+	return tapfd.SendFd(conn, buildPayload(mac, ip, framing), queue.Fd())
 }
 
 // prepareTap makes the tap serviceable before handoff, via raw netlink (no
@@ -242,37 +233,7 @@ func nlAddrAdd(fd int, seq uint32, ifindex int32, ip net.IP, prefix int) error {
 	return nlSend(fd, unix.RTM_NEWADDR, unix.NLM_F_CREATE|unix.NLM_F_REPLACE, seq, body)
 }
 
-// openTap attaches a queue fd with the vnet_hdr framing CH expects, creating
-// the (non-persistent) device if it doesn't exist yet — TUNSETIFF both creates
-// the device and sets IFF_VNET_HDR on this fd. A "%d" in name is resolved by
-// the kernel; the actual device name is returned.
-func openTap(name string) (int, string, error) {
-	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, "", fmt.Errorf("open /dev/net/tun: %w", err)
-	}
-	var req ifReq
-	copy(req.Name[:], name)
-	req.Flags = unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR
-	if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd),
-		uintptr(unix.TUNSETIFF), uintptr(unsafe.Pointer(&req))); e != 0 {
-		unix.Close(fd)
-		return -1, "", fmt.Errorf("TUNSETIFF %s: %w", name, e)
-	}
-	return fd, cstr(req.Name[:]), nil // kernel wrote back the assigned name
-}
-
-// cstr trims a fixed-size NUL-padded C string.
-func cstr(b []byte) string {
-	for i, c := range b {
-		if c == 0 {
-			return string(b[:i])
-		}
-	}
-	return string(b)
-}
-
-func buildPayload(mac, ip string) []byte {
+func buildPayload(mac, ip, framing string) []byte {
 	var b strings.Builder
 	if mac != "" {
 		fmt.Fprintf(&b, "mac=%s ", mac)
@@ -280,29 +241,9 @@ func buildPayload(mac, ip string) []byte {
 	if ip != "" {
 		fmt.Fprintf(&b, "ip=%s ", ip)
 	}
+	if framing != "" {
+		fmt.Fprintf(&b, "framing=%s ", framing)
+	}
 	b.WriteString("fd=1\x00") // single-queue v1; NUL terminates the line
 	return []byte(b.String())
-}
-
-// dial resolves TAPFD_SOCKET: "fd=N" (inherited socket) or
-// a filesystem path to connect.
-func dial(spec string) (*net.UnixConn, error) {
-	if n, ok := strings.CutPrefix(spec, "fd="); ok {
-		fd, err := strconv.Atoi(n)
-		if err != nil || fd < 0 {
-			return nil, fmt.Errorf("invalid %s=%q", tapSocketEnv, spec)
-		}
-		f := os.NewFile(uintptr(fd), "tapfd-sock")
-		c, err := net.FileConn(f)
-		_ = f.Close()
-		if err != nil {
-			return nil, fmt.Errorf("fileconn fd=%d: %w", fd, err)
-		}
-		return c.(*net.UnixConn), nil
-	}
-	c, err := net.Dial("unix", spec)
-	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", spec, err)
-	}
-	return c.(*net.UnixConn), nil
 }

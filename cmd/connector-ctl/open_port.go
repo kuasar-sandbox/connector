@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/sys/unix"
 
 	"github.com/kuasar-sandbox/connector/pkg/netns"
 	"github.com/kuasar-sandbox/connector/pkg/tapfd"
@@ -35,7 +34,8 @@ socket as a stream-mode unix server. For the fd form, the orchestrator
 typically creates a socketpair, hands one end to the VMM, and passes the
 other end to this helper via fd inheritance.
 
-Set TAPFD_WANT_NETNS=1 to also deliver the tap's network namespace fd as a
+Set TAPFD_FRAMING=ethernet for raw Ethernet frames. Unset or virtio keeps
+the virtio-net header. Set TAPFD_WANT_NETNS=1 to also deliver the tap's network namespace fd as a
 trailing SCM_RIGHTS fd (advertised via netns_fd=1 in the payload), letting the
 receiver enter the tap's netns with setns(2) — useful when the receiver needs
 to inspect the device in its namespace.
@@ -61,6 +61,8 @@ const tapSocketEnv = "TAPFD_SOCKET"
 // when it needs to enter the tap's netns (e.g. to read device metadata); a
 // consumer that doesn't request it just gets the tap fd.
 const tapNetnsEnv = "TAPFD_WANT_NETNS"
+
+const tapFramingEnv = "TAPFD_FRAMING"
 
 // wantNetnsFD reports whether the consumer asked for the tap's netns fd via
 // tapNetnsEnv. Truthy = "1"/"true"/"yes"/"on" (case-insensitive); anything
@@ -147,7 +149,7 @@ func openPortAndSend(sw vswitch.Interface, switchName string, slotID uint32, soc
 		return nil, err
 	}
 	defer conn.Close()
-	return openPortAndSendToConn(sw, switchName, slotID, conn, socketSpec, withNetnsFD, false, nil)
+	return openPortAndSendToConn(sw, switchName, slotID, conn, socketSpec, withNetnsFD, false, nil, os.Getenv(tapFramingEnv))
 }
 
 // validateOpenPort checks the port can produce a tapfd handoff. It performs
@@ -184,7 +186,7 @@ func validateOpenPort(sw vswitch.Interface, port int) (uint32, error) {
 	return slotID, nil
 }
 
-func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint32, conn *net.UnixConn, sentTo string, withNetnsFD bool, okPrefix bool, switchNs *netns.NetNS) (*OpenPortResult, error) {
+func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint32, conn *net.UnixConn, sentTo string, withNetnsFD bool, okPrefix bool, switchNs *netns.NetNS, framing string) (*OpenPortResult, error) {
 	tapName := fmt.Sprintf("%s-t%d", switchName, slotID+1)
 	cfg := sw.Config()
 	slot := sw.MmapSlots().GetSlot(slotID)
@@ -215,14 +217,7 @@ func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint3
 	// Open a tap fd inside switch-netns.
 	var tapFile *os.File
 	if err := switchNs.Do(func() error {
-		// IFF_VNET_HDR makes the delivered queue fd carry a virtio-net
-		// header — the framing every mainstream virtio VMM (cloud-hypervisor,
-		// Firecracker, QEMU default) expects on a tap fd. The flag is a
-		// property of this attaching TUNSETIFF, not of the persistent device
-		// created by provision (verified: the queue's vnet_hdr state follows
-		// the open, not the create). Offload features (TSO/GSO/csum) are left
-		// to the consuming VMM to negotiate with its guest.
-		f, err := tapfd.OpenTap(tapName, unix.IFF_NO_PI|unix.IFF_VNET_HDR)
+		f, err := tapfd.OpenTapWithFraming(tapName, framing)
 		if err != nil {
 			return err
 		}
@@ -243,6 +238,7 @@ func openPortAndSendToConn(sw vswitch.Interface, switchName string, slotID uint3
 		MAC:     portMAC.String(),
 		InnerIP: vswitch.Uint32ToIP(ip).String(),
 		FDCount: 1,
+		Framing: framing,
 	}
 	// The tap fd goes first; the netns fd (when requested) rides last so a
 	// receiver splits the ancillary by fd / netns_fd counts. switchNs.Handle()
