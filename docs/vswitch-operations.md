@@ -344,7 +344,7 @@ For veth repair use `connector-ctl vswitch provision sw0 --port=42 --mode=veth`.
 
 ### `connector-ctl vswitch open-port`
 
-The helper implementing [TAPFD dynamic acquisition](tapfd.md#dynamic-acquisition-contract-normative) enters switch-netns and opens the persistent TAP with `open(/dev/net/tun)` and `TUNSETIFF(IFF_TAP|IFF_NO_PI|IFF_VNET_HDR)`. It sends the queue descriptor and metadata with SCM_RIGHTS to `TAPFD_SOCKET`, either `fd=N` or a path ([Advertising the socket: `TAPFD_SOCKET`](tapfd.md#advertising-the-socket-tapfd_socket) of tapfd.md). A truthy `TAPFD_WANT_NETNS` appends the switch namespace descriptor after the TAP descriptor and sets `netns_fd=1` ([Requesting a netns descriptor: `TAPFD_WANT_NETNS`](tapfd.md#requesting-a-netns-descriptor-tapfd_want_netns)).
+The helper implementing [TAPFD dynamic acquisition](tapfd.md#dynamic-acquisition-contract-normative) enters switch-netns and by default opens the persistent TAP with `open(/dev/net/tun)` and `TUNSETIFF(IFF_TAP|IFF_NO_PI|IFF_VNET_HDR)`. It sends the queue descriptor and metadata with SCM_RIGHTS to `TAPFD_SOCKET`, either `fd=N` or a path ([Advertising the socket: `TAPFD_SOCKET`](tapfd.md#advertising-the-socket-tapfd_socket) of tapfd.md). A truthy `TAPFD_WANT_NETNS` appends the switch namespace descriptor after the TAP descriptor and sets `netns_fd=1` ([Requesting a netns descriptor: `TAPFD_WANT_NETNS`](tapfd.md#requesting-a-netns-descriptor-tapfd_want_netns)).
 
 | Flag | Required | Meaning |
 |---|---|---|
@@ -457,7 +457,7 @@ The embedded DHCP client/server supports debugging transit `auto` addressing and
 
 ### `connector-ctl tapfd get`
 
-This **subcommand of the same connector-ctl binary** is independent of switch state. It opens a TAP and sends its IFF_VNET_HDR queue descriptor through TAPFD_SOCKET with SCM_RIGHTS. Use it when a consumer only needs a TAP descriptor, without the vswitch data plane, such as simple/test topologies. Before handoff it always brings the TAP UP, including an existing device; `--host-cidr` additionally assigns an address. It is not a read-only open of an existing TAP.
+This **subcommand of the same connector-ctl binary** is independent of switch state. Like `vswitch open-port`, it accepts `TAPFD_FRAMING=ethernet` for raw frames. It opens a TAP and sends its queue descriptor (default IFF_VNET_HDR) through TAPFD_SOCKET with SCM_RIGHTS. Use it when a consumer only needs a TAP descriptor, without the vswitch data plane, such as simple/test topologies. Before handoff it always brings the TAP UP, including an existing device; `--host-cidr` additionally assigns an address. It is not a read-only open of an existing TAP.
 
 ```text
 connector-ctl tapfd get <tap>            # Open an existing TAP and hand off its queue

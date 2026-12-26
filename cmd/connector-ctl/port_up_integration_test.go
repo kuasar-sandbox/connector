@@ -67,6 +67,8 @@ func TestTapFDDeferredRealDescriptorSurvivesPortUp(t *testing.T) {
 	if !strings.Contains(response, "OK port=1") || !strings.Contains(response, "admin_down=1") {
 		t.Fatal(response)
 	}
+	// The socket request controls framing even if the service inherits the exec variable.
+	t.Setenv(tapFramingEnv, tapfd.FramingEthernet)
 	server, client := unixSocketPair(t)
 	defer client.Close()
 	done := make(chan struct{})
@@ -89,6 +91,9 @@ func TestTapFDDeferredRealDescriptorSurvivesPortUp(t *testing.T) {
 		t.Fatal("down FD handoff", meta)
 	}
 
+	if meta.Framing != "" || tapfd.CheckFraming(fds[0], tapfd.FramingVirtio) != nil {
+		t.Fatalf("legacy queue framing: %+v", meta)
+	}
 	headerSize, err := unix.IoctlGetInt(int(fds[0].Fd()), unix.TUNGETVNETHDRSZ)
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +179,69 @@ func TestTapFDDeferredRealDescriptorSurvivesPortUp(t *testing.T) {
 	// Already delivered metadata is a snapshot, not a guest configuration update.
 	if meta.InnerIP != "10.0.0.1" {
 		t.Fatal("old metadata unexpectedly changed")
+	}
+	// Reopen this exact same persistent TAP with a raw queue, via both
+	// provider paths, then verify that a VMM can use the header again.
+	if err := fds[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		exec    bool
+		framing string
+	}{
+		{false, tapfd.FramingEthernet}, {true, tapfd.FramingEthernet}, {true, tapfd.FramingVirtio},
+	} {
+		a, b := unixSocketPair(t)
+		defer b.Close()
+		if tc.exec {
+			t.Setenv(tapFramingEnv, tc.framing)
+			file, e := a.File()
+			if e != nil {
+				t.Fatal(e)
+			}
+			fd, e := unix.Dup(int(file.Fd()))
+			file.Close()
+			a.Close()
+			if e != nil {
+				t.Fatal(e)
+			}
+			// The exec helper takes ownership of the inherited descriptor.
+			if _, e := openPortAndSend(sw, name, 0, fmt.Sprintf("fd=%d", fd), true); e != nil {
+				t.Fatal(e)
+			}
+		} else {
+			line, e := tapfd.BuildOpenRequest("switch="+name+" port=1 framing="+tc.framing, true)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e := b.Write(line); e != nil {
+				t.Fatal(e)
+			}
+			handleTapFDConn(a, name, sw, ns)
+		}
+		queues, netnsFile, metadata, e := tapfd.RecvFdsWithNetns(b)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(queues) != 1 || netnsFile == nil || metadata.Framing != tc.framing || metadata.InnerIP != "10.0.0.2" {
+			t.Fatalf("invalid handoff: %+v", metadata)
+		}
+		netnsFile.Close()
+		fds = queues
+		defer queues[0].Close()
+		if e := tapfd.CheckFraming(queues[0], tc.framing); e != nil {
+			t.Fatal(e)
+		}
+		headerSize = 0
+		if tc.framing == tapfd.FramingVirtio {
+			headerSize, e = unix.IoctlGetInt(int(queues[0].Fd()), unix.TUNGETVNETHDRSZ)
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
+		expectARP("10.0.0.2", true)
+		queues[0].Close()
+		t.Logf("ARP on exec=%t framing=%s header=%d", tc.exec, tc.framing, headerSize)
 	}
 	response = exchange("TAPFD/1 RELEASE VSWITCH=" + name + " PORT=1")
 	if !strings.Contains(response, "OK port=1 released=1") {

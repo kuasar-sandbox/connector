@@ -511,9 +511,9 @@ consumer 经 `TAPFD_WANT_NETNS` 请求时([Requesting a netns descriptor: `TAPFD
 netns 的 fd 并置 `netns_fd=1`,供 consumer `setns(2)` 进入该 netns 操作设备本体。
 
 **provider helper 行为**:`open-port` 读 `TAPFD_SOCKET`(`fd=N` 或路径),进入 switch
-netns,`open(/dev/net/tun)` + `TUNSETIFF(IFF_TAP|IFF_NO_PI|IFF_VNET_HDR)`——fd 带
+netns，默认使用 `open(/dev/net/tun)` + `TUNSETIFF(IFF_TAP|IFF_NO_PI|IFF_VNET_HDR)`——fd 带
 virtio-net header,主流 virtio VMM 的预期帧格式;vnet_hdr 是本次 attach 的属性,与
-持久设备的创建标志无关。发送后关闭本地 fd 并退出;TUNSETPERSIST 保留设备,
+持久设备的创建标志无关。显式指定 `TAPFD_FRAMING=ethernet` 时交付[原始以太网帧](tapfd_zh.md#fd-的-tun-flags)。发送后关闭本地 fd 并退出;TUNSETPERSIST 保留设备,
 队列仍随 descriptor 引用生灭,后续 consumer 可按 provider 契约请求新交接。
 attach --open-port 在 transfer 失败后尝试以 SkipDevice detach,保留已 provision 的
 TAP。清理出错时不能保证 slot 干净;重试前应检查/协调状态。复用 slot 前应先停止

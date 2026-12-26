@@ -149,6 +149,14 @@ func ParseRequestLine(line string) (*Request, error) {
 			req.WantNetns = isTruthy(val)
 			continue
 		}
+		if strings.EqualFold(key, "framing") {
+			if key != "framing" || req.Op != RequestOpOpen || req.Fields[key] != "" || val == "" {
+				return nil, fmt.Errorf("expected one framing field on OPEN")
+			}
+			if _, err := framingFlags(val); err != nil {
+				return nil, err
+			}
+		}
 		req.Fields[key] = val
 	}
 	return req, nil

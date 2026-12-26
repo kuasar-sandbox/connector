@@ -1,6 +1,7 @@
 package tapfd
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"os"
@@ -72,12 +73,9 @@ func RecvFdsWithNetns(conn *net.UnixConn) (tapFiles []*os.File, netnsFile *os.Fi
 	buf := make([]byte, MaxPayloadSize)
 	oob := make([]byte, recvOOBSize)
 
-	n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+	n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("recvmsg: %w", err)
-	}
-	if n == 0 {
-		return nil, nil, nil, fmt.Errorf("recvmsg: empty payload (sender must include metadata)")
 	}
 
 	// Parse the SCM_RIGHTS ancillary — collect every fd from every control
@@ -97,6 +95,16 @@ func RecvFdsWithNetns(conn *net.UnixConn) (tapFiles []*os.File, netnsFile *os.Fi
 			}
 			fds = append(fds, more...)
 		}
+	}
+	// The kernel installs received descriptors even on a truncated message.
+	// Release every delivered reference before rejecting such a handoff.
+	if flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
+		closeIntFds(fds)
+		return nil, nil, nil, fmt.Errorf("recvmsg: truncated TAPFD message")
+	}
+	if n == 0 {
+		closeIntFds(fds)
+		return nil, nil, nil, fmt.Errorf("recvmsg: empty payload (sender must include metadata)")
 	}
 	if len(fds) == 0 {
 		if code, msg, ok, perr := ParseErrorResponse(buf[:n]); ok {
@@ -118,6 +126,10 @@ func RecvFdsWithNetns(conn *net.UnixConn) (tapFiles []*os.File, netnsFile *os.Fi
 	if err != nil {
 		closeIntFds(fds)
 		return nil, nil, nil, fmt.Errorf("parse response: %w", err)
+	}
+	if bytes.IndexByte(payload, 0) < 0 {
+		closeIntFds(fds)
+		return nil, nil, nil, fmt.Errorf("recvmsg: unterminated TAPFD metadata")
 	}
 	meta, err = ParsePayload(payload)
 	if err != nil {

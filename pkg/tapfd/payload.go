@@ -46,6 +46,7 @@ type PortMetadata struct {
 	// the wire in that case, so a consumer that didn't request it sees the
 	// plain payload.
 	NetnsFDCount uint8
+	Framing      string // Explicit queue framing. Empty means legacy virtio.
 }
 
 // MaxPayloadSize bounds the on-wire metadata so receivers can size their
@@ -74,6 +75,15 @@ func (m *PortMetadata) Marshal() ([]byte, error) {
 	if m.NetnsFDCount > 0 {
 		fmt.Fprintf(&b, " netns_fd=%d", m.NetnsFDCount)
 	}
+	if m.Framing != "" {
+		if _, err := framingFlags(m.Framing); err != nil {
+			return nil, err
+		}
+		if m.Framing == FramingEthernet && m.FDCount != 1 {
+			return nil, fmt.Errorf("ethernet requires one queue")
+		}
+		fmt.Fprintf(&b, " framing=%s", m.Framing)
+	}
 	b.WriteByte(0)
 	if b.Len() > MaxPayloadSize {
 		return nil, fmt.Errorf("metadata payload size %d exceeds MaxPayloadSize=%d", b.Len(), MaxPayloadSize)
@@ -100,6 +110,14 @@ func ParsePayload(buf []byte) (*PortMetadata, error) {
 		}
 		key, val := tok[:eq], tok[eq+1:]
 		switch key {
+		case "framing":
+			if m.Framing != "" || val == "" {
+				return nil, fmt.Errorf("duplicate or empty TAP framing")
+			}
+			if _, err := framingFlags(val); err != nil {
+				return nil, err
+			}
+			m.Framing = val
 		case "port":
 			v, err := strconv.ParseUint(val, 10, 32)
 			if err != nil {
@@ -125,6 +143,9 @@ func ParsePayload(buf []byte) (*PortMetadata, error) {
 		default:
 			// Unknown keys silently ignored — forward compat.
 		}
+	}
+	if m.Framing == FramingEthernet && m.FDCount != 1 {
+		return nil, fmt.Errorf("ethernet requires one queue")
 	}
 	return &m, nil
 }

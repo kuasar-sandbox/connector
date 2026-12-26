@@ -267,7 +267,7 @@ func handleTapFDOpen(conn *net.UnixConn, switchName string, sw vswitch.Interface
 		sendTapFDError(conn, tapFDErrorCode(err), err)
 		return
 	}
-	if _, err := openPortAndSendToConn(sw, switchName, slotID, conn, "tapfd-listen:"+switchName, req.WantNetns, true, switchNs); err != nil {
+	if _, err := openPortAndSendToConn(sw, switchName, slotID, conn, "tapfd-listen:"+switchName, req.WantNetns, true, switchNs, req.Fields["framing"]); err != nil {
 		sendTapFDError(conn, tapFDErrorCode(err), err)
 	}
 }

@@ -34,15 +34,12 @@ that every current helper or parser enforces every requirement:
 | Provider | Current behavior |
 |---|---|
 | `vswitch open-port` | Sends switch-selected MAC/IP, sets the queue nonblocking, and supports a requested trailing netns FD. |
-| `tapfd get` | Does not set `O_NONBLOCK` or handle `TAPFD_WANT_NETNS`. MAC/IP metadata comes from optional caller values; IP may be CIDR text. These differences do not redefine the recommended wire fields or queue mode. |
+| `tapfd get` | Uses a nonblocking queue and does not handle `TAPFD_WANT_NETNS`. MAC/IP metadata comes from optional caller values; IP may be CIDR text. These differences do not redefine the recommended wire fields or queue mode. |
 
 `pkg/tapfd.ParsePayload` is lenient: it accepts missing NUL, absent/zero `fd`,
 arbitrary whitespace, and unvalidated MAC/IP strings. The receiver checks the
 declared count only when `fd` is nonzero. It allocates ancillary space for **eight
-total descriptors**, including any netns FD, and currently discards `recvmsg`
-flags rather than checking truncation. It closes collected FDs on later metadata
-or count errors; early receive/empty-payload/ancillary-parse returns occur before
-that collection, so this is not a universal error-cleanup guarantee.
+total descriptors**, including any netns FD, and rejects truncated ancillary data and unterminated handoffs. It closes collected descriptors on these errors and on subsequent metadata or count errors.
 
 Do not treat those helpers as a strict validator for untrusted peers. A strict
 receiver must enforce the framing/count requirements, reject incomplete or
@@ -62,7 +59,7 @@ current library does not reassemble a fragmented metadata record. See
 ### Descriptor transfer
 
 - The provider **MUST** carry **at least one** TAP queue descriptor through `SCM_RIGHTS` and declare its count in the payload's `fd=` field. Multiple TAP descriptors in one handoff represent multiple queues; the consumer receives all N descriptors.
-- Each transferred TAP descriptor **MUST** be a queue descriptor obtained by opening `/dev/net/tun` and binding it to the target TAP device with `TUNSETIFF(IFF_TAP | IFF_NO_PI | IFF_VNET_HDR)`.
+- Each transferred TAP descriptor **MUST** be a queue descriptor obtained by opening `/dev/net/tun` and binding it to the target device with the [negotiated TUN flags](#tun-flags-on-transferred-descriptors).
 - The provider **SHOULD** deliver the descriptor in nonblocking mode (`O_NONBLOCK`). A TAP queue is registered with kernel polling only after `TUNSETIFF`; consumers using runtime polling, such as Go, depend on this ordering.
 - **Optional network-namespace descriptor:** the provider **MAY** append a netns descriptor **after all TAP descriptors**, with its count declared by `netns_fd=` (0 or 1), for a consumer that needs to enter the TAP's namespace ([metadata](#metadata-payload) and [netns descriptors](#optional-netns-descriptor)). Netns descriptors are always at the **end** of the ancillary descriptor list. Thus the total ancillary descriptor count is `fd + netns_fd`.
 - After a successful handoff, the provider **SHOULD** close its local descriptors; the consumer now holds these references. See [Lifetime and idempotency](#lifetime-and-idempotency) for lifetime rules.
@@ -119,9 +116,18 @@ A TAP descriptor is a kernel reference to a TUN queue and remains usable across 
 
 ### TUN flags on transferred descriptors
 
-Transferred descriptors use `IFF_TAP | IFF_NO_PI | IFF_VNET_HDR`. Frames include a virtio-net header, the TAP framing expected by mainstream virtio VMMs such as Cloud Hypervisor, Firecracker and QEMU, so the consumer does not have to adapt the backend. The consumer **SHOULD** set the vnet header length for its virtio-net version (`TUNSETVNETHDRSZ`, usually 12 for `virtio_net_hdr_v1`).
+The consumer selects the queue format for each open. An omitted selector preserves the original request and response bytes.
 
-Offload features (TSO/GSO/checksum) are negotiated normally between the consuming VMM and its guest. They are **not** part of this protocol, which imposes no offload convention or restriction.
+| Format | Exec helper | Socket OPEN field | Queue flags |
+|---|---|---|---|
+| Virtio (default) | unset or `TAPFD_FRAMING=virtio` | omitted or `framing=virtio` | `IFF_TAP`, `IFF_NO_PI`, `IFF_VNET_HDR` |
+| Raw Ethernet | `TAPFD_FRAMING=ethernet` | `framing=ethernet` | `IFF_TAP`, `IFF_NO_PI` |
+
+For exec, set or clear the variable on the child only. The socket listener reads the OPEN field exclusively. Reject duplicate or unknown selectors. Consumers must reserve this field when composing a request from user-supplied tokens. For an explicit request the provider echoes the chosen `framing` in the NUL-terminated metadata.
+
+Virtio consumers negotiate checksum and segmentation offloads with their guest and should set the appropriate header length using `TUNSETVNETHDRSZ`. For Ethernet the provider must reset offloads with `TUNSETOFFLOAD(0)` after acquiring the exclusive queue. A busy queue must be released before changing formats.
+
+An Ethernet consumer **MUST** require `framing=ethernet`, exactly one queue, and matching `TUNGETIFF` flags with neither `IFF_VNET_HDR` nor `IFF_MULTI_QUEUE`. Use `tapfd.CheckFraming` for the kernel check. On any disagreement, including a legacy provider omitting the acknowledgement, close all received descriptors and fail the handoff. Legacy virtio providers may omit the acknowledgement.
 
 ## Dynamic acquisition contract (normative)
 

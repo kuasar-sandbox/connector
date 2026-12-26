@@ -3,6 +3,7 @@
 package tapfd
 
 import (
+	"errors"
 	"os"
 	"testing"
 	"unsafe"
@@ -101,4 +102,41 @@ func TestOpenTapVnetHdrIT(t *testing.T) {
 			t.Fatalf("queue flags %#x: IFF_VNET_HDR unexpectedly set", fl)
 		}
 	})
+}
+
+// TestFramingReuseIT changes framing only after all queue owners have closed.
+func TestFramingReuseIT(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root")
+	}
+	name := "tapfd-frame-it"
+	makePersistentTap(t, name)
+	for _, framing := range []string{"", FramingEthernet, FramingVirtio, FramingEthernet} {
+		f, err := OpenTapWithFraming(name, framing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := FramingEthernet
+		if framing == FramingEthernet {
+			other = FramingVirtio
+		}
+		if CheckFraming(f, other) == nil {
+			t.Fatal("conflicting framing accepted")
+		}
+		if next, err := OpenTapWithFraming(name, other); !errors.Is(err, unix.EBUSY) {
+			if next != nil {
+				next.Close()
+			}
+			t.Fatalf("second open: %v, expected EBUSY", err)
+		}
+		if err := CheckFraming(f, framing); err != nil {
+			t.Fatal("active queue changed", err)
+		}
+		if framing != FramingEthernet {
+			if err := unix.IoctlSetInt(int(f.Fd()), unix.TUNSETOFFLOAD, unix.TUN_F_CSUM|unix.TUN_F_TSO4); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.Close()
+	}
 }

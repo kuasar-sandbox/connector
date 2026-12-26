@@ -43,14 +43,11 @@ listener 常驻不免除该封装要求。
 | Provider | 当前行为 |
 |---|---|
 | `vswitch open-port` | 发送交换机选定的 MAC/IP，将 queue 设为非阻塞，并支持按请求追加 netns FD。 |
-| `tapfd get` | 不设置 `O_NONBLOCK`，不处理 `TAPFD_WANT_NETNS`。MAC/IP 来自可选的调用者参数，IP 可为 CIDR 文本。这些差异不重新定义推荐的 wire 字段或 queue 模式。 |
+| `tapfd get` | 使用非阻塞队列，不处理 `TAPFD_WANT_NETNS`。MAC/IP 来自可选的调用者参数，IP 可为 CIDR 文本。这些差异不重新定义推荐的 wire 字段或 queue 模式。 |
 
 `pkg/tapfd.ParsePayload` 采用宽松解析：接受缺失 NUL、缺失/为零的 `fd`、
 任意空白，以及未校验的 MAC/IP 字符串。接收器只在 `fd` 非零时校验声明计数。
-ancillary 缓冲区容纳**总共八个描述符**，包括可选 netns FD；当前接收器丢弃
-`recvmsg` flags，不检查截断。收集 FD 后的元数据/计数错误会关闭已收集 FD；
-receive、空 payload、ancillary 解析的提前返回发生在收集之前，不能将其视为
-所有错误路径均会清理的保证。
+ancillary 缓冲区容纳**总共八个描述符**，包括可选 netns FD。接收器拒绝辅助数据截断或缺少 NUL 的交接，并在这些错误以及元数据或计数错误时关闭已收集的 FD。
 
 不要把这些 helper 当作面向不可信 peer 的严格校验器。严格接收器须落实帧/计数
 要求，拒绝不完整或截断输入，并在失败时关闭全部已收引用。下文单次调用约定
@@ -70,8 +67,7 @@ receive、空 payload、ancillary 解析的提前返回发生在收集之前，�
 
 - provider **必须**通过 `SCM_RIGHTS` 携带**至少 1 个** tap 队列 fd,并在 payload 的
   `fd=` 中声明个数。一次交付多个 tap fd 即多队列:consumer 收取全部 N 个。
-- 被传递的 tap fd **必须**是对 `/dev/net/tun` 执行
-  `TUNSETIFF(IFF_TAP | IFF_NO_PI | IFF_VNET_HDR)` 绑定到目标 tap 设备得到的队列 fd。
+- 被传递的 tap fd **必须**是对 `/dev/net/tun` 按[协商的 TUN flags](#fd-的-tun-flags) 绑定到目标 tap 设备得到的队列 fd。
 - provider **应当**以非阻塞模式(`O_NONBLOCK`)交付该 fd:tap 队列只有在 `TUNSETIFF`
   之后才被内核登记进 poll,使用带运行时轮询的语言(如 Go)的 consumer 依赖此点。
 - **可选的 netns fd**:provider **可**在全部 tap fd **之后**再追加 netns fd(个数由
@@ -151,13 +147,18 @@ ancillary 末尾的 K 个 fd 是 tap 设备所在 network namespace 的打开引
 
 ### fd 的 TUN flags
 
-交付的 fd 设置 `IFF_TAP | IFF_NO_PI | IFF_VNET_HDR`:fd 带 virtio-net header——这是
-cloud-hypervisor、Firecracker、QEMU 等主流 virtio VMM 对 tap fd 的预期帧格式,免去
-consumer 自行改装后端。consumer **应当**按其 virtio-net 版本设置 vnet_hdr 长度
-(`TUNSETVNETHDRSZ`,通常为 12 = `virtio_net_hdr_v1`)。
+每次打开队列时由消费方选择帧格式。省略格式时，请求与响应均保持原有字节布局。
 
-offload(TSO/GSO/checksum)由 consuming VMM 与其 guest 按常规协商,**不**属于本协议;
-本协议不就 offload 做任何约定或限制。
+| 格式 | exec 子进程 | socket OPEN 字段 | 队列标志 |
+|---|---|---|---|
+| 默认 virtio | 未设置或 `TAPFD_FRAMING=virtio` | 省略或 `framing=virtio` | `IFF_TAP`、`IFF_NO_PI`、`IFF_VNET_HDR` |
+| 原始以太网帧 | `TAPFD_FRAMING=ethernet` | `framing=ethernet` | `IFF_TAP`、`IFF_NO_PI` |
+
+exec 模式只在子进程中设置或清除该环境变量。常驻服务只读取 OPEN 字段。格式重复或未知时拒绝请求，消费方拼接请求时须防止用户输入覆盖该字段。显式选择格式后，提供方在 NUL 结尾的元数据中回传 `framing`。
+
+virtio 消费方按来宾能力协商校验和及分段卸载，并按需通过 `TUNSETVNETHDRSZ` 设置包头长度。选择 ethernet 时，提供方在取得独占队列后须用 `TUNSETOFFLOAD(0)` 清空卸载。变更格式必须等上一使用者释放队列。
+
+ethernet 消费方**必须**检查元数据为 `framing=ethernet`、队列数为 1，且 `TUNGETIFF` 标志匹配并且没有 `IFF_VNET_HDR` 或 `IFF_MULTI_QUEUE`。可用 `tapfd.CheckFraming` 检查内核标志。任何不匹配，包括旧提供方未确认 ethernet 时，都应关闭所有收到的 FD 并报错。旧版 virtio 提供方可省略确认字段。
 
 ## 动态获取契约(normative)
 
